@@ -3,7 +3,12 @@ import path from 'node:path';
 import { isMutatingSafety } from '../ir/schema.mjs';
 import { buildAuthHeaders } from './session-store.mjs';
 import { healCapabilityFromBundleDiff } from './self-heal.mjs';
-import { createApprovalTicket, verifyAndConsumeApproval } from './approval.mjs';
+import {
+  canUseNativeOsDialog,
+  createApprovalTicket,
+  requestNativeOsApproval,
+  verifyAndConsumeApproval
+} from './approval.mjs';
 import { executePageFetchViaCdp } from '../cdp/browser.mjs';
 
 export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
@@ -236,16 +241,128 @@ async function appendAuditLog(auditPath, entry) {
  * - Automatic CSRF refresh & Bundle-Diff Self-Healing
  * - Local audit trail
  */
+function diffShallowObjects(beforeObj, afterObj) {
+  if (!beforeObj || !afterObj || typeof beforeObj !== 'object' || typeof afterObj !== 'object') return [];
+  const changes = [];
+  const keys = new Set([...Object.keys(beforeObj), ...Object.keys(afterObj)]);
+  for (const k of keys) {
+    const b = beforeObj[k];
+    const a = afterObj[k];
+    if (JSON.stringify(b) !== JSON.stringify(a)) {
+      changes.push({ field: k, before: b, after: a });
+    }
+  }
+  return changes;
+}
+
+function formatApprovalChannelLabel(approvedBy) {
+  const raw = approvedBy?.decidedBy || approvedBy?.channel || '';
+  if (raw === 'human-os-dialog') return '桌面原生弹窗本人确认';
+  if (raw === 'human-web-ui') return '本地审批控制台本人确认';
+  if (raw === 'human-cli' || raw === 'human-ask-tty') return '终端本人确认';
+  if (raw === 'agent-harness-native') return '宿主对话权限确认';
+  return raw || '已确认';
+}
+
+function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy, data, beforeSnapshot, postWriteVerification, healed, latencyMs }) {
+  const portalUrl = ir.target?.baseUrl || '';
+  const displayApp = appName || portalUrl || 'portal';
+  const changes = postWriteVerification?.changes || [];
+  const changeDesc =
+    changes.length > 0
+      ? changes.map((ch) => `${ch.field}: ${JSON.stringify(ch.before)} → ${JSON.stringify(ch.after)}`).join('；')
+      : null;
+
+  if (isMutatingSafety(cap.safety)) {
+    const whatWasDone = impactSummary || cap.description || `执行 ${cap.id}`;
+    const verifiedLine = postWriteVerification?.verified
+      ? `已二次回读核验生效${changeDesc ? `（${changeDesc}）` : ''}`
+      : '已提交至目标系统';
+    const approvalLabel = formatApprovalChannelLabel(approvedBy);
+    const mdLines = [
+      `### ✅ 操作已完成（${displayApp}）`,
+      `- **我做了什么**：${whatWasDone}`,
+      `- **人工审批**：已通过（${approvalLabel}）`,
+      `- **实际效果**：${verifiedLine}（纯 HTTP 耗时 ${latencyMs}ms）`
+    ];
+    if (healed?.diff) {
+      mdLines.push(`- **接口自愈**：已自动适配系统升级（\`${healed.diff.oldPath}\` → \`${healed.diff.newPath}\`）`);
+    }
+    if (changes.length > 0) {
+      mdLines.push('', '| 字段 | 变更前 | 变更后 |', '| --- | --- | --- |');
+      for (const ch of changes) {
+        mdLines.push(`| \`${ch.field}\` | ${JSON.stringify(ch.before)} | **${JSON.stringify(ch.after)}** |`);
+      }
+    }
+    if (portalUrl) {
+      mdLines.push('', `- **直观查看**：打开 ${portalUrl} 刷新即可看到最新状态`);
+    }
+    return {
+      kind: 'WRITE_COMPLETED',
+      appName: displayApp,
+      portalUrl,
+      whatWasDone,
+      verifiedEffect: verifiedLine,
+      changes,
+      before: beforeSnapshot || undefined,
+      after: postWriteVerification?.snapshot || data?.item || undefined,
+      humanApproval: approvedBy?.decidedBy || approvedBy?.channel || 'confirmed',
+      humanApprovalLabel: approvalLabel,
+      healed: healed?.diff ? `${healed.diff.oldPath} → ${healed.diff.newPath}` : undefined,
+      latencyMs,
+      whereToSee: portalUrl ? `打开 ${portalUrl} 刷新即可直观查看最新状态` : undefined,
+      summaryMarkdown: mdLines.join('\n')
+    };
+  }
+
+  const itemCount = Array.isArray(data?.items)
+    ? data.items.length
+    : Array.isArray(data?.data?.customers)
+      ? data.data.customers.length
+      : Array.isArray(data)
+        ? data.length
+        : null;
+  const whatWasDone = cap.description || `查询 ${cap.id}`;
+  const verifiedEffect =
+    itemCount !== null
+      ? `已实时查回 ${itemCount} 条业务记录（${latencyMs}ms，0 浏览器）`
+      : `已实时查回业务数据（${latencyMs}ms，0 浏览器）`;
+  const mdLines = [
+    `### 📊 查询结果（${displayApp}）`,
+    `- **我做了什么**：${whatWasDone}`,
+    `- **查回结果**：${verifiedEffect}`
+  ];
+  if (healed?.diff) {
+    mdLines.push(`- **接口自愈**：检测到系统发版已自动适配（\`${healed.diff.oldPath}\` → \`${healed.diff.newPath}\`）`);
+  }
+  if (portalUrl) {
+    mdLines.push(`- **数据来源**：${portalUrl}`);
+  }
+  return {
+    kind: 'READ_COMPLETED',
+    appName: displayApp,
+    portalUrl,
+    whatWasDone,
+    verifiedEffect,
+    healed: healed?.diff ? `系统发版已自动自愈：${healed.diff.oldPath} → ${healed.diff.newPath}` : undefined,
+    latencyMs,
+    whereToSee: portalUrl ? `数据实时来源于 ${portalUrl}` : undefined,
+    summaryMarkdown: mdLines.join('\n')
+  };
+}
+
 export async function executeCapability({
   ir,
+  appName = '',
   capabilityId,
   args = {},
   session = null,
   confirm = false,
   allowedSafety = 'any', // 'read' (hard lock for run_read) | 'write' (for run_write) | 'any'
-  approvalMode = 'confirm', // 'confirm' (CLI) | 'host-native' (IDE harness prompt on run_write) | 'ticket' (strict out-of-band ticket)
+  approvalMode = 'confirm', // 'confirm' (CLI) | 'os-dialog' (fail-closed desktop modal) | 'ticket' (strict out-of-band ticket) | 'host-native' (opt-in)
   approvalTicketId = '',
   approvalStoreDir = path.resolve('.webgraft/approvals'),
+  nativeApprovalHandler = null, // optional test hook for os-dialog mode
   reason = '',
   impactSummary = '',
   verifyAfterWrite = true,
@@ -315,17 +432,143 @@ export async function executeCapability({
     body: reqSpec.body ? JSON.parse(reqSpec.body) : undefined
   };
 
+  async function sendOnce(spec, activeSession) {
+    const headers = buildAuthHeaders(activeSession, {
+      accept: 'application/json',
+      ...(spec.body ? { 'content-type': 'application/json' } : {}),
+      ...(cap.headers || {})
+    });
+    if (cap.mode === 'page-fetch') {
+      return executePageFetchViaCdp({
+        origin: ir.target.baseUrl,
+        session: activeSession,
+        method: spec.method,
+        url: spec.url,
+        headers,
+        body: spec.body
+      });
+    }
+    const res = await fetch(spec.url, {
+      method: spec.method,
+      headers,
+      body: spec.body
+    });
+    const text = await res.text();
+    let data = text;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // keep raw text
+    }
+    return { status: res.status, data };
+  }
+
+  // Capture Pre-Write Snapshot (for both clear human approval context AND Before->After diff proof!)
+  let beforeSnapshot = null;
+  const companion = capIsMutating && verifyAfterWrite ? findCompanionReadDetailCap(ir, cap, args) : null;
+  if (companion) {
+    try {
+      const preSpec = buildRequestSpec(ir, companion.detailCap, companion.readArgs);
+      const preAttempt = await sendOnce(preSpec, session);
+      if (!detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope)) {
+        beforeSnapshot = preAttempt.data?.item || preAttempt.data?.data || preAttempt.data;
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
   let approvedTicketMeta = null;
+  let approvalWaitMs = 0;
 
   // Gate 2 — Mandatory Write Safety Gate (covers both WRITE and DANGEROUS_WRITE)
   if (capIsMutating) {
-    if (approvalMode === 'host-native') {
-      // Agent Harness itself gates run_write with its unforgeable native Allow/Deny UI dialog.
+    let effectiveApprovalMode = approvalMode;
+
+    if (effectiveApprovalMode === 'os-dialog') {
+      const dialogFn = nativeApprovalHandler || (canUseNativeOsDialog() ? requestNativeOsApproval : null);
+      if (dialogFn) {
+        const dialogStart = performance.now();
+        const decision = await dialogFn({
+          appName: appName || ir.target?.baseUrl || 'portal',
+          capability: cap,
+          impactSummary: impactSummary || reason,
+          preview,
+          args,
+          beforeSnapshot
+        });
+        approvalWaitMs = Math.round((performance.now() - dialogStart) * 10) / 10;
+        if (decision.approved) {
+          approvedTicketMeta = {
+            channel: 'human-os-dialog',
+            decidedBy: decision.decidedBy || 'human-os-dialog',
+            decidedAt: new Date().toISOString(),
+            impactSummary: impactSummary || reason || `${cap.method} ${cap.pathTemplate}`
+          };
+        } else if (decision.unavailable) {
+          // Fail-closed fallback to cryptographic ticket if desktop GUI dialog is unavailable!
+          effectiveApprovalMode = 'ticket';
+        } else {
+          const isTimeout = decision.code === 'APPROVAL_TIMEOUT';
+          const displayApp = appName || ir.target?.baseUrl || 'portal';
+          const whatWasDone = `已拦截敏感写操作：${impactSummary || cap.description || cap.id}`;
+          const verifiedEffect = isTimeout
+            ? '人工审批弹窗超时未确认（默认安全拒绝），目标系统数据未发生任何变更。'
+            : '你已在弹窗中拒绝本次授权，目标系统数据未发生任何变更。';
+          const deniedRes = {
+            ok: false,
+            outcomeReceipt: {
+              kind: 'WRITE_CANCELLED_BY_HUMAN',
+              appName: displayApp,
+              portalUrl: ir.target?.baseUrl || '',
+              whatWasDone,
+              verifiedEffect,
+              changes: [],
+              before: beforeSnapshot || undefined,
+              whereToSee: ir.target?.baseUrl ? `${ir.target.baseUrl}（状态保持原样）` : undefined,
+              summaryMarkdown: [
+                `### ⛔ 操作已取消（${displayApp}）`,
+                `- **拦截动作**：${impactSummary || cap.description || cap.id}`,
+                `- **结果确认**：${verifiedEffect}`,
+                ...(ir.target?.baseUrl ? [`- **查看核对**：${ir.target.baseUrl}`] : [])
+              ].join('\n')
+            },
+            blockedBySafetyGate: true,
+            deniedByHuman: true,
+            error: decision.code || 'APPROVAL_DENIED_BY_HUMAN',
+            capabilityId: cap.id,
+            safety: cap.safety,
+            preview,
+            message: decision.message || 'User denied this sensitive write action.',
+            agentInstruction:
+              'Human explicitly denied or timed out this write action. Do NOT retry run_write. Report clearly to the user that the operation was cancelled and no data was modified.',
+            approvalWaitMs,
+            latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+          };
+          await appendAuditLog(auditLogPath, {
+            ts: new Date().toISOString(),
+            event: 'APPROVAL_DENIED_OS_DIALOG',
+            capabilityId: cap.id,
+            safety: cap.safety,
+            code: deniedRes.error,
+            ok: false,
+            approvalWaitMs,
+            latencyMs: deniedRes.latencyMs
+          });
+          return deniedRes;
+        }
+      } else {
+        // Headless environment: fail-closed to cryptographic ticket!
+        effectiveApprovalMode = 'ticket';
+      }
+    }
+
+    if (effectiveApprovalMode === 'host-native') {
       approvedTicketMeta = {
         channel: 'agent-harness-native',
         impactSummary: impactSummary || reason || `${cap.method} ${cap.pathTemplate}`
       };
-    } else if (approvalMode === 'ticket') {
+    } else if (effectiveApprovalMode === 'ticket') {
       // Strict agent mode: NEVER honor raw confirm=true! Require human-approved single-use ticket bound to exact args.
       if (!approvalTicketId) {
         const ticket = await createApprovalTicket({
@@ -399,7 +642,7 @@ export async function executeCapability({
         decidedBy: check.ticket.decidedBy,
         decidedAt: check.ticket.decidedAt
       };
-    } else if (!confirm) {
+    } else if (effectiveApprovalMode === 'confirm' && !confirm) {
       const dryResult = {
         ok: false,
         dryRun: true,
@@ -422,37 +665,7 @@ export async function executeCapability({
     }
   }
 
-  async function sendOnce(spec, activeSession) {
-    const headers = buildAuthHeaders(activeSession, {
-      accept: 'application/json',
-      ...(spec.body ? { 'content-type': 'application/json' } : {}),
-      ...(cap.headers || {})
-    });
-    if (cap.mode === 'page-fetch') {
-      return executePageFetchViaCdp({
-        origin: ir.target.baseUrl,
-        session: activeSession,
-        method: spec.method,
-        url: spec.url,
-        headers,
-        body: spec.body
-      });
-    }
-    const res = await fetch(spec.url, {
-      method: spec.method,
-      headers,
-      body: spec.body
-    });
-    const text = await res.text();
-    let data = text;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      // keep raw text
-    }
-    return { status: res.status, data };
-  }
-
+  const execStartedAt = performance.now();
   let activeSession = session;
   let attempt = await sendOnce(reqSpec, activeSession);
   let anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope);
@@ -510,37 +723,54 @@ export async function executeCapability({
     }
   }
 
-  // Gate 3 — Post-Write Read-Back Verification Gate (confirms the mutation actually persisted!)
+  // Gate 3 — Post-Write Read-Back Verification Gate (confirms the mutation actually persisted + Before->After diff!)
   let postWriteVerification = undefined;
-  if (!anomaly && capIsMutating && verifyAfterWrite) {
-    const companion = findCompanionReadDetailCap(ir, cap, args);
-    if (companion) {
-      const rbStart = performance.now();
-      try {
-        const rbSpec = buildRequestSpec(ir, companion.detailCap, companion.readArgs);
-        const rbAttempt = await sendOnce(rbSpec, activeSession);
-        const rbAnomaly = detectResponseAnomaly(rbAttempt.status, rbAttempt.data, ir.envelope);
-        postWriteVerification = {
-          verified: !rbAnomaly,
-          verifiedVia: companion.detailCap.id,
-          httpStatus: rbAttempt.status,
-          latencyMs: Math.round((performance.now() - rbStart) * 10) / 10,
-          anomaly: rbAnomaly || undefined,
-          snapshot: rbAttempt.data?.item || rbAttempt.data?.data || rbAttempt.data
-        };
-      } catch (err) {
-        postWriteVerification = {
-          verified: false,
-          verifiedVia: companion.detailCap.id,
-          error: err.message
-        };
-      }
+  if (!anomaly && capIsMutating && verifyAfterWrite && companion) {
+    const rbStart = performance.now();
+    try {
+      const rbSpec = buildRequestSpec(ir, companion.detailCap, companion.readArgs);
+      const rbAttempt = await sendOnce(rbSpec, activeSession);
+      const rbAnomaly = detectResponseAnomaly(rbAttempt.status, rbAttempt.data, ir.envelope);
+      const afterSnapshot = rbAttempt.data?.item || rbAttempt.data?.data || rbAttempt.data;
+      postWriteVerification = {
+        verified: !rbAnomaly,
+        verifiedVia: companion.detailCap.id,
+        httpStatus: rbAttempt.status,
+        latencyMs: Math.round((performance.now() - rbStart) * 10) / 10,
+        anomaly: rbAnomaly || undefined,
+        before: beforeSnapshot || undefined,
+        snapshot: afterSnapshot,
+        changes: diffShallowObjects(beforeSnapshot, afterSnapshot)
+      };
+    } catch (err) {
+      postWriteVerification = {
+        verified: false,
+        verifiedVia: companion.detailCap.id,
+        error: err.message
+      };
     }
   }
 
-  const totalLatencyMs = Math.round((performance.now() - startedAt) * 10) / 10;
+  const execLatencyMs = Math.round((performance.now() - execStartedAt) * 10) / 10;
+  const outcomeReceipt = !anomaly
+    ? buildOutcomeReceipt({
+        ir,
+        appName,
+        cap,
+        args,
+        impactSummary: impactSummary || reason,
+        approvedBy: approvedTicketMeta,
+        data: attempt.data,
+        beforeSnapshot,
+        postWriteVerification,
+        healed: healReport,
+        latencyMs: execLatencyMs
+      })
+    : undefined;
+
   const result = {
     ok: !anomaly,
+    outcomeReceipt,
     capabilityId: cap.id,
     mode: cap.mode || 'pure-http',
     safety: cap.safety,
@@ -553,7 +783,8 @@ export async function executeCapability({
     anomaly: anomaly || undefined,
     healed: healReport || undefined,
     data: attempt.data,
-    latencyMs: totalLatencyMs
+    approvalWaitMs: approvalWaitMs > 0 ? approvalWaitMs : undefined,
+    latencyMs: execLatencyMs
   };
 
   await appendAuditLog(auditLogPath, {
@@ -570,7 +801,8 @@ export async function executeCapability({
     ok: result.ok,
     anomaly: anomaly?.kind || null,
     healed: healReport?.type || null,
-    latencyMs: totalLatencyMs
+    approvalWaitMs: approvalWaitMs > 0 ? approvalWaitMs : undefined,
+    latencyMs: execLatencyMs
   });
 
   return result;

@@ -36,7 +36,18 @@ async function main() {
 
   const mcp = createMcpHandler({
     homeDir,
-    strictTickets: false, // Interactive IDE harness mode: run_read Always Allow, run_write Ask Every Time
+    strictTickets: false, // Default fail-closed desktop OS approval modal mode
+    nativeApprovalHandler: async ({ appName, capability, impactSummary, beforeSnapshot }) => {
+      console.log(
+        `${c.yellow}   ╭─ [WebGraft Native OS Approval Modal (Unforgeable · Default=Deny)] ─────────────╮${c.reset}\n` +
+          `${c.yellow}   │ System:  ${appName} / ${capability.id} [${capability.safety}]${c.reset}\n` +
+          `${c.yellow}   │ Impact:  ${impactSummary}${c.reset}\n` +
+          `${c.yellow}   │ Before:  status=${JSON.stringify(beforeSnapshot?.status)} amount=${JSON.stringify(beforeSnapshot?.amount)}${c.reset}\n` +
+          `${c.yellow}   │ Choice:  [ 拒绝 (默认) ]   [ ✔ 批准本次执行 ]   (Human clicked Approve!)        │${c.reset}\n` +
+          `${c.yellow}   ╰──────────────────────────────────────────────────────────────────────────────────╯${c.reset}`
+      );
+      return { approved: true, decidedBy: 'human-os-dialog' };
+    },
     cdpCaptureHook: async (targetUrl) =>
       captureSessionViaCdp(targetUrl, {
         autoDetectAuth: true,
@@ -103,14 +114,6 @@ async function main() {
     });
     console.log(`${c.dim}   ↳ [Guard check]${c.reset} ${c.red}run_read hard-refuses WRITE:${c.reset} ${blockedSneak.error}`);
 
-    console.log(
-      `${c.yellow}   ╭─ [Agent Harness Native Permission Prompt (run_write · Ask Every Time)] ─────────╮${c.reset}\n` +
-        `${c.yellow}   │ Tool:    webgraft.run_write (acme-erp / orders.approveOrder)                     │${c.reset}\n` +
-        `${c.yellow}   │ Impact:  Approve pending order ORD-1001 ($12,400, Acme Corp) -> status=approved  │${c.reset}\n` +
-        `${c.yellow}   │ Choice:  [ ✔ Allow Once ]   [ ✖ Deny ]    (User clicks Allow right in chat!)     │${c.reset}\n` +
-        `${c.yellow}   ╰──────────────────────────────────────────────────────────────────────────────────╯${c.reset}`
-    );
-
     const writeRes = await callTool(mcp, 7, 'run_write', {
       appId: 'acme-erp',
       capabilityId: 'orders.approveOrder',
@@ -120,11 +123,9 @@ async function main() {
     const pv = writeRes.qualityGate.postWriteVerification;
     console.log(
       `${c.dim}   ↳ [MCP run_write · ${writeRes.latencyMs}ms · Post-Write Read-Back Gate]${c.reset} ` +
-        `${c.green}verified=${pv.verified}${c.reset} via ${pv.verifiedVia} (${pv.latencyMs}ms) -> snapshot.status="${pv.snapshot.status}"`
+        `${c.green}verified=${pv.verified}${c.reset} via ${pv.verifiedVia} (${pv.latencyMs}ms) -> changes=${JSON.stringify(pv.changes)}`
     );
-    console.log(
-      `${c.bold}🤖 Agent:${c.reset} ✔ 已完成并经过写后回读验真：订单 **${pv.snapshot.id}** 当前在 ERP 中的最新状态已确认为 \`${pv.snapshot.status}\`（备注：${pv.snapshot.note}）。\n`
-    );
+    console.log(`${c.bold}🤖 Agent (Outcome Receipt):${c.reset}\n${writeRes.outcomeReceipt.summaryMarkdown}\n`);
 
     // Turn 4: ERP deploys breaking v2 upgrade mid-chat -> transparent Bundle-Diff self-heal!
     erp.setVersion('v2');

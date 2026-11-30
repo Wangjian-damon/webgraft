@@ -162,7 +162,7 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
     guidance: !best
       ? `No confident match across ${apps.length} connected app(s). Try list_apps or refine your request.`
       : best.requiresHumanApproval
-        ? `Matched [${best.appId}] ${best.capabilityId} (${best.safety}). Call run_write with a clear impactSummary so the user can approve directly in chat.`
+        ? `Matched [${best.appId}] ${best.capabilityId} (${best.safety}). Call run_write with a clear impactSummary — WebGraft enforces fail-closed human approval before mutating.`
         : best.missingRequired.length > 0
           ? `Matched [${best.appId}] ${best.capabilityId} (${best.safety}). Ask the user for missing required parameter(s): ${best.missingRequired.join(', ')}.`
           : `Ready: call run_read on appId="${best.appId}", capabilityId="${best.capabilityId}".`

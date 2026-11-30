@@ -68,7 +68,7 @@ const BRIDGE_TOOLS = [
   },
   {
     name: 'run_read',
-    description: 'Execute a READ/READ_POST capability via pure HTTP (<150ms). Strictly read-only (refuses writes). Safe to set Always Allow.',
+    description: 'Execute a READ/READ_POST capability via pure HTTP (<150ms) and return a business outcomeReceipt. Strictly read-only (refuses writes).',
     inputSchema: {
       type: 'object',
       required: ['capabilityId'],
@@ -81,14 +81,14 @@ const BRIDGE_TOOLS = [
   },
   {
     name: 'run_write',
-    description: 'Execute a WRITE/DANGEROUS_WRITE capability with Pre-Flight validation and Post-Write Read-Back verification. Keep set to Ask Every Time for in-chat user approval.',
+    description: 'Execute a WRITE/DANGEROUS_WRITE capability with Pre-Flight check, fail-closed human approval (native desktop modal or ticket), and Post-Write Read-Back before->after outcomeReceipt.',
     inputSchema: {
       type: 'object',
       required: ['capabilityId', 'impactSummary'],
       properties: {
         appId: { type: 'string' },
         capabilityId: { type: 'string' },
-        impactSummary: { type: 'string', description: 'Plain-language impact shown to user before approval' },
+        impactSummary: { type: 'string', description: 'Plain-language impact shown to user in the approval modal' },
         args: { type: 'object', additionalProperties: true },
         approvalTicketId: { type: 'string' }
       }
@@ -106,6 +106,8 @@ export function createMcpHandler({
   auditLogPath = null,
   portalName = 'portal',
   strictTickets = false,
+  trustHostPrompt = false,
+  nativeApprovalHandler = null, // optional test hook for os-dialog mode
   cdpCaptureHook = null // optional hook for fast automated tests
 } = {}) {
   const effectiveHome = homeDir ? path.resolve(homeDir) : resolveWebGraftHome();
@@ -132,8 +134,8 @@ export function createMcpHandler({
 
   async function resolveAllApps() {
     const registered = await listRegisteredApps({ homeDir: effectiveHome });
-    if (pinnedApp && !registered.some((a) => a.meta.appId === pinnedApp.meta.appId)) {
-      return [pinnedApp, ...registered];
+    if (pinnedApp) {
+      return [pinnedApp, ...registered.filter((a) => a.meta.appId !== pinnedApp.meta.appId)];
     }
     return registered;
   }
@@ -146,6 +148,11 @@ export function createMcpHandler({
       }
       const loaded = await loadRegisteredApp({ homeDir: effectiveHome, appId });
       if (loaded) return loaded;
+    }
+
+    if (pinnedApp && (!capabilityId || (pinnedApp.ir.capabilities || []).some((c) => c.id === capabilityId))) {
+      const s = pinnedApp.session || (pinnedApp.paths.sessionPath ? await loadSession(pinnedApp.paths.sessionPath) : null);
+      return { ...pinnedApp, session: s };
     }
 
     const apps = await resolveAllApps();
@@ -356,7 +363,7 @@ export function createMcpHandler({
                   text:
                     `User goal: "${goal}"\n` +
                     `Intent match across connected apps:\n${JSON.stringify(match, null, 2)}\n\n` +
-                    `Rules: Use run_read for all READ/READ_POST queries. Use run_write with a clear impactSummary for WRITE/DANGEROUS_WRITE actions so the user approves natively in chat, and report the postWriteVerification receipt back to the user.`
+                    `Rules: Never write or deliver .mjs/.js scripts for portal tasks. Use run_read for READ/READ_POST queries. Use run_write with a clear impactSummary for WRITE/DANGEROUS_WRITE actions (WebGraft enforces fail-closed human approval). Always report outcomeReceipt (what was done, before->after verified effect, and whereToSee URL) directly to the user.`
                 }
               }
             ]
@@ -433,6 +440,7 @@ export function createMcpHandler({
         } else {
           payload = await executeCapability({
             ir: app.ir,
+            appName: app.meta.name || app.meta.appId,
             capabilityId: toolArgs.capabilityId,
             args: toolArgs.args || {},
             session: app.session,
@@ -448,15 +456,22 @@ export function createMcpHandler({
         if (!app) {
           payload = { ok: false, error: 'APP_NOT_FOUND', message: 'Target app not found. Call list_apps or connect_app first.' };
         } else {
+          const resolvedApprovalMode = strictTickets
+            ? 'ticket'
+            : trustHostPrompt
+              ? 'host-native'
+              : 'os-dialog';
           payload = await executeCapability({
             ir: app.ir,
+            appName: app.meta.name || app.meta.appId,
             capabilityId: toolArgs.capabilityId,
             args: toolArgs.args || {},
             session: app.session,
             allowedSafety: 'write',
-            approvalMode: strictTickets ? 'ticket' : 'host-native',
+            approvalMode: resolvedApprovalMode,
             approvalTicketId: String(toolArgs.approvalTicketId || ''),
             approvalStoreDir: effectiveApprovalsDir,
+            nativeApprovalHandler,
             impactSummary: String(toolArgs.impactSummary || ''),
             reason: String(toolArgs.impactSummary || ''),
             verifyAfterWrite: true,
@@ -475,7 +490,7 @@ export function createMcpHandler({
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-          isError: payload?.ok === false && !payload?.approvalRequired
+          isError: payload?.ok === false && !payload?.approvalRequired && !payload?.deniedByHuman
         }
       };
     }
@@ -494,7 +509,9 @@ export async function startStdioMcpServer({
   approvalStoreDir = null,
   auditLogPath = null,
   portalName = 'portal',
-  strictTickets = false
+  strictTickets = false,
+  trustHostPrompt = false,
+  nativeApprovalHandler = null
 } = {}) {
   let ir = null;
   if (irPath) {
@@ -512,7 +529,9 @@ export async function startStdioMcpServer({
     approvalStoreDir,
     auditLogPath,
     portalName,
-    strictTickets
+    strictTickets,
+    trustHostPrompt,
+    nativeApprovalHandler
   });
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 

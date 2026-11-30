@@ -1,6 +1,114 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export function canUseNativeOsDialog() {
+  if (process.env.WEBGRAFT_HEADLESS === '1' || process.env.CI === 'true') return false;
+  if (process.platform === 'darwin') return true;
+  if (process.platform === 'win32') return true;
+  return false;
+}
+
+function escapeAppleScriptString(str) {
+  return String(str ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r?\n/g, '\\n');
+}
+
+/**
+ * Unforgeable local desktop Human Approval Dialog (macOS osascript / Windows MessageBox).
+ * Fail-closed: default button is ALWAYS "Deny", timeout or dismissal ALWAYS denies.
+ * Zero extra web dashboard or terminal commands required — pops directly over DSH / Claude / Cursor!
+ */
+export async function requestNativeOsApproval({
+  appName = 'portal',
+  capability,
+  impactSummary = '',
+  preview = {},
+  args = {},
+  beforeSnapshot = null,
+  timeoutSec = 55
+}) {
+  const isDanger = capability.safety === 'DANGEROUS_WRITE';
+  const riskHeader = isDanger ? '高危写操作授权 (DANGEROUS_WRITE)' : '敏感写操作授权 (WRITE)';
+  const lines = [
+    `应用系统：${appName}`,
+    `目标操作：${capability.id} [${capability.safety}]`,
+    `执行说明：${impactSummary || capability.description || `${capability.method} ${capability.pathTemplate}`}`,
+    `请求目标：${preview.method || capability.method} ${preview.url || capability.pathTemplate}`,
+    `变更参数：${JSON.stringify(args)}`
+  ];
+  if (beforeSnapshot && typeof beforeSnapshot === 'object') {
+    const brief = Object.entries(beforeSnapshot)
+      .slice(0, 5)
+      .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+      .join(', ');
+    if (brief) lines.push(`当前状态：${brief}`);
+  }
+  lines.push('', 'AI 无法自行绕过此确认。是否批准本次单次执行？');
+  const messageBody = lines.join('\n');
+  const clampedTimeout = Math.max(15, Number(timeoutSec) || 55);
+
+  if (process.platform === 'darwin') {
+    const script =
+      `tell me to activate\n` +
+      `set dlgText to "${escapeAppleScriptString(messageBody)}"\n` +
+      `set dlgTitle to "WebGraft · ${escapeAppleScriptString(riskHeader)}"\n` +
+      `set res to display dialog dlgText with title dlgTitle buttons {"拒绝", "批准本次执行"} default button "拒绝" cancel button "拒绝" with icon ${isDanger ? 'stop' : 'caution'} giving up after ${clampedTimeout}\n` +
+      `if gave up of res then\n` +
+      `  return "TIMEOUT"\n` +
+      `else\n` +
+      `  return button returned of res\n` +
+      `end if`;
+    try {
+      const { stdout } = await execFileAsync('osascript', ['-e', script], {
+        timeout: (clampedTimeout + 10) * 1000
+      });
+      const choice = String(stdout || '').trim();
+      if (choice === '批准本次执行') {
+        return { approved: true, decidedBy: 'human-os-dialog', platform: 'darwin' };
+      }
+      if (choice === 'TIMEOUT') {
+        return { approved: false, code: 'APPROVAL_TIMEOUT', message: 'Human approval dialog timed out (fail-closed).' };
+      }
+      return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
+    } catch (err) {
+      // Clicking cancel button ("拒绝") or pressing Esc causes osascript exit code 1 ("User canceled. (-128)")
+      const msg = String(err?.stderr || err?.message || '');
+      if (/User canceled|-128/i.test(msg)) {
+        return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
+      }
+      return { approved: false, unavailable: true, code: 'OS_DIALOG_UNAVAILABLE', message: `Native OS dialog unavailable: ${msg.slice(0, 160)}` };
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const psMsg = messageBody.replace(/'/g, "''");
+    const psTitle = `WebGraft - ${riskHeader}`.replace(/'/g, "''");
+    const psCmd =
+      `Add-Type -AssemblyName PresentationFramework; ` +
+      `$r = [System.Windows.MessageBox]::Show('${psMsg}', '${psTitle}', 'YesNo', '${isDanger ? 'Error' : 'Warning'}', 'No'); ` +
+      `Write-Output $r`;
+    try {
+      const { stdout } = await execFileAsync('powershell', ['-NoProfile', '-Command', psCmd], {
+        timeout: (clampedTimeout + 10) * 1000
+      });
+      if (String(stdout || '').trim() === 'Yes') {
+        return { approved: true, decidedBy: 'human-os-dialog', platform: 'win32' };
+      }
+      return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
+    } catch (err) {
+      return { approved: false, unavailable: true, code: 'OS_DIALOG_UNAVAILABLE', message: err.message };
+    }
+  }
+
+  return { approved: false, unavailable: true, code: 'OS_DIALOG_UNAVAILABLE', message: 'No desktop GUI dialog available on this platform' };
+}
 
 export function canonicalizeValue(val) {
   if (val === null || val === undefined) return null;

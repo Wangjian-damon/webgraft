@@ -55,7 +55,7 @@ function usage() {
   console.log(`webgraft (v0.1.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
 
 Usage:
-  webgraft mcp [--strict-tickets] [--home ~/.webgraft] [--ir capabilities.json]
+  webgraft mcp [--strict-tickets] [--trust-host-prompt] [--home ~/.webgraft] [--ir capabilities.json]
   webgraft init [--dir .] [--strict-tickets]
   webgraft apps [--home ~/.webgraft]
   webgraft connect <url-or-dist-dir> [--name portal] [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--verify]
@@ -544,6 +544,7 @@ async function main() {
       approvalStoreDir,
       portalName: String(flags.name || 'portal'),
       strictTickets: Boolean(flags['strict-tickets'] || process.env.WEBGRAFT_STRICT_TICKETS === '1'),
+      trustHostPrompt: Boolean(flags['trust-host-prompt'] || process.env.WEBGRAFT_TRUST_HOST_PROMPT === '1'),
       auditLogPath: path.join(homeDir, 'audit.jsonl')
     });
     return;

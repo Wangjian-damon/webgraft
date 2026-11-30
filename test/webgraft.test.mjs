@@ -588,9 +588,15 @@ test('Zero-UI Global Multi-App Bridge: in-chat connect_app auto-auth, cross-app 
 
   try {
     let autoAuthTriggered = false;
+    let nextDialogDecision = { approved: true, decidedBy: 'human-os-dialog' };
+    let lastDialogPayload = null;
     const mcp = createMcpHandler({
       homeDir,
-      strictTickets: false, // Host-native approval mode (run_read Always Allow, run_write Ask Every Time)
+      strictTickets: false, // Default fail-closed desktop OS approval modal mode
+      nativeApprovalHandler: async (dialogInput) => {
+        lastDialogPayload = dialogInput;
+        return nextDialogDecision;
+      },
       cdpCaptureHook: async (targetUrl, opts) => {
         autoAuthTriggered = Boolean(opts.autoDetectAuth);
         return captureSessionViaCdp(targetUrl, {
@@ -686,11 +692,71 @@ test('Zero-UI Global Multi-App Bridge: in-chat connect_app auto-auth, cross-app 
     assert.equal(sneakWrite.ok, false);
     assert.equal(sneakWrite.error, 'READ_ONLY_TOOL_VIOLATION');
 
-    // 5. Gate 3 — run_write (host-native mode) executes AND automatically verifies persisted state via 1ms read-back!
+    // 5a. Gate 2 (Fail-Closed Native OS Dialog — Human DENIES): blocks write, leaves ERP untouched, isError=false so LLM does not retry!
+    nextDialogDecision = { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User clicked Deny' };
+    const denyReply = await mcp.handleRequest({
+      id: 7,
+      method: 'tools/call',
+      params: {
+        name: 'run_write',
+        arguments: {
+          appId: 'acme-erp',
+          capabilityId: 'orders.approveOrder',
+          impactSummary: 'Approve pending order ORD-1001 for Acme Corp',
+          args: { id: 'ORD-1001', note: 'Should NOT be applied' }
+        }
+      }
+    });
+    assert.equal(denyReply.result.isError, false, 'Human denial must return isError=false so harnesses do not retry');
+    const denyRes = JSON.parse(denyReply.result.content[0].text);
+    assert.equal(denyRes.ok, false);
+    assert.equal(denyRes.deniedByHuman, true);
+    assert.equal(denyRes.error, 'APPROVAL_DENIED_BY_HUMAN');
+    assert.equal(denyRes.outcomeReceipt.kind, 'WRITE_CANCELLED_BY_HUMAN');
+    assert.equal(lastDialogPayload.beforeSnapshot.status, 'pending', 'Approval dialog must show live beforeSnapshot');
+
+    // Confirm ERP order was genuinely untouched after human denial
+    const checkStillPending = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 8,
+          method: 'tools/call',
+          params: { name: 'run_read', arguments: { appId: 'acme-erp', capabilityId: 'orders.getOrderDetail', args: { id: 'ORD-1001' } } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(checkStillPending.data.item.status, 'pending');
+    assert.equal(checkStillPending.outcomeReceipt.kind, 'READ_COMPLETED');
+
+    // 5b. Gate 2 (Headless Fail-Closed Fallback): if OS dialog is unavailable, MUST fall back to cryptographic ticket!
+    nextDialogDecision = { approved: false, unavailable: true, code: 'OS_DIALOG_UNAVAILABLE' };
+    const fallbackRes = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 9,
+          method: 'tools/call',
+          params: {
+            name: 'run_write',
+            arguments: {
+              appId: 'acme-erp',
+              capabilityId: 'orders.approveOrder',
+              impactSummary: 'Approve ORD-1001 in headless env',
+              args: { id: 'ORD-1001', note: 'Headless test' }
+            }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(fallbackRes.ok, false);
+    assert.equal(fallbackRes.status, 'APPROVAL_REQUIRED');
+    assert.ok(fallbackRes.ticketId.startsWith('wg_'), 'Unavailable OS dialog must fail closed to strict ticket');
+
+    // 5c. Gate 2 + Gate 3 (Human APPROVES in native OS dialog): executes, verifies via read-back, and delivers before->after outcomeReceipt!
+    nextDialogDecision = { approved: true, decidedBy: 'human-os-dialog' };
     const writeRes = JSON.parse(
       (
         await mcp.handleRequest({
-          id: 7,
+          id: 10,
           method: 'tools/call',
           params: {
             name: 'run_write',
@@ -705,11 +771,17 @@ test('Zero-UI Global Multi-App Bridge: in-chat connect_app auto-auth, cross-app 
       ).result.content[0].text
     );
     assert.equal(writeRes.ok, true);
-    assert.equal(writeRes.approvedBy.channel, 'agent-harness-native');
+    assert.equal(writeRes.approvedBy.channel, 'human-os-dialog');
     assert.equal(writeRes.qualityGate.preFlight.passed, true);
     assert.equal(writeRes.qualityGate.postWriteVerification.verified, true);
     assert.equal(writeRes.qualityGate.postWriteVerification.verifiedVia, 'orders.getOrderDetail');
     assert.equal(writeRes.qualityGate.postWriteVerification.snapshot.status, 'approved');
+    const statusChange = writeRes.qualityGate.postWriteVerification.changes.find((ch) => ch.field === 'status');
+    assert.deepEqual(statusChange, { field: 'status', before: 'pending', after: 'approved' });
+    assert.equal(writeRes.outcomeReceipt.kind, 'WRITE_COMPLETED');
+    assert.match(writeRes.outcomeReceipt.verifiedEffect, /pending.*approved/);
+    assert.match(writeRes.outcomeReceipt.whereToSee, new RegExp(erp.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.match(writeRes.outcomeReceipt.summaryMarkdown, /变更前.*变更后/);
   } finally {
     await erp.close();
     await fs.rm(homeDir, { recursive: true, force: true }).catch(() => {});
