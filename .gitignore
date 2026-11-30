@@ -2,5 +2,7 @@ node_modules/
 .webgraft/
 *.session.json
 capabilities.json
+CAPABILITIES.md
+HANDOFF.md
 .DS_Store
 coverage/
