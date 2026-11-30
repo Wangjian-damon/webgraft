@@ -16,6 +16,7 @@ import { formatTerminalGuide, renderCapabilitiesPlaybook } from '../src/runtime/
 import { diffCapabilityGraphs } from '../src/runtime/diff.mjs';
 import { startStdioMcpServer } from '../src/mcp/server.mjs';
 import { runInitSetup } from '../src/init/setup.mjs';
+import { listRegisteredApps, resolveWebGraftHome, saveRegisteredApp, slugifyAppId } from '../src/runtime/registry.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -51,9 +52,13 @@ function askYesNo(promptText) {
 }
 
 function usage() {
-  console.log(`webgraft (v0.1.0) — Talk to any legacy ERP or admin portal in plain language at pure-HTTP speed
+  console.log(`webgraft (v0.1.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
 
 Usage:
+  webgraft mcp [--strict-tickets] [--home ~/.webgraft] [--ir capabilities.json]
+  webgraft init [--dir .] [--strict-tickets]
+  webgraft apps [--home ~/.webgraft]
+  webgraft connect <url-or-dist-dir> [--name portal] [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--verify]
   webgraft compile <url-or-dist-dir> [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--verify] [--out capabilities.json] [--json]
   webgraft ask "<natural language goal>" [--execute] [--ir capabilities.json] [--session .webgraft/session.json] [--json]
   webgraft verify [--ir capabilities.json] [--session .webgraft/session.json] [--limit 25]
@@ -65,10 +70,7 @@ Usage:
   webgraft capture <url> [--headed] [--attach 9222] [--wait-ms 5000] [--ir capabilities.json] [--session .webgraft/session.json]
   webgraft diff <old-ir.json> <new-ir.json>
   webgraft list [--ir capabilities.json] [--filter <keyword>]
-  webgraft run <capabilityId> [--ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--confirm | --ticket <id>] [--mode page-fetch]
-  webgraft mcp [--ir capabilities.json] [--session .webgraft/session.json] [--name portal]
-  webgraft init [--dir .] [--name portal] [--ir capabilities.json] [--session .webgraft/session.json]
-  webgraft export-config [--name portal] [--ir capabilities.json] [--session .webgraft/session.json]`);
+  webgraft run <capabilityId> [--ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--confirm | --ticket <id>] [--mode page-fetch]`);
 }
 
 async function runAnalyzePipeline(target, flags) {
@@ -121,7 +123,79 @@ async function main() {
     return;
   }
   const { positional, flags } = parseFlags(rest);
-  const approvalStoreDir = path.resolve(String(flags['approvals-dir'] || '.webgraft/approvals'));
+  const homeDir = resolveWebGraftHome(flags.home ? String(flags.home) : '');
+  const approvalStoreDir = path.resolve(String(flags['approvals-dir'] || path.join(homeDir, 'approvals')));
+
+  if (cmd === 'apps') {
+    const apps = await listRegisteredApps({ homeDir });
+    console.log(
+      JSON.stringify(
+        {
+          homeDir,
+          total: apps.length,
+          apps: apps.map((a) => ({
+            appId: a.meta.appId,
+            name: a.meta.name,
+            baseUrl: a.meta.baseUrl,
+            stats: a.ir.stats,
+            hasSession: Boolean(a.session?.cookies?.length || a.session?.bearerToken),
+            updatedAt: a.meta.updatedAt
+          }))
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === 'connect') {
+    const target = positional[0];
+    if (!target) throw new Error('connect requires <url-or-dist-dir>');
+    const t0 = performance.now();
+    const appId = slugifyAppId(flags.name ? String(flags.name) : target);
+    const analyzed = await runAnalyzePipeline(target, flags);
+    let session = null;
+    if (analyzed.isUrl && (flags.headed || flags.attach)) {
+      const captured = await captureSessionViaCdp(target, {
+        headed: Boolean(flags.headed),
+        autoDetectAuth: Boolean(flags.headed),
+        attachPort: flags.attach ? Number(flags.attach) : undefined,
+        waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : undefined,
+        allowCrossOrigin: Boolean(flags['allow-cross-origin'])
+      });
+      session = captured.session;
+      analyzed.allCandidates.push(...captured.runtimeCandidates);
+    }
+    const ir = mergeCapabilities(analyzed.allCandidates, analyzed.meta);
+    let verifyReport = null;
+    if (flags.verify !== false && analyzed.isUrl) {
+      verifyReport = await verifyReadCapabilities({ ir, session });
+    }
+    const saved = await saveRegisteredApp({
+      homeDir,
+      appId,
+      name: flags.name ? String(flags.name) : appId,
+      ir,
+      session
+    });
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          appId: saved.meta.appId,
+          homeDir,
+          elapsedMs: Math.round(performance.now() - t0),
+          stats: ir.stats,
+          readiness: verifyReport?.readinessSummary || undefined,
+          session: redactSession(session)
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
 
   if (cmd === 'compile') {
     const target = positional[0];
@@ -461,27 +535,26 @@ async function main() {
   }
 
   if (cmd === 'mcp') {
-    const irPath = path.resolve(String(flags.ir || 'capabilities.json'));
-    const sessionPath = path.resolve(String(flags.session || '.webgraft/session.json'));
+    const irPath = flags.ir ? path.resolve(String(flags.ir)) : null;
+    const sessionPath = flags.session ? path.resolve(String(flags.session)) : null;
     await startStdioMcpServer({
+      homeDir,
       irPath,
       sessionPath,
       approvalStoreDir,
       portalName: String(flags.name || 'portal'),
-      auditLogPath: path.resolve('.webgraft/audit.jsonl')
+      strictTickets: Boolean(flags['strict-tickets'] || process.env.WEBGRAFT_STRICT_TICKETS === '1'),
+      auditLogPath: path.join(homeDir, 'audit.jsonl')
     });
     return;
   }
 
   if (cmd === 'init') {
-    const irPath = path.resolve(String(flags.ir || 'capabilities.json'));
-    const sessionPath = path.resolve(String(flags.session || '.webgraft/session.json'));
-    const portalName = String(flags.name || 'portal');
+    const portalName = String(flags.name || 'webgraft');
     const result = await runInitSetup({
       targetDir: flags.dir ? String(flags.dir) : process.cwd(),
       portalName,
-      irPath,
-      sessionPath,
+      strictTickets: Boolean(flags['strict-tickets']),
       cliEntryPath: __filename
     });
     console.log(JSON.stringify(result, null, 2));

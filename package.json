@@ -35,6 +35,8 @@
     "test": "node --test test/*.test.mjs",
     "bench": "node scripts/benchmark.mjs",
     "demo": "node scripts/demo-showhn.mjs",
+    "demo:chat": "node scripts/demo-chat.mjs",
+    "playground": "node scripts/playground.mjs",
     "blind-test": "node scripts/blind-test.mjs"
   },
   "dependencies": {

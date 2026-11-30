@@ -327,6 +327,41 @@ function waitForEnter(promptText) {
   });
 }
 
+const AUTH_COOKIE_HINT = /(sid|session|sess|token|auth|jwt|sso|login|access)/i;
+
+/**
+ * Poll the open Chrome window until a new auth cookie, Bearer header, or CSRF token appears —
+ * enabling zero-terminal-friction login directly from inside an AI Agent chat!
+ */
+async function waitForAutoAuth({ browser, origin, requests, initialCookieSig, timeoutMs = 90000, pollMs = 300 }) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const cookies = await browser.getCookies([origin]).catch(() => []);
+    const currentSig = cookies.map((c) => `${c.name}=${c.value}`).sort().join(';');
+    const hasNewAuthCookie =
+      currentSig !== initialCookieSig &&
+      cookies.some((c) => AUTH_COOKIE_HINT.test(c.name) || (c.value && c.value.length >= 12));
+
+    let hasRuntimeAuthHeader = false;
+    for (const item of requests.values()) {
+      for (const [hk, hv] of Object.entries(item.headers || {})) {
+        if (/^(authorization|x-csrf-token|x-xsrf-token)$/i.test(hk) && hv) {
+          hasRuntimeAuthHeader = true;
+          break;
+        }
+      }
+      if (hasRuntimeAuthHeader) break;
+    }
+
+    if (hasNewAuthCookie || hasRuntimeAuthHeader) {
+      await new Promise((r) => setTimeout(r, 350)); // brief settle to capture follow-up init requests
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  return false;
+}
+
 /**
  * Capture live XHR/Fetch network traffic + authenticated session cookies/CSRF via CDP.
  * Supports:
@@ -386,8 +421,33 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       await browser.navigate(targetUrl);
     }
 
+    const initialCookies = await browser.getCookies([origin]).catch(() => []);
+    const initialCookieSig = initialCookies.map((c) => `${c.name}=${c.value}`).sort().join(';');
+
     if (typeof options.interact === 'function') {
-      await options.interact(browser);
+      if (options.autoDetectAuth) {
+        // Run interaction concurrently with auto-auth detector (lets tests verify auto-detection cleanly!)
+        await Promise.all([
+          options.interact(browser),
+          waitForAutoAuth({
+            browser,
+            origin,
+            requests,
+            initialCookieSig,
+            timeoutMs: options.waitMs ?? 15000
+          })
+        ]);
+      } else {
+        await options.interact(browser);
+      }
+    } else if (options.autoDetectAuth) {
+      await waitForAutoAuth({
+        browser,
+        origin,
+        requests,
+        initialCookieSig,
+        timeoutMs: options.waitMs ?? 90000
+      });
     } else if (options.headed) {
       if (process.stdin.isTTY) {
         await waitForEnter('\n[webgraft] Log in and click a few views in the Chrome window, then press ENTER to capture...\n');

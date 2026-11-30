@@ -5,10 +5,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#快速开始)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#实测基准与真实生产站盲测)
-[![Tests](https://img.shields.io/badge/Tests-6%2F6%20passing-22c55e.svg)](#快速开始)
+[![Tests](https://img.shields.io/badge/Tests-7%2F7%20passing-22c55e.svg)](#快速开始)
 
-> **别再让 AI 每天启动 1 万次 Chrome 盲点网页——直接用自然语言指挥你的老旧 ERP 与管理后台。**
-> **WebGraft** 把企业内部后台、老旧 ERP/CRM 与无 API Web 系统编译为 **提速 100×、经过实测验真的纯 HTTP MCP Server & CLI**，并提供 **中英双语自然语言意图命中**、**防 AI 绕过的参数绑定人类审批门禁**、**继承真实员工 RBAC** 与 **Bundle-Diff 发版自愈**。
+> **零新界面！留在你正在用的 Claude Code、Cursor、Antigravity 或 OpenClaw 对话框里，直接用自然语言以 100× 纯 HTTP 速度操控任意老旧 ERP 与企业内部后台。**
+> **WebGraft** 是一个寄生在现有 Agent 内的全局多系统隐形桥接器（`~/.webgraft/apps/`）：通过 **前端 Bundle AST + 可选源码/OpenAPI** 自动编译，严格隔离 **`run_read`（始终允许）** 与 **`run_write`（借力 Agent 宿主原生确认弹窗 + 写后回读验真质量门禁）**，并在后台发版改接口时 **毫秒级 Bundle-Diff 自动自愈**。
 
 ---
 
@@ -52,33 +52,25 @@
 要求 **Node.js >= 22**（原生 `fetch` + 原生 `WebSocket` CDP；核心仅依赖 `oxc-parser`）。
 
 ```bash
-# 1. 运行 20 秒完整 Show HN 终端演示（极速对比 + RBAC 拦截 + v1→v2 自愈）
-npm run demo
+# 1. 运行零界面纯对话实战演示（对话内一键接入 -> 纯 HTTP 查询 -> 宿主原生审批 -> 写后回读验真 -> v2 发版自愈）
+npm run demo:chat
 
-# 2. 一行编译任意已授权 Web 后台（弹出可见浏览器完成 SSO/扫码登录 + 安全 READ 验真）
-npx webgraft compile https://admin.your-company.internal --headed --verify
+# 2. 一次性把 WebGraft 挂进你常用的 AI Agent（Claude Code / Cursor / Antigravity / OpenClaw）
+claude mcp add webgraft -- npx -y webgraft mcp
+#    推荐宿主权限配置：
+#    • 始终允许（Always Allow）：connect_app, list_apps, match_intent, describe_capability, run_read
+#    • 每次询问（Ask Every Time）：run_write（直接在对话里弹出原生同意/拒绝确认！）
+#    （无 IDE 弹窗的飞书/Slack/OpenClaw 机器人可加 --strict-tickets 启用加密单次审批票据）
 
-#    或直接挂载当前已登录的 Chrome 标签页（--remote-debugging-port=9222）
-npx webgraft compile https://admin.your-company.internal --attach 9222
+# 3. 之后直接留在 Agent 对话框里说话，无需打开任何新后台：
+#    “帮我连上公司内网 ERP https://erp.company.internal”
+#    “查一下 Acme 还没审批的订单，看看 US-WEST 仓库库存够不够”
+#    “把 ORD-1001 审批通过” → 聊天框原生点同意 → 1ms 写后回读验真返回实证状态！
 
-#    或直接分析本地脱敏 dist/ 目录 + 可选源码仓与 OpenAPI
-npx webgraft compile ./dist --repo ./src --openapi ./openapi.json
-
-# 3. 一键生成 AI Agent SKILL.md + Claude Code / Cursor MCP 配置
-npx webgraft init --name acme-erp --ir capabilities.json --session .webgraft/session.json
-
-# 4. 直接用自然语言指挥系统（无需懂任何接口名，自动命中并抽取参数）
+# 4. 独立 CLI 命令（可选）
+npx webgraft connect https://erp.company.internal --name acme-erp --headed --verify
+npx webgraft apps
 npx webgraft ask "帮我查一下 Acme 待审批的订单" --execute
-npx webgraft ask "帮我看看 US-WEST 仓库库存" --execute
-
-# 5. 敏感写操作人类授权（MCP 模式下 AI 绝不能自批，参数防篡改、单次有效）
-npx webgraft approvals --pending
-npx webgraft approve <ticketId>
-npx webgraft approve-ui          # 启动仅监听 127.0.0.1 的本机一键审批网页
-
-# 6. 对比发版差异或启动超薄 MCP Server（4 个元工具 + 自动暴露 CAPABILITIES.md 指南）
-npx webgraft diff capabilities-v1.json capabilities-v2.json
-npx webgraft mcp --ir capabilities.json --session .webgraft/session.json
 ```
 
 ---

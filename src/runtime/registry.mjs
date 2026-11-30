@@ -1,0 +1,170 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { loadSession, saveSession } from './session-store.mjs';
+import { matchUserIntent } from './intent-router.mjs';
+import { renderCapabilitiesPlaybook } from './playbook.mjs';
+
+export function resolveWebGraftHome(overrideHome = '') {
+  return path.resolve(overrideHome || process.env.WEBGRAFT_HOME || path.join(os.homedir(), '.webgraft'));
+}
+
+export function slugifyAppId(input) {
+  const raw = String(input || 'portal').trim();
+  let base = raw;
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      base = u.port ? `${u.hostname}-${u.port}` : u.hostname;
+    } catch {
+      base = raw;
+    }
+  }
+  const slug = base
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return slug || 'portal';
+}
+
+export function getAppPaths(homeDir, appId) {
+  const safeId = slugifyAppId(appId);
+  const appDir = path.join(homeDir, 'apps', safeId);
+  return {
+    appId: safeId,
+    appDir,
+    metaPath: path.join(appDir, 'meta.json'),
+    irPath: path.join(appDir, 'capabilities.json'),
+    playbookPath: path.join(appDir, 'CAPABILITIES.md'),
+    sessionPath: path.join(appDir, 'session.json'),
+    approvalsDir: path.join(homeDir, 'approvals'),
+    auditLogPath: path.join(homeDir, 'audit.jsonl')
+  };
+}
+
+export async function saveRegisteredApp({ homeDir, appId, name, ir, session = null }) {
+  const paths = getAppPaths(homeDir, appId || name || ir?.target?.baseUrl || 'portal');
+  await fs.mkdir(paths.appDir, { recursive: true, mode: 0o700 });
+
+  const meta = {
+    appId: paths.appId,
+    name: name || paths.appId,
+    baseUrl: ir?.target?.baseUrl || '',
+    apiBaseUrls: ir?.target?.apiBaseUrls || [],
+    bundleHash: ir?.target?.bundleHash || '',
+    stats: ir?.stats || {},
+    updatedAt: new Date().toISOString()
+  };
+
+  await fs.writeFile(paths.metaPath, JSON.stringify(meta, null, 2), 'utf8');
+  await fs.writeFile(paths.irPath, JSON.stringify(ir, null, 2), 'utf8');
+  await fs.writeFile(paths.playbookPath, renderCapabilitiesPlaybook(ir, { portalName: meta.name }), 'utf8');
+  if (session) {
+    await saveSession(paths.sessionPath, session);
+  }
+  return { meta, paths };
+}
+
+export async function loadRegisteredApp({ homeDir, appId }) {
+  const paths = getAppPaths(homeDir, appId);
+  try {
+    const [metaRaw, irRaw, session] = await Promise.all([
+      fs.readFile(paths.metaPath, 'utf8'),
+      fs.readFile(paths.irPath, 'utf8'),
+      loadSession(paths.sessionPath)
+    ]);
+    return {
+      meta: JSON.parse(metaRaw),
+      ir: JSON.parse(irRaw),
+      session,
+      paths
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function listRegisteredApps({ homeDir }) {
+  const appsRoot = path.join(homeDir, 'apps');
+  let entries;
+  try {
+    entries = await fs.readdir(appsRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const apps = [];
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const loaded = await loadRegisteredApp({ homeDir, appId: e.name });
+    if (loaded) apps.push(loaded);
+  }
+  return apps.sort((a, b) => a.meta.appId.localeCompare(b.meta.appId));
+}
+
+/**
+ * Route a plain-language user request across ALL connected apps in the global registry
+ * (or scope to a specific appId if provided).
+ */
+export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit = 5, inMemoryApps = null }) {
+  let apps;
+  if (inMemoryApps) {
+    apps = appId ? inMemoryApps.filter((a) => a.meta.appId === appId) : inMemoryApps;
+  } else if (appId) {
+    const one = await loadRegisteredApp({ homeDir, appId });
+    apps = one ? [one] : [];
+  } else {
+    apps = await listRegisteredApps({ homeDir });
+  }
+
+  if (apps.length === 0) {
+    return {
+      query,
+      connectedApps: 0,
+      recommended: null,
+      candidates: [],
+      guidance: 'No web apps connected yet. Call connect_app(url) first to graft a portal.'
+    };
+  }
+
+  const allCandidates = [];
+  const concepts = new Set();
+  const qLower = String(query || '').toLowerCase();
+
+  for (const app of apps) {
+    const res = matchUserIntent(app.ir, query, { limit });
+    for (const c of res.detectedConcepts || []) concepts.add(c);
+    // Boost if the user explicitly named this app (e.g. "in crm" / "在 ERP 里")
+    const nameTokens = `${app.meta.appId} ${app.meta.name}`.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+    const appMentioned = nameTokens.some((t) => qLower.includes(t));
+
+    for (const cand of res.candidates || []) {
+      allCandidates.push({
+        appId: app.meta.appId,
+        appName: app.meta.name,
+        ...cand,
+        score: cand.score + (appMentioned ? 22 : 0),
+        recommendedTool: cand.requiresHumanApproval ? 'run_write' : 'run_read'
+      });
+    }
+  }
+
+  allCandidates.sort((a, b) => b.score - a.score);
+  const top = allCandidates.slice(0, limit);
+  const best = top[0] || null;
+
+  return {
+    query,
+    connectedApps: apps.length,
+    detectedConcepts: [...concepts],
+    recommended: best,
+    candidates: top,
+    guidance: !best
+      ? `No confident match across ${apps.length} connected app(s). Try list_apps or refine your request.`
+      : best.requiresHumanApproval
+        ? `Matched [${best.appId}] ${best.capabilityId} (${best.safety}). Call run_write with a clear impactSummary so the user can approve directly in chat.`
+        : best.missingRequired.length > 0
+          ? `Matched [${best.appId}] ${best.capabilityId} (${best.safety}). Ask the user for missing required parameter(s): ${best.missingRequired.join(', ')}.`
+          : `Ready: call run_read on appId="${best.appId}", capabilityId="${best.capabilityId}".`
+  };
+}

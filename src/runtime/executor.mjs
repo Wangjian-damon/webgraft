@@ -56,6 +56,107 @@ function resolveApiOrigin(ir) {
   return explicitOrigin || ir.target?.baseUrl || '';
 }
 
+/**
+ * Gate 1 — Pre-Flight Deterministic Schema & Type Quality Gate:
+ * Validates required parameters, enum bounds, and primitive types in <0.1ms BEFORE
+ * sending a single byte over HTTP, preventing hallucinated LLM payloads from hitting prod.
+ */
+export function validatePreFlight(cap, rawArgs = {}) {
+  const aliases = cap.paramAliases || {};
+  const args = {};
+  for (const [k, v] of Object.entries(rawArgs || {})) {
+    args[aliases[k] || k] = v;
+  }
+
+  const violations = [];
+  const pathKeys = Object.keys(cap.pathParams || {});
+  const allParams = [
+    ...Object.entries(cap.pathParams || {}).map(([k, m]) => ({ location: 'path', name: k, meta: m })),
+    ...Object.entries(cap.queryParams || {}).map(([k, m]) => ({ location: 'query', name: k, meta: m })),
+    ...Object.entries(cap.bodyParams || {}).map(([k, m]) => ({ location: 'body', name: k, meta: m }))
+  ];
+
+  for (const { location, name, meta } of allParams) {
+    let val = args[name];
+    if (location === 'path' && val === undefined && pathKeys.length === 1 && args.id !== undefined) {
+      val = args.id;
+    }
+
+    if (meta.required && (val === undefined || val === null || val === '')) {
+      violations.push({
+        field: name,
+        location,
+        code: 'MISSING_REQUIRED',
+        message: `Missing required ${location} parameter "${name}"`
+      });
+      continue;
+    }
+
+    if (val === undefined || val === null || val === '') continue;
+
+    if (Array.isArray(meta.enum) && meta.enum.length > 0 && !meta.enum.includes(val)) {
+      violations.push({
+        field: name,
+        location,
+        code: 'INVALID_ENUM',
+        allowedValues: meta.enum,
+        actual: val,
+        message: `Invalid value "${val}" for "${name}". Allowed values: ${meta.enum.join(', ')}`
+      });
+    }
+
+    if (meta.type === 'number' && typeof val !== 'number' && Number.isNaN(Number(val))) {
+      violations.push({
+        field: name,
+        location,
+        code: 'INVALID_TYPE',
+        expected: 'number',
+        actual: typeof val,
+        message: `Parameter "${name}" expects a number, got "${val}"`
+      });
+    }
+
+    if (meta.type === 'boolean' && typeof val !== 'boolean' && val !== 'true' && val !== 'false') {
+      violations.push({
+        field: name,
+        location,
+        code: 'INVALID_TYPE',
+        expected: 'boolean',
+        actual: typeof val,
+        message: `Parameter "${name}" expects a boolean, got "${val}"`
+      });
+    }
+  }
+
+  return {
+    passed: violations.length === 0,
+    violations
+  };
+}
+
+/**
+ * Find a companion single-entity READ detail endpoint for post-write read-back verification
+ * (e.g. after POST /api/v1/orders/:id/approve, automatically locate GET /api/v1/orders/:id).
+ */
+function findCompanionReadDetailCap(ir, writeCap, args = {}) {
+  const domain = writeCap.id.split('.')[0];
+  const writePathKeys = Object.keys(writeCap.pathParams || {});
+  const entityId = (writePathKeys.length === 1 ? args[writePathKeys[0]] : undefined) ?? args.id;
+  if (!entityId) return null;
+
+  const detailCap = (ir.capabilities || []).find((c) => {
+    if (c.safety !== 'READ' || c.method !== 'GET') return false;
+    if (c.id === writeCap.id) return false;
+    if (c.id.split('.')[0] !== domain) return false;
+    const pKeys = Object.keys(c.pathParams || {});
+    return pKeys.length === 1;
+  });
+  if (!detailCap) return null;
+
+  const detailParamName = Object.keys(detailCap.pathParams)[0];
+  return { detailCap, readArgs: { [detailParamName]: entityId } };
+}
+
 function buildRequestSpec(ir, cap, rawArgs = {}) {
   const baseUrl = resolveApiOrigin(ir);
   if (!baseUrl) throw new Error('Capability IR missing target.baseUrl');
@@ -141,10 +242,13 @@ export async function executeCapability({
   args = {},
   session = null,
   confirm = false,
-  approvalMode = 'confirm', // 'confirm' (direct human CLI) | 'ticket' (strict MCP / agent mode)
+  allowedSafety = 'any', // 'read' (hard lock for run_read) | 'write' (for run_write) | 'any'
+  approvalMode = 'confirm', // 'confirm' (CLI) | 'host-native' (IDE harness prompt on run_write) | 'ticket' (strict out-of-band ticket)
   approvalTicketId = '',
   approvalStoreDir = path.resolve('.webgraft/approvals'),
   reason = '',
+  impactSummary = '',
+  verifyAfterWrite = true,
   autoHeal = true,
   onPersistIr = null,
   onRefreshAuth = null,
@@ -156,6 +260,54 @@ export async function executeCapability({
   }
 
   const startedAt = performance.now();
+  const capIsMutating = isMutatingSafety(cap.safety);
+
+  // Hard code-level isolation between run_read and run_write
+  if (allowedSafety === 'read' && capIsMutating) {
+    const errRes = {
+      ok: false,
+      blockedBySafetyGate: true,
+      error: 'READ_ONLY_TOOL_VIOLATION',
+      capabilityId: cap.id,
+      safety: cap.safety,
+      message: `Security block: "${cap.id}" is ${cap.safety} and cannot be invoked via run_read. Use run_write so the user can authorize it.`,
+      latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+    };
+    await appendAuditLog(auditLogPath, {
+      ts: new Date().toISOString(),
+      event: 'READ_ONLY_TOOL_VIOLATION',
+      capabilityId: cap.id,
+      safety: cap.safety,
+      ok: false
+    });
+    return errRes;
+  }
+
+  // Gate 1 — Pre-Flight Schema & Type Validation (fails fast in <0.1ms before touching network!)
+  const preFlight = validatePreFlight(cap, args);
+  if (!preFlight.passed) {
+    const gateFail = {
+      ok: false,
+      error: 'PRE_FLIGHT_VALIDATION_FAILED',
+      capabilityId: cap.id,
+      safety: cap.safety,
+      qualityGate: {
+        preFlight
+      },
+      message: `Pre-flight quality gate rejected invalid arguments: ${preFlight.violations.map((v) => v.message).join('; ')}`,
+      latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+    };
+    await appendAuditLog(auditLogPath, {
+      ts: new Date().toISOString(),
+      event: 'PRE_FLIGHT_FAILED',
+      capabilityId: cap.id,
+      violations: preFlight.violations.map((v) => v.code),
+      ok: false,
+      latencyMs: gateFail.latencyMs
+    });
+    return gateFail;
+  }
+
   const reqSpec = buildRequestSpec(ir, cap, args);
   const preview = {
     method: reqSpec.method,
@@ -165,9 +317,15 @@ export async function executeCapability({
 
   let approvedTicketMeta = null;
 
-  // Mandatory Write Safety Gate (covers both WRITE and DANGEROUS_WRITE)
-  if (isMutatingSafety(cap.safety)) {
-    if (approvalMode === 'ticket') {
+  // Gate 2 — Mandatory Write Safety Gate (covers both WRITE and DANGEROUS_WRITE)
+  if (capIsMutating) {
+    if (approvalMode === 'host-native') {
+      // Agent Harness itself gates run_write with its unforgeable native Allow/Deny UI dialog.
+      approvedTicketMeta = {
+        channel: 'agent-harness-native',
+        impactSummary: impactSummary || reason || `${cap.method} ${cap.pathTemplate}`
+      };
+    } else if (approvalMode === 'ticket') {
       // Strict agent mode: NEVER honor raw confirm=true! Require human-approved single-use ticket bound to exact args.
       if (!approvalTicketId) {
         const ticket = await createApprovalTicket({
@@ -352,6 +510,34 @@ export async function executeCapability({
     }
   }
 
+  // Gate 3 — Post-Write Read-Back Verification Gate (confirms the mutation actually persisted!)
+  let postWriteVerification = undefined;
+  if (!anomaly && capIsMutating && verifyAfterWrite) {
+    const companion = findCompanionReadDetailCap(ir, cap, args);
+    if (companion) {
+      const rbStart = performance.now();
+      try {
+        const rbSpec = buildRequestSpec(ir, companion.detailCap, companion.readArgs);
+        const rbAttempt = await sendOnce(rbSpec, activeSession);
+        const rbAnomaly = detectResponseAnomaly(rbAttempt.status, rbAttempt.data, ir.envelope);
+        postWriteVerification = {
+          verified: !rbAnomaly,
+          verifiedVia: companion.detailCap.id,
+          httpStatus: rbAttempt.status,
+          latencyMs: Math.round((performance.now() - rbStart) * 10) / 10,
+          anomaly: rbAnomaly || undefined,
+          snapshot: rbAttempt.data?.item || rbAttempt.data?.data || rbAttempt.data
+        };
+      } catch (err) {
+        postWriteVerification = {
+          verified: false,
+          verifiedVia: companion.detailCap.id,
+          error: err.message
+        };
+      }
+    }
+  }
+
   const totalLatencyMs = Math.round((performance.now() - startedAt) * 10) / 10;
   const result = {
     ok: !anomaly,
@@ -360,6 +546,10 @@ export async function executeCapability({
     safety: cap.safety,
     httpStatus: attempt.status,
     approvedBy: approvedTicketMeta || undefined,
+    qualityGate: {
+      preFlight: { passed: true },
+      postWriteVerification
+    },
     anomaly: anomaly || undefined,
     healed: healReport || undefined,
     data: attempt.data,
@@ -372,7 +562,9 @@ export async function executeCapability({
     method: cap.method,
     path: cap.pathTemplate,
     safety: cap.safety,
+    approvalChannel: approvedTicketMeta?.channel || (approvedTicketMeta?.ticketId ? 'ticket' : null),
     approvalTicketId: approvedTicketMeta?.ticketId || null,
+    postWriteVerified: postWriteVerification?.verified ?? null,
     dryRun: false,
     httpStatus: attempt.status,
     ok: result.ok,

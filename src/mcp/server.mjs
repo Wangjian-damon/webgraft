@@ -1,76 +1,267 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
-import { executeCapability } from '../runtime/executor.mjs';
-import { loadSession } from '../runtime/session-store.mjs';
-import { matchUserIntent } from '../runtime/intent-router.mjs';
+import { analyzeLiveUrl, analyzeLocalDirectory } from '../extract/bundle-loader.mjs';
+import { findOpenApiInRepo, loadOpenApiSource } from '../extract/openapi-loader.mjs';
+import { mergeCapabilities } from '../ir/schema.mjs';
+import { captureSessionViaCdp } from '../cdp/browser.mjs';
+import { executeCapability, verifyReadCapabilities } from '../runtime/executor.mjs';
+import { loadSession, redactSession } from '../runtime/session-store.mjs';
 import { renderCapabilitiesPlaybook } from '../runtime/playbook.mjs';
+import {
+  getAppPaths,
+  listRegisteredApps,
+  loadRegisteredApp,
+  matchIntentAcrossApps,
+  resolveWebGraftHome,
+  saveRegisteredApp,
+  slugifyAppId
+} from '../runtime/registry.mjs';
 
-const PROGRESSIVE_TOOLS = [
+const BRIDGE_TOOLS = [
   {
-    name: 'match_intent',
-    description:
-      'Match a plain-language user request (English or Chinese) to the best compiled capabilities, returning suggested parameters, missing required fields, and whether human approval is required.',
+    name: 'connect_app',
+    description: 'Compile and register an authorized web app / ERP into ~/.webgraft/apps/ via JS bundle AST (+ optional repo/OpenAPI & auto-login capture).',
     inputSchema: {
       type: 'object',
-      required: ['request'],
+      required: ['url'],
       properties: {
-        request: { type: 'string', description: 'User goal in natural language, e.g. "list pending orders for Acme" or "帮我查库存"' },
-        limit: { type: 'number', description: 'Max candidate matches to return (default 5)' }
+        url: { type: 'string', description: 'Portal URL or local dist/ path' },
+        name: { type: 'string', description: 'Short app ID (e.g. acme-erp)' },
+        repoPath: { type: 'string' },
+        openApiPath: { type: 'string' },
+        login: { type: 'string', enum: ['none', 'auto', 'headed', 'attach'] },
+        attachPort: { type: 'number' },
+        verify: { type: 'boolean' }
       }
     }
   },
   {
-    name: 'search_capabilities',
-    description: 'Search compiled web app capabilities by keyword or safety tier (READ / READ_POST / WRITE / DANGEROUS_WRITE).',
+    name: 'list_apps',
+    description: 'List all connected web apps with capability counts and session status.',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'match_intent',
+    description: 'Route a plain-language request (EN/ZH) across connected apps, returning capabilityId, extracted args, missing params, and recommended tool (run_read/run_write).',
     inputSchema: {
       type: 'object',
+      required: ['request'],
       properties: {
-        query: { type: 'string', description: 'Optional keyword filter' },
-        safety: { type: 'string', enum: ['READ', 'READ_POST', 'WRITE', 'DANGEROUS_WRITE'] }
+        request: { type: 'string' },
+        appId: { type: 'string' },
+        limit: { type: 'number' }
       }
     }
   },
   {
     name: 'describe_capability',
-    description: 'Return exact parameter schema, readiness status, evidence sources, and risk tier for one capability ID.',
+    description: 'Return exact param schema, enums, readiness, and safety tier for one capability.',
     inputSchema: {
       type: 'object',
       required: ['capabilityId'],
       properties: {
+        appId: { type: 'string' },
         capabilityId: { type: 'string' }
       }
     }
   },
   {
-    name: 'invoke_capability',
-    description:
-      'Invoke a compiled pure-HTTP capability. READ actions run immediately. WRITE/DANGEROUS_WRITE actions cannot be self-approved by AI: calling without approvalTicketId creates a pending human approval ticket; retry only after the human approves that exact ticketId.',
+    name: 'run_read',
+    description: 'Execute a READ/READ_POST capability via pure HTTP (<150ms). Strictly read-only (refuses writes). Safe to set Always Allow.',
     inputSchema: {
       type: 'object',
       required: ['capabilityId'],
       properties: {
+        appId: { type: 'string' },
         capabilityId: { type: 'string' },
+        args: { type: 'object', additionalProperties: true }
+      }
+    }
+  },
+  {
+    name: 'run_write',
+    description: 'Execute a WRITE/DANGEROUS_WRITE capability with Pre-Flight validation and Post-Write Read-Back verification. Keep set to Ask Every Time for in-chat user approval.',
+    inputSchema: {
+      type: 'object',
+      required: ['capabilityId', 'impactSummary'],
+      properties: {
+        appId: { type: 'string' },
+        capabilityId: { type: 'string' },
+        impactSummary: { type: 'string', description: 'Plain-language impact shown to user before approval' },
         args: { type: 'object', additionalProperties: true },
-        reason: { type: 'string', description: 'Plain-language reason shown to the human in the approval prompt' },
-        approvalTicketId: {
-          type: 'string',
-          description: 'Single-use ticketId explicitly approved by the human via `webgraft approve <ticketId>` or `webgraft approve-ui`'
-        }
+        approvalTicketId: { type: 'string' }
       }
     }
   }
 ];
 
 export function createMcpHandler({
-  ir,
+  homeDir = null,
+  ir = null,
   irPath = null,
   sessionPath = null,
   session = null,
-  approvalStoreDir = path.resolve('.webgraft/approvals'),
+  approvalStoreDir = null,
   auditLogPath = null,
-  portalName = 'portal'
-}) {
+  portalName = 'portal',
+  strictTickets = false,
+  cdpCaptureHook = null // optional hook for fast automated tests
+} = {}) {
+  const effectiveHome = homeDir ? path.resolve(homeDir) : resolveWebGraftHome();
+  const effectiveApprovalsDir = approvalStoreDir || path.join(effectiveHome, 'approvals');
+  const effectiveAuditPath = auditLogPath || path.join(effectiveHome, 'audit.jsonl');
+
+  // Optional single-app pinned mode (when caller passes an explicit ir object)
+  const pinnedApp = ir
+    ? {
+        meta: {
+          appId: slugifyAppId(portalName),
+          name: portalName,
+          baseUrl: ir.target?.baseUrl || '',
+          stats: ir.stats || {}
+        },
+        ir,
+        session,
+        paths: {
+          irPath,
+          sessionPath
+        }
+      }
+    : null;
+
+  async function resolveAllApps() {
+    const registered = await listRegisteredApps({ homeDir: effectiveHome });
+    if (pinnedApp && !registered.some((a) => a.meta.appId === pinnedApp.meta.appId)) {
+      return [pinnedApp, ...registered];
+    }
+    return registered;
+  }
+
+  async function resolveTargetApp(appId, capabilityId = '') {
+    if (appId) {
+      if (pinnedApp && pinnedApp.meta.appId === appId) {
+        const s = pinnedApp.session || (pinnedApp.paths.sessionPath ? await loadSession(pinnedApp.paths.sessionPath) : null);
+        return { ...pinnedApp, session: s };
+      }
+      const loaded = await loadRegisteredApp({ homeDir: effectiveHome, appId });
+      if (loaded) return loaded;
+    }
+
+    const apps = await resolveAllApps();
+    if (apps.length === 1) {
+      const only = apps[0];
+      const s = only.session || (only.paths?.sessionPath ? await loadSession(only.paths.sessionPath) : null);
+      return { ...only, session: s };
+    }
+    if (capabilityId) {
+      const matched = apps.find((a) => (a.ir.capabilities || []).some((c) => c.id === capabilityId));
+      if (matched) {
+        const s = matched.session || (matched.paths?.sessionPath ? await loadSession(matched.paths.sessionPath) : null);
+        return { ...matched, session: s };
+      }
+    }
+    return null;
+  }
+
+  async function handleConnectApp(args) {
+    const target = String(args.url || '').trim();
+    if (!target) return { ok: false, error: 'MISSING_URL', message: 'connect_app requires url' };
+
+    const isUrl = /^https?:\/\//i.test(target);
+    const appId = slugifyAppId(args.name || target);
+    const paths = getAppPaths(effectiveHome, appId);
+    const t0 = performance.now();
+
+    const bundleRes = isUrl
+      ? await analyzeLiveUrl(target, { maxChunks: 100, allowCrossOrigin: true })
+      : await analyzeLocalDirectory(target, { evidenceTag: 'bundle' });
+
+    const allCandidates = [...bundleRes.capabilities];
+    const apiBaseUrls = new Set(bundleRes.baseUrls || []);
+
+    if (args.repoPath) {
+      const repoRes = await analyzeLocalDirectory(path.resolve(String(args.repoPath)), { evidenceTag: 'repo' });
+      allCandidates.push(...repoRes.capabilities);
+      for (const b of repoRes.baseUrls || []) apiBaseUrls.add(b);
+      const autoOa = await findOpenApiInRepo(path.resolve(String(args.repoPath)));
+      allCandidates.push(...autoOa.capabilities);
+    }
+    if (args.openApiPath) {
+      const oaRes = await loadOpenApiSource(String(args.openApiPath));
+      allCandidates.push(...oaRes.capabilities);
+    }
+
+    let capturedSession = await loadSession(paths.sessionPath);
+    const loginMode = args.login || 'none';
+
+    async function runCapture(opts) {
+      const cap = cdpCaptureHook
+        ? await cdpCaptureHook(target, opts)
+        : await captureSessionViaCdp(target, opts);
+      capturedSession = cap.session;
+      allCandidates.push(...(cap.runtimeCandidates || []));
+      return cap;
+    }
+
+    if (isUrl && (loginMode === 'headed' || loginMode === 'attach')) {
+      await runCapture({
+        headed: loginMode === 'headed',
+        autoDetectAuth: loginMode === 'headed',
+        attachPort: loginMode === 'attach' ? Number(args.attachPort || 9222) : undefined
+      });
+    }
+
+    let mergedIr = mergeCapabilities(allCandidates, {
+      baseUrl: isUrl ? bundleRes.baseUrl : '',
+      apiBaseUrls: [...apiBaseUrls],
+      bundleHash: bundleRes.bundleHash,
+      chunkCount: bundleRes.chunkCount,
+      repoPath: args.repoPath ? path.resolve(String(args.repoPath)) : undefined
+    });
+
+    let verifyReport = null;
+    if (isUrl && args.verify !== false) {
+      verifyReport = await verifyReadCapabilities({ ir: mergedIr, session: capturedSession });
+      // Auto-auth flow: if login="auto" and portal returned AUTH_REQUIRED, pop headed login window with auto-close!
+      if (loginMode === 'auto' && verifyReport.readinessSummary.AUTH_REQUIRED > 0) {
+        await runCapture({ headed: true, autoDetectAuth: true });
+        mergedIr = mergeCapabilities(allCandidates, {
+          baseUrl: bundleRes.baseUrl,
+          apiBaseUrls: [...apiBaseUrls],
+          bundleHash: bundleRes.bundleHash,
+          chunkCount: bundleRes.chunkCount
+        });
+        verifyReport = await verifyReadCapabilities({ ir: mergedIr, session: capturedSession });
+      }
+    }
+
+    const saved = await saveRegisteredApp({
+      homeDir: effectiveHome,
+      appId,
+      name: args.name || appId,
+      ir: mergedIr,
+      session: capturedSession
+    });
+
+    return {
+      ok: true,
+      appId: saved.meta.appId,
+      name: saved.meta.name,
+      baseUrl: mergedIr.target.baseUrl,
+      elapsedMs: Math.round(performance.now() - t0),
+      chunksAnalyzed: bundleRes.chunkCount,
+      stats: mergedIr.stats,
+      session: redactSession(capturedSession),
+      readiness: verifyReport?.readinessSummary || undefined,
+      playbookResource: `webgraft://apps/${saved.meta.appId}/playbook`,
+      guidance:
+        verifyReport?.readinessSummary?.AUTH_REQUIRED > 0
+          ? `Connected ${saved.meta.appId} (${mergedIr.stats.total} capabilities), but login is required. Call connect_app with login="headed" or login="attach" to capture your session.`
+          : `Connected ${saved.meta.appId} (${mergedIr.stats.total} capabilities ready). Call match_intent to route user requests naturally.`
+    };
+  }
+
   async function handleRequest(msg) {
     const { id, method, params = {} } = msg;
 
@@ -86,44 +277,49 @@ export function createMcpHandler({
       };
     }
 
-    if (method === 'notifications/initialized') {
-      return null;
-    }
+    if (method === 'notifications/initialized') return null;
 
     if (method === 'resources/list') {
+      const apps = await resolveAllApps();
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          resources: [
-            {
-              uri: 'webgraft://playbook',
-              name: `${portalName} Capability Playbook`,
-              description: 'Human & AI guide to all grafted capabilities, readiness states, parameters, and approval rules.',
-              mimeType: 'text/markdown'
-            }
-          ]
+          resources: apps.map((a) => ({
+            uri: `webgraft://apps/${a.meta.appId}/playbook`,
+            name: `${a.meta.name} Capability Playbook`,
+            description: `Verified capabilities, parameters, and safety rules for ${a.meta.name}.`,
+            mimeType: 'text/markdown'
+          }))
         }
       };
     }
 
     if (method === 'resources/read') {
-      if (params.uri === 'webgraft://playbook') {
+      const uri = String(params.uri || '');
+      if (uri === 'webgraft://playbook' && pinnedApp) {
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            contents: [
-              {
-                uri: 'webgraft://playbook',
-                mimeType: 'text/markdown',
-                text: renderCapabilitiesPlaybook(ir, { portalName })
-              }
-            ]
+            contents: [{ uri, mimeType: 'text/markdown', text: renderCapabilitiesPlaybook(pinnedApp.ir, { portalName: pinnedApp.meta.name }) }]
           }
         };
       }
-      return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown resource URI: ${params.uri}` } };
+      const m = uri.match(/^webgraft:\/\/apps\/([^/]+)\/playbook$/);
+      if (m) {
+        const app = await resolveTargetApp(m[1]);
+        if (app) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              contents: [{ uri, mimeType: 'text/markdown', text: renderCapabilitiesPlaybook(app.ir, { portalName: app.meta.name }) }]
+            }
+          };
+        }
+      }
+      return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown resource URI: ${uri}` } };
     }
 
     if (method === 'prompts/list') {
@@ -134,8 +330,8 @@ export function createMcpHandler({
           prompts: [
             {
               name: 'operate_portal',
-              description: 'Guide an AI assistant to translate natural-language user goals into verified WebGraft capabilities with human approval on writes.',
-              arguments: [{ name: 'goal', description: 'What the user wants to accomplish', required: true }]
+              description: 'Translate a plain-language user goal into verified WebGraft run_read / run_write actions with zero extra UI.',
+              arguments: [{ name: 'goal', description: 'User request in plain language', required: true }]
             }
           ]
         }
@@ -145,12 +341,13 @@ export function createMcpHandler({
     if (method === 'prompts/get') {
       if (params.name === 'operate_portal') {
         const goal = String(params.arguments?.goal || '');
-        const match = matchUserIntent(ir, goal);
+        const apps = await resolveAllApps();
+        const match = await matchIntentAcrossApps({ homeDir: effectiveHome, query: goal, inMemoryApps: apps });
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            description: 'Structured plan for operating the grafted web portal safely',
+            description: 'Zero-UI plan for operating connected web portals safely',
             messages: [
               {
                 role: 'user',
@@ -158,8 +355,8 @@ export function createMcpHandler({
                   type: 'text',
                   text:
                     `User goal: "${goal}"\n` +
-                    `Suggested WebGraft intent match:\n${JSON.stringify(match, null, 2)}\n\n` +
-                    `Rules: Run READ capabilities directly. Before any WRITE or DANGEROUS_WRITE action, call invoke_capability once to generate a pending human approval ticket, show the preview and ticketId clearly to the user, and wait for the user to approve it before retrying with approvalTicketId.`
+                    `Intent match across connected apps:\n${JSON.stringify(match, null, 2)}\n\n` +
+                    `Rules: Use run_read for all READ/READ_POST queries. Use run_write with a clear impactSummary for WRITE/DANGEROUS_WRITE actions so the user approves natively in chat, and report the postWriteVerification receipt back to the user.`
                 }
               }
             ]
@@ -173,7 +370,7 @@ export function createMcpHandler({
       return {
         jsonrpc: '2.0',
         id,
-        result: { tools: PROGRESSIVE_TOOLS }
+        result: { tools: BRIDGE_TOOLS }
       };
     }
 
@@ -182,40 +379,43 @@ export function createMcpHandler({
       const toolArgs = params.arguments || {};
       let payload;
 
-      if (toolName === 'match_intent') {
-        payload = matchUserIntent(ir, toolArgs.request || '', { limit: toolArgs.limit || 5 });
-      } else if (toolName === 'search_capabilities') {
-        const q = String(toolArgs.query || '').toLowerCase();
-        const safety = toolArgs.safety || '';
-        const list = (ir.capabilities || [])
-          .filter((c) => {
-            if (safety && c.safety !== safety) return false;
-            if (!q) return true;
-            return `${c.id} ${c.pathTemplate} ${c.description || ''} ${c.operationName || ''}`
-              .toLowerCase()
-              .includes(q);
-          })
-          .map((c) => ({
-            id: c.id,
-            method: c.method,
-            path: c.pathTemplate,
-            operation: c.operationName,
-            safety: c.safety,
-            readiness: c.readiness || undefined,
-            confidence: c.confidence,
-            description: c.description || undefined
-          }));
-        payload = { total: list.length, capabilities: list.slice(0, 30) };
+      if (toolName === 'connect_app') {
+        payload = await handleConnectApp(toolArgs);
+      } else if (toolName === 'list_apps') {
+        const apps = await resolveAllApps();
+        payload = {
+          total: apps.length,
+          apps: apps.map((a) => ({
+            appId: a.meta.appId,
+            name: a.meta.name,
+            baseUrl: a.meta.baseUrl,
+            stats: a.ir.stats,
+            hasSession: Boolean(a.session?.cookies?.length || a.session?.bearerToken),
+            playbookUri: `webgraft://apps/${a.meta.appId}/playbook`
+          }))
+        };
+      } else if (toolName === 'match_intent') {
+        const apps = await resolveAllApps();
+        payload = await matchIntentAcrossApps({
+          homeDir: effectiveHome,
+          query: toolArgs.request || '',
+          appId: toolArgs.appId || '',
+          limit: toolArgs.limit || 5,
+          inMemoryApps: apps
+        });
       } else if (toolName === 'describe_capability') {
-        const cap = (ir.capabilities || []).find((c) => c.id === toolArgs.capabilityId);
+        const app = await resolveTargetApp(toolArgs.appId, toolArgs.capabilityId);
+        const cap = app?.ir?.capabilities?.find((c) => c.id === toolArgs.capabilityId);
         payload = cap
           ? {
+              appId: app.meta.appId,
               id: cap.id,
               method: cap.method,
               pathTemplate: cap.pathTemplate,
               protocol: cap.protocol,
               operationName: cap.operationName,
               safety: cap.safety,
+              recommendedTool: cap.safety === 'READ' || cap.safety === 'READ_POST' ? 'run_read' : 'run_write',
               readiness: cap.readiness || undefined,
               requiresCsrf: cap.requiresCsrf,
               confidence: cap.confidence,
@@ -225,28 +425,49 @@ export function createMcpHandler({
               queryParams: cap.queryParams,
               bodyParams: cap.bodyParams
             }
-          : { error: 'NOT_FOUND', capabilityId: toolArgs.capabilityId };
-      } else if (toolName === 'invoke_capability') {
-        const activeSession = session || (sessionPath ? await loadSession(sessionPath) : null);
-        // STRICT SECURITY BOUNDARY: MCP mode ALWAYS enforces approvalMode='ticket' — raw confirm=true is ignored!
-        payload = await executeCapability({
-          ir,
-          capabilityId: toolArgs.capabilityId,
-          args: toolArgs.args || {},
-          session: activeSession,
-          approvalMode: 'ticket',
-          approvalTicketId: String(toolArgs.approvalTicketId || ''),
-          approvalStoreDir,
-          reason: String(toolArgs.reason || ''),
-          auditLogPath,
-          onPersistIr: irPath ? async (updated) => fs.writeFile(irPath, JSON.stringify(updated, null, 2)) : null
-        });
+          : { error: 'NOT_FOUND', appId: toolArgs.appId || null, capabilityId: toolArgs.capabilityId };
+      } else if (toolName === 'run_read') {
+        const app = await resolveTargetApp(toolArgs.appId, toolArgs.capabilityId);
+        if (!app) {
+          payload = { ok: false, error: 'APP_NOT_FOUND', message: 'Target app not found. Call list_apps or connect_app first.' };
+        } else {
+          payload = await executeCapability({
+            ir: app.ir,
+            capabilityId: toolArgs.capabilityId,
+            args: toolArgs.args || {},
+            session: app.session,
+            allowedSafety: 'read',
+            auditLogPath: effectiveAuditPath,
+            onPersistIr: app.paths?.irPath
+              ? async (updated) => fs.writeFile(app.paths.irPath, JSON.stringify(updated, null, 2))
+              : null
+          });
+        }
+      } else if (toolName === 'run_write') {
+        const app = await resolveTargetApp(toolArgs.appId, toolArgs.capabilityId);
+        if (!app) {
+          payload = { ok: false, error: 'APP_NOT_FOUND', message: 'Target app not found. Call list_apps or connect_app first.' };
+        } else {
+          payload = await executeCapability({
+            ir: app.ir,
+            capabilityId: toolArgs.capabilityId,
+            args: toolArgs.args || {},
+            session: app.session,
+            allowedSafety: 'write',
+            approvalMode: strictTickets ? 'ticket' : 'host-native',
+            approvalTicketId: String(toolArgs.approvalTicketId || ''),
+            approvalStoreDir: effectiveApprovalsDir,
+            impactSummary: String(toolArgs.impactSummary || ''),
+            reason: String(toolArgs.impactSummary || ''),
+            verifyAfterWrite: true,
+            auditLogPath: effectiveAuditPath,
+            onPersistIr: app.paths?.irPath
+              ? async (updated) => fs.writeFile(app.paths.irPath, JSON.stringify(updated, null, 2))
+              : null
+          });
+        }
       } else {
-        return {
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32601, message: `Unknown tool: ${toolName}` }
-        };
+        return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } };
       }
 
       return {
@@ -260,25 +481,38 @@ export function createMcpHandler({
     }
 
     if (id === undefined) return null;
-    return {
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` }
-    };
+    return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
 
-  return { handleRequest, tools: PROGRESSIVE_TOOLS };
+  return { handleRequest, tools: BRIDGE_TOOLS };
 }
 
-export async function startStdioMcpServer({ irPath, sessionPath, approvalStoreDir, auditLogPath, portalName }) {
-  const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
+export async function startStdioMcpServer({
+  homeDir = null,
+  irPath = null,
+  sessionPath = null,
+  approvalStoreDir = null,
+  auditLogPath = null,
+  portalName = 'portal',
+  strictTickets = false
+} = {}) {
+  let ir = null;
+  if (irPath) {
+    try {
+      ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
+    } catch {
+      // fall back cleanly to global multi-app registry
+    }
+  }
   const { handleRequest } = createMcpHandler({
+    homeDir,
     ir,
     irPath,
     sessionPath,
     approvalStoreDir,
     auditLogPath,
-    portalName
+    portalName,
+    strictTickets
   });
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 

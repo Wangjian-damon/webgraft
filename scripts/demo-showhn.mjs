@@ -122,19 +122,25 @@ async function main() {
     console.log(`  ${c.dim}Headless Chrome DOM:${c.reset}    ${c.yellow}${browserMs.toFixed(1)} ms${c.reset}  (600MB RAM · excludes LLM wait)`);
     console.log(`  ${c.bold}WebGraft Pure-HTTP:${c.reset}     ${c.green}${c.bold}${httpMs.toFixed(2)} ms${c.reset}   (${c.green}${c.bold}${Math.round(browserMs / httpMs)}x faster${c.reset} · 0 Chrome · $0 LLM tokens)`);
 
-    // Act 4: Cryptographic Human Approval Gate (AI Cannot Self-Approve or Tamper!)
-    banner('ACT 4 · Out-of-Band Cryptographic Human Approval Gate (MCP Mode)');
-    const mcp = createMcpHandler({ ir, session: capRes.session, approvalStoreDir: approvalDir, portalName: 'acme-erp' });
+    // Act 4: Cryptographic Human Approval Gate (Headless Strict-Ticket Mode)
+    banner('ACT 4 · Out-of-Band Cryptographic Human Approval Gate (Strict-Ticket Mode)');
+    const mcp = createMcpHandler({
+      ir,
+      session: capRes.session,
+      approvalStoreDir: approvalDir,
+      portalName: 'acme-erp',
+      strictTickets: true
+    });
     const refundIntent = matchUserIntent(ir, '帮我把 ORD-1002 退款');
     const blockedCall = await mcp.handleRequest({
       id: 1,
       method: 'tools/call',
       params: {
-        name: 'invoke_capability',
+        name: 'run_write',
         arguments: {
           capabilityId: refundIntent.recommended.capabilityId,
-          args: { id: 'ORD-1002', reason: 'Duplicate charge' },
-          reason: 'User asked to refund ORD-1002'
+          impactSummary: 'Refund order ORD-1002 ($4,800) due to duplicate charge',
+          args: { id: 'ORD-1002', reason: 'Duplicate charge' }
         }
       }
     });
@@ -149,9 +155,10 @@ async function main() {
       id: 2,
       method: 'tools/call',
       params: {
-        name: 'invoke_capability',
+        name: 'run_write',
         arguments: {
           capabilityId: 'orders.refundOrder',
+          impactSummary: 'Tampered refund ORD-1003',
           args: { id: 'ORD-1003', reason: 'Duplicate charge' },
           approvalTicketId: blockedPayload.ticketId
         }
@@ -160,21 +167,26 @@ async function main() {
     const tamperPayload = JSON.parse(tamperCall.result.content[0].text);
     console.log(`  ${c.red}🚨 Tamper Blocked:${c.reset} AI tried changing ORD-1002 -> ORD-1003 -> ${c.bold}${tamperPayload.error}${c.reset}`);
 
-    // Exact approved invocation succeeds & consumes single-use ticket
+    // Exact approved invocation succeeds, consumes single-use ticket & runs Post-Write Read-Back Verification!
     const approvedCall = await mcp.handleRequest({
       id: 3,
       method: 'tools/call',
       params: {
-        name: 'invoke_capability',
+        name: 'run_write',
         arguments: {
           capabilityId: 'orders.refundOrder',
+          impactSummary: 'Refund order ORD-1002 ($4,800) due to duplicate charge',
           args: { id: 'ORD-1002', reason: 'Duplicate charge' },
           approvalTicketId: blockedPayload.ticketId
         }
       }
     });
     const approvedPayload = JSON.parse(approvedCall.result.content[0].text);
-    console.log(`  ${c.green}✔ Human-Approved Execution:${c.reset} ORD-1002 status=${approvedPayload.data.item.status} (ticket consumed single-use)`);
+    const pv = approvedPayload.qualityGate?.postWriteVerification;
+    console.log(
+      `  ${c.green}✔ Human-Approved Execution + Post-Write Read-Back:${c.reset} ORD-1002 status=${approvedPayload.data.item.status} ` +
+        `(verified=${pv?.verified} via ${pv?.verifiedVia} in ${pv?.latencyMs}ms)`
+    );
 
     // Act 5: Breaking Portal Upgrade (v1 -> v2) + Bundle-Diff Self-Heal
     banner('ACT 5 · Breaking Portal Upgrade (v1 -> v2) -> Bundle-Diff Self-Heal');

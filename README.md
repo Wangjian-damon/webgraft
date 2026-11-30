@@ -5,10 +5,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#quick-start)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#verified-benchmarks--real-world-blind-tests)
-[![Tests](https://img.shields.io/badge/Tests-6%2F6%20passing-22c55e.svg)](#quick-start)
+[![Tests](https://img.shields.io/badge/Tests-7%2F7%20passing-22c55e.svg)](#quick-start)
 
-> **Don't boot Chrome 10,000 times a day — talk to your legacy ERP or admin portal in plain language.**
-> **WebGraft** converts your internal tools, legacy ERPs, and admin portals into a **100× faster, verified, pure-HTTP MCP server & CLI** — with **bilingual natural-language intent routing**, **cryptographic out-of-band human approval for sensitive writes**, **inherited human RBAC**, and **Bundle-Diff Self-Healing**.
+> **Zero new dashboard. Stay inside Claude Code, Cursor, Antigravity, or OpenClaw — and talk directly to any legacy ERP or internal admin portal at 100× pure-HTTP speed.**
+> **WebGraft** is an invisible multi-app MCP bridge (`~/.webgraft/apps/`) that compiles internal web apps via **JS bundle AST + optional repo/OpenAPI**, routes natural language cleanly, separates **`run_read` (auto-allow)** from **`run_write` (native chat approval + Post-Write Read-Back verification)**, and **auto-heals in milliseconds via Bundle-Diff** when portals upgrade.
 
 ---
 
@@ -69,33 +69,25 @@ flowchart LR
 Requires **Node.js >= 22** (uses native `fetch` & `WebSocket` CDP; single core dependency `oxc-parser`).
 
 ```bash
-# 1. Run the 20-second interactive Show HN demo (speed race + RBAC + v1->v2 self-heal)
-npm run demo
+# 1. Watch the Zero-UI Chat Experience demo (connect_app -> run_read -> native run_write approval -> read-back proof -> v2 self-heal)
+npm run demo:chat
 
-# 2. One-command compile any authorized web app (opens Chrome for SSO/MFA login + safe READ verify)
-npx webgraft compile https://admin.your-company.internal --headed --verify
+# 2. Install WebGraft ONCE into your AI coding agent (Claude Code / Cursor / Antigravity / OpenClaw)
+claude mcp add webgraft -- npx -y webgraft mcp
+#    Recommended harness permissions:
+#    • Always Allow:  connect_app, list_apps, match_intent, describe_capability, run_read
+#    • Ask Every Time: run_write   (native host Allow/Deny dialog right inside chat!)
+#    (For headless Slack/Feishu/OpenClaw bots without IDE prompts, pass --strict-tickets)
 
-#    Or attach directly to an already-logged-in Chrome tab (--remote-debugging-port=9222)
-npx webgraft compile https://admin.your-company.internal --attach 9222
+# 3. Then just chat inside your Agent — zero new UI!
+#    "Connect to our internal ERP at https://erp.company.internal"
+#    "List pending Acme orders and check US-WEST warehouse stock"
+#    "Approve order ORD-1001" -> native in-chat approval -> 1ms Post-Write Read-Back verification!
 
-#    Or analyze a local dist/ folder + optional source repo & OpenAPI spec
-npx webgraft compile ./dist --repo ./src --openapi ./openapi.json
-
-# 3. Generate AI Agent SKILL.md + Claude Code / Cursor MCP config
-npx webgraft init --name acme-erp --ir capabilities.json --session .webgraft/session.json
-
-# 4. Ask in plain language (zero API knowledge needed — English or Chinese!)
+# 4. Optional standalone CLI commands
+npx webgraft connect https://erp.company.internal --name acme-erp --headed --verify
+npx webgraft apps
 npx webgraft ask "list pending orders for Acme" --execute
-npx webgraft ask "Check stock levels in US-WEST warehouse" --execute
-
-# 5. Human-in-the-loop approval for sensitive WRITE / DANGEROUS_WRITE actions
-npx webgraft approvals --pending
-npx webgraft approve <ticketId>
-npx webgraft approve-ui          # Opens localhost-only (127.0.0.1) one-click approval console
-
-# 6. Diff two releases or start the ultra-thin MCP server (4 meta-tools + CAPABILITIES.md resource)
-npx webgraft diff capabilities-v1.json capabilities-v2.json
-npx webgraft mcp --ir capabilities.json --session .webgraft/session.json
 ```
 
 ---

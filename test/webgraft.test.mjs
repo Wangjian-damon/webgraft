@@ -223,26 +223,26 @@ test('End-to-end PoC: Triple-source extraction, CDP RBAC capture, pure-HTTP exec
     assert.equal(expiredRes.httpStatus, 200, 'Enterprise endpoint returns HTTP 200 with envelope code=401');
     assert.equal(expiredRes.anomaly?.kind, 'AUTH_EXPIRED');
 
-    // 9. Progressive 4-tool MCP protocol verification (ultra-low context footprint + resources & prompts)
+    // 9. Zero-UI Bridge 6-tool MCP protocol verification (connect_app, list_apps, match_intent, describe_capability, run_read, run_write)
     const mcp = createMcpHandler({ ir, session: adminCapture.session, portalName: 'acme-erp' });
     const toolsReply = await mcp.handleRequest({ id: 1, method: 'tools/list' });
-    assert.equal(toolsReply.result.tools.length, 4);
+    assert.equal(toolsReply.result.tools.length, 6);
     const toolsChars = JSON.stringify(toolsReply.result.tools).length;
-    assert.ok(toolsChars < 2400, `Expected ultra-thin MCP tool schema (<600 tokens), got ${toolsChars} chars`);
+    assert.ok(toolsChars < 3400, `Expected lean MCP tool schema (<850 tokens), got ${toolsChars} chars`);
 
-    const resourcesReply = await mcp.handleRequest({ id: 10, method: 'resources/read', params: { uri: 'webgraft://playbook' } });
+    const resourcesReply = await mcp.handleRequest({ id: 10, method: 'resources/read', params: { uri: 'webgraft://apps/acme-erp/playbook' } });
     assert.match(resourcesReply.result.contents[0].text, /acme-erp — Grafted Capability Playbook/);
 
     const promptReply = await mcp.handleRequest({ id: 11, method: 'prompts/get', params: { name: 'operate_portal', arguments: { goal: 'check stock' } } });
     assert.match(promptReply.result.messages[0].content.text, /inventory\.getInventorySummary/);
 
-    const searchMcp = await mcp.handleRequest({
+    const matchMcp = await mcp.handleRequest({
       id: 2,
       method: 'tools/call',
-      params: { name: 'search_capabilities', arguments: { query: 'order' } }
+      params: { name: 'match_intent', arguments: { request: 'list orders' } }
     });
-    const parsedSearch = JSON.parse(searchMcp.result.content[0].text);
-    assert.ok(parsedSearch.total >= 4);
+    const parsedMatch = JSON.parse(matchMcp.result.content[0].text);
+    assert.ok(parsedMatch.candidates.length >= 2);
   } finally {
     await erp.close();
   }
@@ -390,8 +390,9 @@ test('Static noise filtering (.md / /_head / /_next) and init SKILL.md + MCP con
     assert.equal(res.ok, true);
     assert.equal(res.gitignoreUpdated, true);
     const skillText = await fs.readFile(res.skillPath, 'utf8');
-    assert.match(skillText, /Cryptographic Human Authorization/);
-    assert.match(res.claudeCodeCmd, /claude mcp add acme-erp/);
+    assert.match(skillText, /Strict Read vs Write Separation/);
+    assert.match(res.claudeCodeCmd, /claude mcp add webgraft/);
+    assert.deepEqual(res.recommendedHarnessPermissions.askEveryTime, ['run_write']);
     const gi = await fs.readFile(path.join(tmpDir, '.gitignore'), 'utf8');
     assert.match(gi, /\.webgraft\//);
   } finally {
@@ -456,22 +457,24 @@ test('Product Experience: Bilingual intent routing, full readiness verify, playb
     assert.equal(zhRefund.recommended.suggestedArgs.id, 'ORD-1002');
     assert.equal(zhRefund.recommended.requiresHumanApproval, true);
 
-    // 3. Adversarial MCP Human Approval Gate (cannot self-approve, cannot tamper, cannot replay!)
+    // 3. Adversarial MCP Human Approval Gate (strictTickets=true: cannot self-approve, cannot tamper, cannot replay!)
     const mcp = createMcpHandler({
       ir,
       session: adminCap.session,
       approvalStoreDir: approvalDir,
-      portalName: 'acme-erp'
+      portalName: 'acme-erp',
+      strictTickets: true
     });
 
-    // Attempt A: Rogue LLM tries sneaking confirm=true directly in MCP -> MUST BE BLOCKED!
+    // Attempt A: Rogue LLM tries sneaking confirm=true directly into run_write in strict-ticket mode -> MUST BE BLOCKED!
     const rogueCall = await mcp.handleRequest({
       id: 1,
       method: 'tools/call',
       params: {
-        name: 'invoke_capability',
+        name: 'run_write',
         arguments: {
           capabilityId: 'orders.refundOrder',
+          impactSummary: 'Refund ORD-1002',
           args: { id: 'ORD-1002', reason: 'Duplicate charge' },
           confirm: true
         }
@@ -488,9 +491,10 @@ test('Product Experience: Bilingual intent routing, full readiness verify, playb
       id: 2,
       method: 'tools/call',
       params: {
-        name: 'invoke_capability',
+        name: 'run_write',
         arguments: {
           capabilityId: 'orders.refundOrder',
+          impactSummary: 'Refund ORD-1002',
           args: { id: 'ORD-1002', reason: 'Duplicate charge' },
           approvalTicketId: ticketId
         }
@@ -524,9 +528,10 @@ test('Product Experience: Bilingual intent routing, full readiness verify, playb
       id: 3,
       method: 'tools/call',
       params: {
-        name: 'invoke_capability',
+        name: 'run_write',
         arguments: {
           capabilityId: 'orders.refundOrder',
+          impactSummary: 'Refund ORD-1003',
           args: { id: 'ORD-1003', reason: 'Duplicate charge' },
           approvalTicketId: ticketId
         }
@@ -534,14 +539,15 @@ test('Product Experience: Bilingual intent routing, full readiness verify, playb
     });
     assert.equal(JSON.parse(tamperCall.result.content[0].text).error, 'APPROVAL_ARGS_MISMATCH');
 
-    // Attempt E: Exact human-approved args succeed!
+    // Attempt E: Exact human-approved args succeed AND run Post-Write Read-Back Verification!
     const execCall = await mcp.handleRequest({
       id: 4,
       method: 'tools/call',
       params: {
-        name: 'invoke_capability',
+        name: 'run_write',
         arguments: {
           capabilityId: 'orders.refundOrder',
+          impactSummary: 'Refund ORD-1002',
           args: { id: 'ORD-1002', reason: 'Duplicate charge' },
           approvalTicketId: ticketId
         }
@@ -551,15 +557,18 @@ test('Product Experience: Bilingual intent routing, full readiness verify, playb
     assert.equal(execPayload.ok, true);
     assert.equal(execPayload.data.item.status, 'refunded');
     assert.equal(execPayload.approvedBy.decidedBy, 'human-web-ui');
+    assert.equal(execPayload.qualityGate.postWriteVerification.verified, true);
+    assert.equal(execPayload.qualityGate.postWriteVerification.snapshot.status, 'refunded');
 
     // Attempt F: Replaying the consumed single-use ticket -> MUST BE BLOCKED!
     const replayCall = await mcp.handleRequest({
       id: 5,
       method: 'tools/call',
       params: {
-        name: 'invoke_capability',
+        name: 'run_write',
         arguments: {
           capabilityId: 'orders.refundOrder',
+          impactSummary: 'Refund ORD-1002 again',
           args: { id: 'ORD-1002', reason: 'Duplicate charge' },
           approvalTicketId: ticketId
         }
@@ -570,6 +579,140 @@ test('Product Experience: Bilingual intent routing, full readiness verify, playb
     if (consoleSrv) await consoleSrv.close();
     await erp.close();
     await fs.rm(approvalDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Zero-UI Global Multi-App Bridge: in-chat connect_app auto-auth, cross-app intent routing, run_read hard lock, Pre-Flight & Post-Write Quality Gates', async () => {
+  const erp = await startEnterpriseErpFixture({ version: 'v1' });
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-home-test-'));
+
+  try {
+    let autoAuthTriggered = false;
+    const mcp = createMcpHandler({
+      homeDir,
+      strictTickets: false, // Host-native approval mode (run_read Always Allow, run_write Ask Every Time)
+      cdpCaptureHook: async (targetUrl, opts) => {
+        autoAuthTriggered = Boolean(opts.autoDetectAuth);
+        return captureSessionViaCdp(targetUrl, {
+          autoDetectAuth: true,
+          async interact(browser) {
+            await browser.evaluate(`(async () => {
+              document.getElementById('username').value = 'admin';
+              document.getElementById('btn-login').click();
+            })()`);
+          }
+        });
+      }
+    });
+
+    // 1. Connect ERP right inside chat with login="auto" -> detects AUTH_REQUIRED -> triggers autoDetectAuth -> verifies ready!
+    const conn1 = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'connect_app',
+            arguments: { url: erp.baseUrl, name: 'acme-erp', repoPath: REPO_SRC_DIR, login: 'auto', verify: true }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(conn1.ok, true);
+    assert.equal(conn1.appId, 'acme-erp');
+    assert.equal(autoAuthTriggered, true, 'login=auto must auto-trigger login window when AUTH_REQUIRED');
+    assert.ok(conn1.readiness.VERIFIED_READY >= 5);
+
+    // 2. Connect a second local portal (repo-only CRM alias) -> verify multi-app list_apps & cross-app routing!
+    const conn2 = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'connect_app', arguments: { url: REPO_SRC_DIR, name: 'sales-crm', verify: false } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(conn2.ok, true);
+    const appsList = JSON.parse(
+      (await mcp.handleRequest({ id: 3, method: 'tools/call', params: { name: 'list_apps', arguments: {} } })).result.content[0].text
+    );
+    assert.equal(appsList.total, 2);
+
+    // Cross-app routing boosts explicitly mentioned app name ("在 acme-erp 里查 Acme 待审批订单")
+    const routed = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'match_intent', arguments: { request: '在 acme-erp 里查 Acme 待审批订单' } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(routed.recommended.appId, 'acme-erp');
+    assert.equal(routed.recommended.capabilityId, 'orders.listOrders');
+    assert.equal(routed.recommended.recommendedTool, 'run_read');
+
+    // 3. Gate 1 — Pre-Flight Quality Gate catches invalid enum BEFORE hitting network!
+    const badEnum = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 5,
+          method: 'tools/call',
+          params: {
+            name: 'run_read',
+            arguments: { appId: 'acme-erp', capabilityId: 'orders.listOrders', args: { status: 'nonexistent_status' } }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(badEnum.ok, false);
+    assert.equal(badEnum.error, 'PRE_FLIGHT_VALIDATION_FAILED');
+    assert.equal(badEnum.qualityGate.preFlight.violations[0].code, 'INVALID_ENUM');
+
+    // 4. Hard isolation — trying to invoke WRITE capability via run_read MUST BE BLOCKED!
+    const sneakWrite = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 6,
+          method: 'tools/call',
+          params: {
+            name: 'run_read',
+            arguments: { appId: 'acme-erp', capabilityId: 'orders.approveOrder', args: { id: 'ORD-1001', note: 'Sneak' } }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(sneakWrite.ok, false);
+    assert.equal(sneakWrite.error, 'READ_ONLY_TOOL_VIOLATION');
+
+    // 5. Gate 3 — run_write (host-native mode) executes AND automatically verifies persisted state via 1ms read-back!
+    const writeRes = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 7,
+          method: 'tools/call',
+          params: {
+            name: 'run_write',
+            arguments: {
+              appId: 'acme-erp',
+              capabilityId: 'orders.approveOrder',
+              impactSummary: 'Approve pending order ORD-1001 for Acme Corp',
+              args: { id: 'ORD-1001', note: 'Approved in Zero-UI chat' }
+            }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(writeRes.ok, true);
+    assert.equal(writeRes.approvedBy.channel, 'agent-harness-native');
+    assert.equal(writeRes.qualityGate.preFlight.passed, true);
+    assert.equal(writeRes.qualityGate.postWriteVerification.verified, true);
+    assert.equal(writeRes.qualityGate.postWriteVerification.verifiedVia, 'orders.getOrderDetail');
+    assert.equal(writeRes.qualityGate.postWriteVerification.snapshot.status, 'approved');
+  } finally {
+    await erp.close();
+    await fs.rm(homeDir, { recursive: true, force: true }).catch(() => {});
   }
 });
 
