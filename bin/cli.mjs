@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { analyzeLiveUrl, analyzeLocalDirectory } from '../src/extract/bundle-loader.mjs';
 import { findOpenApiInRepo, loadOpenApiSource } from '../src/extract/openapi-loader.mjs';
-import { mergeCapabilities } from '../src/ir/schema.mjs';
+import { isMutatingSafety, mergeCapabilities } from '../src/ir/schema.mjs';
 import { captureSessionViaCdp } from '../src/cdp/browser.mjs';
 import { loadSession, saveSession, redactSession } from '../src/runtime/session-store.mjs';
 import { executeCapability, verifyReadCapabilities } from '../src/runtime/executor.mjs';
+import { decideApprovalTicket, listApprovalTickets } from '../src/runtime/approval.mjs';
+import { startApprovalConsoleServer } from '../src/runtime/approval-server.mjs';
+import { matchUserIntent } from '../src/runtime/intent-router.mjs';
+import { formatTerminalGuide, renderCapabilitiesPlaybook } from '../src/runtime/playbook.mjs';
 import { diffCapabilityGraphs } from '../src/runtime/diff.mjs';
 import { startStdioMcpServer } from '../src/mcp/server.mjs';
 import { runInitSetup } from '../src/init/setup.mjs';
@@ -35,18 +40,33 @@ function parseFlags(argv) {
   return { positional, flags };
 }
 
+function askYesNo(promptText) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.question(promptText, (answer) => {
+      rl.close();
+      resolve(/^y(es)?$/i.test(String(answer || '').trim()));
+    });
+  });
+}
+
 function usage() {
-  console.log(`webgraft (v0.1.0) — Graft a 100x faster, self-healing pure-HTTP MCP server & CLI onto any web app
+  console.log(`webgraft (v0.1.0) — Talk to any legacy ERP or admin portal in plain language at pure-HTTP speed
 
 Usage:
-  webgraft compile <url-or-dist-dir> [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--verify] [--out capabilities.json]
+  webgraft compile <url-or-dist-dir> [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--verify] [--out capabilities.json] [--json]
+  webgraft ask "<natural language goal>" [--execute] [--ir capabilities.json] [--session .webgraft/session.json] [--json]
+  webgraft verify [--ir capabilities.json] [--session .webgraft/session.json] [--limit 25]
+  webgraft approvals [--pending]
+  webgraft approve <ticketId>
+  webgraft deny <ticketId>
+  webgraft approve-ui [--port 4179]
   webgraft analyze <url-or-dist-dir> [--repo <src-dir>] [--openapi <file-or-url>] [--out capabilities.json] [--max-chunks 100] [--allow-cross-origin]
   webgraft capture <url> [--headed] [--attach 9222] [--wait-ms 5000] [--ir capabilities.json] [--session .webgraft/session.json]
-  webgraft verify [--ir capabilities.json] [--session .webgraft/session.json] [--limit 15]
   webgraft diff <old-ir.json> <new-ir.json>
   webgraft list [--ir capabilities.json] [--filter <keyword>]
-  webgraft run <capabilityId> [--ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--confirm] [--mode page-fetch]
-  webgraft mcp [--ir capabilities.json] [--session .webgraft/session.json]
+  webgraft run <capabilityId> [--ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--confirm | --ticket <id>] [--mode page-fetch]
+  webgraft mcp [--ir capabilities.json] [--session .webgraft/session.json] [--name portal]
   webgraft init [--dir .] [--name portal] [--ir capabilities.json] [--session .webgraft/session.json]
   webgraft export-config [--name portal] [--ir capabilities.json] [--session .webgraft/session.json]`);
 }
@@ -101,13 +121,16 @@ async function main() {
     return;
   }
   const { positional, flags } = parseFlags(rest);
+  const approvalStoreDir = path.resolve(String(flags['approvals-dir'] || '.webgraft/approvals'));
 
   if (cmd === 'compile') {
     const target = positional[0];
     if (!target) throw new Error('compile requires <url-or-dist-dir>');
     const t0 = performance.now();
     const outPath = path.resolve(String(flags.out || 'capabilities.json'));
+    const playbookPath = path.resolve(path.dirname(outPath), String(flags.playbook || 'CAPABILITIES.md'));
     const sessionPath = path.resolve(String(flags.session || '.webgraft/session.json'));
+    const portalName = String(flags.name || 'portal');
 
     const analyzed = await runAnalyzePipeline(target, flags);
     let session = await loadSession(sessionPath);
@@ -135,28 +158,155 @@ async function main() {
       verifyReport = await verifyReadCapabilities({
         ir,
         session,
-        limit: flags.limit ? Number(flags.limit) : 15
+        limit: flags.limit ? Number(flags.limit) : 25
       });
     }
 
     await fs.writeFile(outPath, JSON.stringify(ir, null, 2), 'utf8');
-    console.log(
-      JSON.stringify(
-        {
-          ok: true,
-          out: outPath,
-          elapsedMs: Math.round(performance.now() - t0),
-          chunksAnalyzed: analyzed.bundleRes.chunkCount,
-          apiBaseUrls: ir.target.apiBaseUrls,
-          stats: ir.stats,
-          capture: capturedSummary || undefined,
-          verify: verifyReport || undefined,
-          nextStep: `node "${__filename}" init --ir "${outPath}" --session "${sessionPath}"`
-        },
-        null,
-        2
-      )
-    );
+    await fs.writeFile(playbookPath, renderCapabilitiesPlaybook(ir, { portalName }), 'utf8');
+    const elapsedMs = Math.round(performance.now() - t0);
+
+    if (process.stdout.isTTY && !flags.json) {
+      console.log(formatTerminalGuide(ir, { outPath, playbookPath, elapsedMs }));
+      if (verifyReport) {
+        console.log(`\nReadiness verification: ${JSON.stringify(verifyReport.readinessSummary)}`);
+      }
+    } else {
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            out: outPath,
+            playbook: playbookPath,
+            elapsedMs,
+            chunksAnalyzed: analyzed.bundleRes.chunkCount,
+            apiBaseUrls: ir.target.apiBaseUrls,
+            stats: ir.stats,
+            capture: capturedSummary || undefined,
+            verify: verifyReport || undefined
+          },
+          null,
+          2
+        )
+      );
+    }
+    return;
+  }
+
+  if (cmd === 'ask') {
+    const query = positional.join(' ').trim();
+    if (!query) throw new Error('ask requires a natural language request, e.g. webgraft ask "list pending orders"');
+    const irPath = path.resolve(String(flags.ir || 'capabilities.json'));
+    const sessionPath = path.resolve(String(flags.session || '.webgraft/session.json'));
+    const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
+    const match = matchUserIntent(ir, query, { limit: 5 });
+
+    if (!flags.execute || !match.recommended) {
+      console.log(JSON.stringify(match, null, 2));
+      return;
+    }
+
+    const rec = match.recommended;
+    if (rec.missingRequired.length > 0) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            error: 'MISSING_REQUIRED_PARAMS',
+            match,
+            message: `Matched "${rec.capabilityId}", but missing required parameter(s): ${rec.missingRequired.join(', ')}`
+          },
+          null,
+          2
+        )
+      );
+      process.exitCode = 1;
+      return;
+    }
+
+    const session = await loadSession(sessionPath);
+    if (isMutatingSafety(rec.safety)) {
+      // Create a ticket first so every sensitive action has a human-visible preview + approval record
+      const gate = await executeCapability({
+        ir,
+        capabilityId: rec.capabilityId,
+        args: rec.suggestedArgs,
+        session,
+        approvalMode: 'ticket',
+        approvalStoreDir,
+        reason: `Natural language request: ${query}`,
+        auditLogPath: path.resolve('.webgraft/audit.jsonl')
+      });
+      if (process.stdin.isTTY && process.stdout.isTTY && !flags.json && gate.ticketId) {
+        console.log(`\n[${rec.safety}] ${rec.capabilityId}`);
+        console.log(`Endpoint: ${gate.preview.method} ${gate.preview.url}`);
+        console.log(`Args:     ${JSON.stringify(rec.suggestedArgs)}`);
+        const yes = await askYesNo(`Approve and execute ticket ${gate.ticketId}? [y/N] `);
+        if (yes) {
+          await decideApprovalTicket({ storeDir: approvalStoreDir, ticketId: gate.ticketId, decision: 'APPROVED', decidedBy: 'human-ask-tty' });
+          const execRes = await executeCapability({
+            ir,
+            capabilityId: rec.capabilityId,
+            args: rec.suggestedArgs,
+            session,
+            approvalMode: 'ticket',
+            approvalTicketId: gate.ticketId,
+            approvalStoreDir,
+            auditLogPath: path.resolve('.webgraft/audit.jsonl'),
+            onPersistIr: async (updated) => fs.writeFile(irPath, JSON.stringify(updated, null, 2))
+          });
+          console.log(JSON.stringify({ match: rec, execution: execRes }, null, 2));
+          process.exitCode = execRes.ok ? 0 : 1;
+          return;
+        }
+        await decideApprovalTicket({ storeDir: approvalStoreDir, ticketId: gate.ticketId, decision: 'DENIED', decidedBy: 'human-ask-tty' });
+        console.log(JSON.stringify({ ok: false, status: 'DENIED_BY_USER', ticketId: gate.ticketId }, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      console.log(JSON.stringify({ match: rec, execution: gate }, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+
+    const execRes = await executeCapability({
+      ir,
+      capabilityId: rec.capabilityId,
+      args: rec.suggestedArgs,
+      session,
+      auditLogPath: path.resolve('.webgraft/audit.jsonl'),
+      onPersistIr: async (updated) => fs.writeFile(irPath, JSON.stringify(updated, null, 2))
+    });
+    console.log(JSON.stringify({ match: rec, execution: execRes }, null, 2));
+    process.exitCode = execRes.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'approvals') {
+    const tickets = await listApprovalTickets(approvalStoreDir, { onlyPending: Boolean(flags.pending) });
+    console.log(JSON.stringify({ count: tickets.length, tickets }, null, 2));
+    return;
+  }
+
+  if (cmd === 'approve' || cmd === 'deny') {
+    const ticketId = positional[0];
+    if (!ticketId) throw new Error(`${cmd} requires <ticketId>`);
+    const res = await decideApprovalTicket({
+      storeDir: approvalStoreDir,
+      ticketId,
+      decision: cmd === 'approve' ? 'APPROVED' : 'DENIED',
+      decidedBy: 'human-cli'
+    });
+    console.log(JSON.stringify(res, null, 2));
+    process.exitCode = res.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'approve-ui') {
+    const port = flags.port ? Number(flags.port) : 4179;
+    const srv = await startApprovalConsoleServer({ storeDir: approvalStoreDir, port });
+    console.log(`WebGraft Human Approval Console running at: ${srv.url}`);
+    console.log('Press Ctrl+C to stop.');
     return;
   }
 
@@ -168,13 +318,16 @@ async function main() {
     const ir = mergeCapabilities(analyzed.allCandidates, analyzed.meta);
 
     const outPath = path.resolve(String(flags.out || 'capabilities.json'));
+    const playbookPath = path.resolve(path.dirname(outPath), String(flags.playbook || 'CAPABILITIES.md'));
     await fs.writeFile(outPath, JSON.stringify(ir, null, 2), 'utf8');
+    await fs.writeFile(playbookPath, renderCapabilitiesPlaybook(ir, { portalName: String(flags.name || 'portal') }), 'utf8');
     const ms = Math.round(performance.now() - t0);
     console.log(
       JSON.stringify(
         {
           ok: true,
           out: outPath,
+          playbook: playbookPath,
           elapsedMs: ms,
           chunksAnalyzed: analyzed.bundleRes.chunkCount,
           apiBaseUrls: ir.target.apiBaseUrls,
@@ -240,15 +393,17 @@ async function main() {
 
   if (cmd === 'verify') {
     const irPath = path.resolve(String(flags.ir || 'capabilities.json'));
+    const playbookPath = path.resolve(path.dirname(irPath), String(flags.playbook || 'CAPABILITIES.md'));
     const sessionPath = path.resolve(String(flags.session || '.webgraft/session.json'));
     const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
     const session = await loadSession(sessionPath);
     const report = await verifyReadCapabilities({
       ir,
       session,
-      limit: flags.limit ? Number(flags.limit) : 15
+      limit: flags.limit ? Number(flags.limit) : 25
     });
     await fs.writeFile(irPath, JSON.stringify(ir, null, 2), 'utf8');
+    await fs.writeFile(playbookPath, renderCapabilitiesPlaybook(ir, { portalName: String(flags.name || 'portal') }), 'utf8');
     console.log(JSON.stringify(report, null, 2));
     return;
   }
@@ -287,12 +442,16 @@ async function main() {
       if (cap) cap.mode = String(flags.mode);
     }
 
+    const useTicketMode = Boolean(flags.ticket);
     const result = await executeCapability({
       ir,
       capabilityId,
       args,
       session,
       confirm: Boolean(flags.confirm),
+      approvalMode: useTicketMode ? 'ticket' : 'confirm',
+      approvalTicketId: useTicketMode ? String(flags.ticket) : '',
+      approvalStoreDir,
       auditLogPath: path.resolve('.webgraft/audit.jsonl'),
       onPersistIr: async (updated) => fs.writeFile(irPath, JSON.stringify(updated, null, 2))
     });
@@ -307,6 +466,8 @@ async function main() {
     await startStdioMcpServer({
       irPath,
       sessionPath,
+      approvalStoreDir,
+      portalName: String(flags.name || 'portal'),
       auditLogPath: path.resolve('.webgraft/audit.jsonl')
     });
     return;

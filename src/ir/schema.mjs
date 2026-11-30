@@ -9,12 +9,18 @@ const READ_POST_WORDS = new Set([
   'options'
 ]);
 
+const DANGEROUS_WRITE_WORDS = new Set([
+  'delete', 'del', 'remove', 'rm', 'drop', 'purge', 'destroy', 'wipe', 'truncate',
+  'refund', 'pay', 'charge', 'transfer', 'payout', 'withdraw',
+  'ban', 'revoke', 'reset', 'password', 'secret', 'token', 'role', 'roles', 'permission', 'permissions'
+]);
+
 const WRITE_WORDS = new Set([
   'create', 'add', 'new', 'insert', 'save', 'update', 'edit', 'modify', 'set',
-  'put', 'patch', 'delete', 'del', 'remove', 'rm', 'drop', 'approve', 'reject',
-  'cancel', 'refund', 'pay', 'charge', 'transfer', 'submit', 'commit', 'publish',
-  'archive', 'reset', 'sync', 'import', 'upload', 'assign', 'revoke', 'ban',
-  'enable', 'disable', 'toggle', 'bind', 'unbind', 'login', 'logout', 'register'
+  'put', 'patch', 'approve', 'reject', 'cancel', 'submit', 'commit', 'publish',
+  'archive', 'sync', 'import', 'upload', 'assign', 'enable', 'disable', 'toggle',
+  'bind', 'unbind', 'login', 'logout', 'register',
+  ...DANGEROUS_WRITE_WORDS
 ]);
 
 function splitIdentifierWords(str) {
@@ -114,16 +120,24 @@ export function canonicalEndpointKey(method, pathTemplate, operationName = '') {
 
 export function classifySafety({ method, pathTemplate, symbolName = '', operationName = '', graphqlType = '' }) {
   const m = String(method || 'GET').toUpperCase();
+  const words = splitIdentifierWords(`${pathTemplate} ${symbolName} ${operationName}`);
+  const isDangerous = words.some((w) => DANGEROUS_WRITE_WORDS.has(w));
+
   if (graphqlType === 'query') return 'READ';
-  if (graphqlType === 'mutation') return 'WRITE';
+  if (graphqlType === 'mutation') return isDangerous ? 'DANGEROUS_WRITE' : 'WRITE';
   if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return 'READ';
-  if (m === 'DELETE' || m === 'PUT' || m === 'PATCH') return 'WRITE';
+  if (m === 'DELETE') return 'DANGEROUS_WRITE';
+  if (m === 'PUT' || m === 'PATCH') return isDangerous ? 'DANGEROUS_WRITE' : 'WRITE';
 
   // POST: classify intelligently using path + symbol + GraphQL operation name
-  const words = splitIdentifierWords(`${pathTemplate} ${symbolName} ${operationName}`);
+  if (isDangerous) return 'DANGEROUS_WRITE';
   if (words.some((w) => WRITE_WORDS.has(w))) return 'WRITE';
   if (words.some((w) => READ_POST_WORDS.has(w))) return 'READ_POST';
   return 'WRITE'; // Safe by default
+}
+
+export function isMutatingSafety(safety) {
+  return safety === 'WRITE' || safety === 'DANGEROUS_WRITE';
 }
 
 export function generateCapabilityId({ method, pathTemplate, symbolName = '', operationName = '' }) {
@@ -338,7 +352,8 @@ export function mergeCapabilities(candidates, meta = {}) {
     stats: {
       total: capabilities.length,
       read: capabilities.filter((c) => c.safety === 'READ' || c.safety === 'READ_POST').length,
-      write: capabilities.filter((c) => c.safety === 'WRITE').length,
+      write: capabilities.filter((c) => c.safety === 'WRITE' || c.safety === 'DANGEROUS_WRITE').length,
+      dangerousWrite: capabilities.filter((c) => c.safety === 'DANGEROUS_WRITE').length,
       graphql: capabilities.filter((c) => c.protocol === 'graphql').length,
       withRepoEvidence: capabilities.filter((c) => c.evidence.includes('repo')).length,
       withRuntimeEvidence: capabilities.filter((c) => c.evidence.includes('runtime')).length

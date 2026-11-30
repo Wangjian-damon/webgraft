@@ -11,13 +11,13 @@ description: Operate the grafted "${portalName}" web application via fast pure-H
 
 ## Execution Rules for AI Coding Agents
 
-1. **Discover first, never guess endpoints**:
-   - Call \`search_capabilities\` to find relevant READ/WRITE tools.
-   - Call \`describe_capability\` before invoking any parameterized endpoint to inspect exact \`pathParams\`, \`queryParams\`, \`bodyParams\`, and \`safety\` tier.
-2. **Respect the Write Safety Gate**:
-   - \`READ\` and \`READ_POST\` capabilities execute directly via pure HTTP (<200ms, 0 browser).
-   - \`WRITE\` capabilities default to **safe dry-run preview** (\`confirm: false\`).
-   - **NEVER set \`confirm: true\` on destructive or state-mutating \`WRITE\` operations without explicit human approval** after showing the dry-run preview.
+1. **Route user intent first, never guess endpoints**:
+   - When the user states a goal in plain language (English or Chinese), call \`match_intent\` first (or read \`webgraft://playbook\`) to map their intent to verified capabilities and extract parameter hints.
+   - Call \`describe_capability\` before invoking any parameterized endpoint to inspect exact \`pathParams\`, \`queryParams\`, \`bodyParams\`, and \`readiness\`.
+2. **Respect Cryptographic Human Authorization**:
+   - \`READ\` and \`READ_POST\` capabilities execute directly via pure HTTP (<150ms, 0 browser).
+   - \`WRITE\` and \`DANGEROUS_WRITE\` capabilities **cannot be self-approved by AI**.
+   - Calling \`invoke_capability\` on a mutating action creates a 5-minute single-use \`approvalTicketId\` bound cryptographically to the exact parameters. Present the preview and \`ticketId\` clearly to the user, wait for them to approve via \`webgraft approve <ticketId>\` or \`webgraft approve-ui\`, and only then retry with \`approvalTicketId\`.
 3. **Never leak session secrets**:
    - Auth cookies, Bearer tokens, and CSRF tokens live strictly in \`${sessionPath}\` (gitignored).
    - Never copy cookies or tokens into source files, prompts, or \`capabilities.json\`.

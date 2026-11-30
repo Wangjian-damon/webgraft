@@ -5,10 +5,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#快速开始)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#实测基准与真实生产站盲测)
-[![Tests](https://img.shields.io/badge/Tests-5%2F5%20passing-22c55e.svg)](#快速开始)
+[![Tests](https://img.shields.io/badge/Tests-6%2F6%20passing-22c55e.svg)](#快速开始)
 
-> **别再让 AI 每天启动 1 万次 Chrome 盲点网页了。**
-> **WebGraft** 给任意企业内部后台、老旧 ERP/CRM、客户管理系统及无 API Web 应用直接嫁接一套 **提速 100×、强类型、继承真实 RBAC 权限的纯 HTTP MCP Server & CLI**——并自带 **Bundle-Diff 发版自动自愈**。
+> **别再让 AI 每天启动 1 万次 Chrome 盲点网页——直接用自然语言指挥你的老旧 ERP 与管理后台。**
+> **WebGraft** 把企业内部后台、老旧 ERP/CRM 与无 API Web 系统编译为 **提速 100×、经过实测验真的纯 HTTP MCP Server & CLI**，并提供 **中英双语自然语言意图命中**、**防 AI 绕过的参数绑定人类审批门禁**、**继承真实员工 RBAC** 与 **Bundle-Diff 发版自愈**。
 
 ---
 
@@ -67,11 +67,16 @@ npx webgraft compile ./dist --repo ./src --openapi ./openapi.json
 # 3. 一键生成 AI Agent SKILL.md + Claude Code / Cursor MCP 配置
 npx webgraft init --name acme-erp --ir capabilities.json --session .webgraft/session.json
 
-# 4. 命令行直接调用能力（写操作默认干跑预览，加 --confirm 才真实落库）
-npx webgraft run orders.listOrders --args '{"keyword":"Acme"}'
-npx webgraft run orders.approveOrder --args '{"id":"ORD-1001","note":"OK"}' --confirm
+# 4. 直接用自然语言指挥系统（无需懂任何接口名，自动命中并抽取参数）
+npx webgraft ask "帮我查一下 Acme 待审批的订单" --execute
+npx webgraft ask "帮我看看 US-WEST 仓库库存" --execute
 
-# 5. 对比发版差异或启动超薄 MCP Server
+# 5. 敏感写操作人类授权（MCP 模式下 AI 绝不能自批，参数防篡改、单次有效）
+npx webgraft approvals --pending
+npx webgraft approve <ticketId>
+npx webgraft approve-ui          # 启动仅监听 127.0.0.1 的本机一键审批网页
+
+# 6. 对比发版差异或启动超薄 MCP Server（4 个元工具 + 自动暴露 CAPABILITIES.md 指南）
 npx webgraft diff capabilities-v1.json capabilities-v2.json
 npx webgraft mcp --ir capabilities.json --session .webgraft/session.json
 ```

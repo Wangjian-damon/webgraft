@@ -182,7 +182,7 @@ function parseGraphqlString(str) {
 function extractLeadingJsDoc(source, nodeStart) {
   if (typeof nodeStart !== 'number' || nodeStart <= 0) return '';
   const prefix = source.slice(Math.max(0, nodeStart - 600), nodeStart);
-  const m = prefix.match(/\/\*\*([\s\S]*?)\*\/\s*$/);
+  const m = prefix.match(/\/\*\*((?:(?!\*\/)[\s\S])*)\*\/\s*$/);
   if (!m) return '';
   return m[1]
     .split('\n')
@@ -324,7 +324,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     if (node.type === 'Identifier') {
       if (!fnParams.has(node.name) && stringConsts.has(node.name)) return stringConsts.get(node.name);
       // Treat function parameter or unknown identifier inside URL interpolation as path param
-      const name = /^[a-z]{1,2}$/.test(node.name) ? `param${paramCounter.n++}` : node.name;
+      const name = node.name !== 'id' && /^[a-z]{1,2}$/.test(node.name) ? `param${paramCounter.n++}` : node.name;
       return `:${name}`;
     }
     if (node.type === 'MemberExpression' && !node.computed) {
@@ -358,7 +358,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             if (resolved) acc += resolved;
             else acc += `:${propName || `param${paramCounter.n++}`}`;
           } else if (expr?.type === 'Identifier') {
-            const pName = /^[a-z]{1,2}$/.test(expr.name) ? `param${paramCounter.n++}` : expr.name;
+            const pName = expr.name !== 'id' && /^[a-z]{1,2}$/.test(expr.name) ? `param${paramCounter.n++}` : expr.name;
             acc += `:${pName}`;
           } else {
             acc += `:param${paramCounter.n++}`;

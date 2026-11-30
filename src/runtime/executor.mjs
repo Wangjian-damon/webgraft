@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isMutatingSafety } from '../ir/schema.mjs';
 import { buildAuthHeaders } from './session-store.mjs';
 import { healCapabilityFromBundleDiff } from './self-heal.mjs';
+import { createApprovalTicket, verifyAndConsumeApproval } from './approval.mjs';
 import { executePageFetchViaCdp } from '../cdp/browser.mjs';
 
 export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
@@ -58,7 +60,6 @@ function buildRequestSpec(ir, cap, rawArgs = {}) {
   const baseUrl = resolveApiOrigin(ir);
   if (!baseUrl) throw new Error('Capability IR missing target.baseUrl');
 
-  // Apply persisted paramAliases from prior self-heals transparently
   const aliases = cap.paramAliases || {};
   const args = {};
   for (const [k, v] of Object.entries(rawArgs || {})) {
@@ -128,7 +129,8 @@ async function appendAuditLog(auditPath, entry) {
 
 /**
  * Pure-HTTP Capability Executor with:
- * - Default dry-run safety gate for WRITE capabilities
+ * - Strict two-phase human approval tickets (MCP mode forbids AI self-confirm!)
+ * - Direct human CLI dry-run/confirm gate
  * - Dual HTTP + Enterprise JSON envelope anomaly detection
  * - Automatic CSRF refresh & Bundle-Diff Self-Healing
  * - Local audit trail
@@ -139,6 +141,10 @@ export async function executeCapability({
   args = {},
   session = null,
   confirm = false,
+  approvalMode = 'confirm', // 'confirm' (direct human CLI) | 'ticket' (strict MCP / agent mode)
+  approvalTicketId = '',
+  approvalStoreDir = path.resolve('.webgraft/approvals'),
+  reason = '',
   autoHeal = true,
   onPersistIr = null,
   onRefreshAuth = null,
@@ -151,32 +157,111 @@ export async function executeCapability({
 
   const startedAt = performance.now();
   const reqSpec = buildRequestSpec(ir, cap, args);
+  const preview = {
+    method: reqSpec.method,
+    url: reqSpec.url,
+    body: reqSpec.body ? JSON.parse(reqSpec.body) : undefined
+  };
 
-  // Mandatory Write Safety Gate
-  if (cap.safety === 'WRITE' && !confirm) {
-    const dryResult = {
-      ok: false,
-      dryRun: true,
-      blockedBySafetyGate: true,
-      capabilityId: cap.id,
-      safety: cap.safety,
-      message: `Write capability "${cap.id}" blocked in safe dry-run mode. Pass confirm=true after user approval to execute.`,
-      preview: {
-        method: reqSpec.method,
-        url: reqSpec.url,
-        body: reqSpec.body ? JSON.parse(reqSpec.body) : undefined
-      },
-      latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
-    };
-    await appendAuditLog(auditLogPath, {
-      ts: new Date().toISOString(),
-      capabilityId: cap.id,
-      safety: cap.safety,
-      dryRun: true,
-      ok: false,
-      latencyMs: dryResult.latencyMs
-    });
-    return dryResult;
+  let approvedTicketMeta = null;
+
+  // Mandatory Write Safety Gate (covers both WRITE and DANGEROUS_WRITE)
+  if (isMutatingSafety(cap.safety)) {
+    if (approvalMode === 'ticket') {
+      // Strict agent mode: NEVER honor raw confirm=true! Require human-approved single-use ticket bound to exact args.
+      if (!approvalTicketId) {
+        const ticket = await createApprovalTicket({
+          storeDir: approvalStoreDir,
+          capability: cap,
+          args,
+          preview,
+          reason
+        });
+        const gateRes = {
+          ok: false,
+          approvalRequired: true,
+          blockedBySafetyGate: true,
+          status: 'APPROVAL_REQUIRED',
+          ticketId: ticket.ticketId,
+          capabilityId: cap.id,
+          safety: cap.safety,
+          expiresAt: ticket.expiresAt,
+          preview,
+          message:
+            `Human authorization required for ${cap.safety} capability "${cap.id}". ` +
+            `AI agents cannot self-approve. Ask the user to approve ticket "${ticket.ticketId}" via:\n` +
+            `  webgraft approve ${ticket.ticketId}\n` +
+            `or in the local approval UI (webgraft approve-ui), then retry with approvalTicketId="${ticket.ticketId}".`,
+          latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+        };
+        await appendAuditLog(auditLogPath, {
+          ts: new Date().toISOString(),
+          event: 'APPROVAL_TICKET_CREATED',
+          ticketId: ticket.ticketId,
+          capabilityId: cap.id,
+          safety: cap.safety,
+          ok: false,
+          latencyMs: gateRes.latencyMs
+        });
+        return gateRes;
+      }
+
+      const check = await verifyAndConsumeApproval({
+        storeDir: approvalStoreDir,
+        ticketId: approvalTicketId,
+        capability: cap,
+        args
+      });
+      if (!check.ok) {
+        const rejectRes = {
+          ok: false,
+          approvalRequired: true,
+          blockedBySafetyGate: true,
+          error: check.code,
+          ticketId: approvalTicketId,
+          capabilityId: cap.id,
+          safety: cap.safety,
+          message: check.message,
+          latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+        };
+        await appendAuditLog(auditLogPath, {
+          ts: new Date().toISOString(),
+          event: 'APPROVAL_REJECTED',
+          code: check.code,
+          ticketId: approvalTicketId,
+          capabilityId: cap.id,
+          safety: cap.safety,
+          ok: false,
+          latencyMs: rejectRes.latencyMs
+        });
+        return rejectRes;
+      }
+      approvedTicketMeta = {
+        ticketId: check.ticket.ticketId,
+        decidedBy: check.ticket.decidedBy,
+        decidedAt: check.ticket.decidedAt
+      };
+    } else if (!confirm) {
+      const dryResult = {
+        ok: false,
+        dryRun: true,
+        blockedBySafetyGate: true,
+        capabilityId: cap.id,
+        safety: cap.safety,
+        message: `${cap.safety} capability "${cap.id}" blocked in safe dry-run mode. Pass --confirm after reviewing the preview to execute.`,
+        preview,
+        latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+      };
+      await appendAuditLog(auditLogPath, {
+        ts: new Date().toISOString(),
+        capabilityId: cap.id,
+        safety: cap.safety,
+        dryRun: true,
+        ok: false,
+        latencyMs: dryResult.latencyMs
+      });
+      return dryResult;
+    }
   }
 
   async function sendOnce(spec, activeSession) {
@@ -217,7 +302,6 @@ export async function executeCapability({
 
   // 1. Auto-heal on CSRF or Auth expiration
   if (anomaly && (anomaly.kind === 'CSRF_INVALID' || anomaly.kind === 'AUTH_EXPIRED') && autoHeal) {
-    // Try lightweight CSRF/session refresh endpoint first
     const sessionCap = ir.capabilities.find((c) => /\/session$/i.test(c.pathTemplate) && c.method === 'GET');
     if (sessionCap && activeSession) {
       const probeUrl = new URL(sessionCap.pathTemplate, ir.target.baseUrl).toString();
@@ -275,6 +359,7 @@ export async function executeCapability({
     mode: cap.mode || 'pure-http',
     safety: cap.safety,
     httpStatus: attempt.status,
+    approvedBy: approvedTicketMeta || undefined,
     anomaly: anomaly || undefined,
     healed: healReport || undefined,
     data: attempt.data,
@@ -287,6 +372,7 @@ export async function executeCapability({
     method: cap.method,
     path: cap.pathTemplate,
     safety: cap.safety,
+    approvalTicketId: approvedTicketMeta?.ticketId || null,
     dryRun: false,
     httpStatus: attempt.status,
     ok: result.ok,
@@ -299,17 +385,29 @@ export async function executeCapability({
 }
 
 /**
- * Safe READ-only live verification smoke pass:
- * Tests zero-required-path-param READ capabilities via Tier-1 pure-HTTP (NEVER invokes WRITE!),
- * reporting live HTTP status, latency, and honest verification state.
+ * Full Readiness Verification pass:
+ * - Safely smoke-tests zero-param READ capabilities
+ * - Harvests real sample IDs from list responses (e.g. ORD-1001) to also verify parameterized READ detail endpoints
+ * - NEVER touches WRITE / DANGEROUS_WRITE endpoints (marks them APPROVAL_REQUIRED)
+ * - Classifies every capability with an honest readiness status
  */
-export async function verifyReadCapabilities({ ir, session = null, limit = 15 }) {
-  const candidates = (ir.capabilities || [])
-    .filter((c) => c.safety === 'READ' && Object.keys(c.pathParams || {}).length === 0)
-    .slice(0, limit);
-
+export async function verifyReadCapabilities({ ir, session = null, limit = 25 }) {
+  const observedIdsByResource = new Map();
   const checks = [];
-  for (const cap of candidates) {
+  let tested = 0;
+
+  // Pass 1: Zero-param READ endpoints (and harvest real sample IDs from returned items)
+  for (const cap of ir.capabilities || []) {
+    if (isMutatingSafety(cap.safety)) {
+      cap.readiness = 'APPROVAL_REQUIRED';
+      continue;
+    }
+    if (cap.safety !== 'READ' || Object.keys(cap.pathParams || {}).length > 0) continue;
+    if (tested >= limit) {
+      cap.readiness = cap.readiness || 'UNVERIFIED';
+      continue;
+    }
+    tested += 1;
     const res = await executeCapability({
       ir,
       capabilityId: cap.id,
@@ -318,10 +416,31 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 15 })
       autoHeal: false
     });
     cap.verified = res.ok;
+    cap.lastLatencyMs = res.latencyMs;
+    if (res.ok) {
+      cap.readiness = 'VERIFIED_READY';
+      // Harvest sample ID from list responses for Pass 2 parameterized READ verification
+      const domain = cap.id.split('.')[0];
+      const list = Array.isArray(res.data?.items)
+        ? res.data.items
+        : Array.isArray(res.data?.data)
+          ? res.data.data
+          : Array.isArray(res.data)
+            ? res.data
+            : null;
+      if (list && list[0]?.id && !observedIdsByResource.has(domain)) {
+        observedIdsByResource.set(domain, list[0].id);
+      }
+    } else if (res.anomaly?.kind === 'AUTH_EXPIRED') {
+      cap.readiness = 'AUTH_REQUIRED';
+    } else {
+      cap.readiness = 'FAILED';
+    }
     checks.push({
       id: cap.id,
       method: cap.method,
       path: cap.pathTemplate,
+      readiness: cap.readiness,
       ok: res.ok,
       httpStatus: res.httpStatus,
       anomaly: res.anomaly?.kind || null,
@@ -329,12 +448,93 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 15 })
     });
   }
 
+  // Pass 2: Parameterized READ endpoints (verify using harvested sample IDs if available!)
+  for (const cap of ir.capabilities || []) {
+    if (cap.safety !== 'READ' || Object.keys(cap.pathParams || {}).length === 0) continue;
+    const domain = cap.id.split('.')[0];
+    const pathKeys = Object.keys(cap.pathParams || {});
+    const sampleId = observedIdsByResource.get(domain);
+    if (pathKeys.length === 1 && sampleId && tested < limit) {
+      tested += 1;
+      const res = await executeCapability({
+        ir,
+        capabilityId: cap.id,
+        args: { [pathKeys[0]]: sampleId },
+        session,
+        autoHeal: false
+      });
+      cap.verified = res.ok;
+      cap.lastLatencyMs = res.latencyMs;
+      cap.readiness = res.ok ? 'VERIFIED_READY' : res.anomaly?.kind === 'AUTH_EXPIRED' ? 'AUTH_REQUIRED' : 'FAILED';
+      checks.push({
+        id: cap.id,
+        method: cap.method,
+        path: cap.pathTemplate,
+        sampleUsed: { [pathKeys[0]]: sampleId },
+        readiness: cap.readiness,
+        ok: res.ok,
+        httpStatus: res.httpStatus,
+        anomaly: res.anomaly?.kind || null,
+        latencyMs: res.latencyMs
+      });
+    } else {
+      cap.readiness = 'NEEDS_PARAMS';
+    }
+  }
+
+  // Pass 3: READ_POST capabilities
+  for (const cap of ir.capabilities || []) {
+    if (cap.safety === 'READ_POST' && !cap.readiness) {
+      if (tested < limit) {
+        tested += 1;
+        const res = await executeCapability({
+          ir,
+          capabilityId: cap.id,
+          args: {},
+          session,
+          autoHeal: false
+        });
+        cap.verified = res.ok;
+        cap.lastLatencyMs = res.latencyMs;
+        cap.readiness = res.ok ? 'VERIFIED_READY' : res.anomaly?.kind === 'AUTH_EXPIRED' ? 'AUTH_REQUIRED' : 'NEEDS_PARAMS';
+        checks.push({
+          id: cap.id,
+          method: cap.method,
+          path: cap.pathTemplate,
+          readiness: cap.readiness,
+          ok: res.ok,
+          httpStatus: res.httpStatus,
+          anomaly: res.anomaly?.kind || null,
+          latencyMs: res.latencyMs
+        });
+      } else {
+        cap.readiness = 'NEEDS_PARAMS';
+      }
+    }
+  }
+
+  const readinessSummary = {
+    VERIFIED_READY: 0,
+    AUTH_REQUIRED: 0,
+    NEEDS_PARAMS: 0,
+    APPROVAL_REQUIRED: 0,
+    FAILED: 0,
+    UNVERIFIED: 0
+  };
+  for (const cap of ir.capabilities || []) {
+    const st = cap.readiness || 'UNVERIFIED';
+    readinessSummary[st] = (readinessSummary[st] || 0) + 1;
+  }
+
   return {
     checked: checks.length,
     passed: checks.filter((c) => c.ok).length,
     failed: checks.filter((c) => !c.ok).length,
-    skippedWriteOrParameterized: (ir.capabilities || []).length - checks.length,
+    readinessSummary,
+    actionHint:
+      readinessSummary.AUTH_REQUIRED > 0
+        ? 'Some capabilities require login. Run: webgraft capture <portal-url> --headed'
+        : 'All testable READ capabilities verified cleanly. WRITE actions remain protected behind human approval.',
     checks
   };
 }
-

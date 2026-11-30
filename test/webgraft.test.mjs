@@ -12,6 +12,9 @@ import { extractFromCode } from '../src/extract/ast-extractor.mjs';
 import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
 import { diffCapabilityGraphs } from '../src/runtime/diff.mjs';
 import { runInitSetup } from '../src/init/setup.mjs';
+import { matchUserIntent } from '../src/runtime/intent-router.mjs';
+import { startApprovalConsoleServer } from '../src/runtime/approval-server.mjs';
+import { renderCapabilitiesPlaybook } from '../src/runtime/playbook.mjs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 
@@ -220,12 +223,18 @@ test('End-to-end PoC: Triple-source extraction, CDP RBAC capture, pure-HTTP exec
     assert.equal(expiredRes.httpStatus, 200, 'Enterprise endpoint returns HTTP 200 with envelope code=401');
     assert.equal(expiredRes.anomaly?.kind, 'AUTH_EXPIRED');
 
-    // 9. Progressive 3-tool MCP protocol verification (ultra-low context footprint)
-    const mcp = createMcpHandler({ ir, session: adminCapture.session });
+    // 9. Progressive 4-tool MCP protocol verification (ultra-low context footprint + resources & prompts)
+    const mcp = createMcpHandler({ ir, session: adminCapture.session, portalName: 'acme-erp' });
     const toolsReply = await mcp.handleRequest({ id: 1, method: 'tools/list' });
-    assert.equal(toolsReply.result.tools.length, 3);
+    assert.equal(toolsReply.result.tools.length, 4);
     const toolsChars = JSON.stringify(toolsReply.result.tools).length;
-    assert.ok(toolsChars < 1600, `Expected ultra-thin MCP tool schema (<400 tokens), got ${toolsChars} chars`);
+    assert.ok(toolsChars < 2400, `Expected ultra-thin MCP tool schema (<600 tokens), got ${toolsChars} chars`);
+
+    const resourcesReply = await mcp.handleRequest({ id: 10, method: 'resources/read', params: { uri: 'webgraft://playbook' } });
+    assert.match(resourcesReply.result.contents[0].text, /acme-erp — Grafted Capability Playbook/);
+
+    const promptReply = await mcp.handleRequest({ id: 11, method: 'prompts/get', params: { name: 'operate_portal', arguments: { goal: 'check stock' } } });
+    assert.match(promptReply.result.messages[0].content.text, /inventory\.getInventorySummary/);
 
     const searchMcp = await mcp.handleRequest({
       id: 2,
@@ -300,7 +309,7 @@ test('Global protocol coverage: Webpack 4 chunk maps, Apollo gql tags, tRPC, Ope
   assert.ok(ids.includes('trpc.refundInvoice'), `Missing tRPC mutation in ${ids}`);
   assert.ok(ids.includes('invoices.getInvoice'), `Missing OpenAPI capability in ${ids}`);
   assert.equal(ir1.capabilities.find((c) => c.id === 'trpc.listInvoices').safety, 'READ');
-  assert.equal(ir1.capabilities.find((c) => c.id === 'trpc.refundInvoice').safety, 'WRITE');
+  assert.equal(ir1.capabilities.find((c) => c.id === 'trpc.refundInvoice').safety, 'DANGEROUS_WRITE');
 
   // Verify IR diff catches moved & added capabilities
   const ir2 = mergeCapabilities([
@@ -381,7 +390,7 @@ test('Static noise filtering (.md / /_head / /_next) and init SKILL.md + MCP con
     assert.equal(res.ok, true);
     assert.equal(res.gitignoreUpdated, true);
     const skillText = await fs.readFile(res.skillPath, 'utf8');
-    assert.match(skillText, /Write Safety Gate/);
+    assert.match(skillText, /Cryptographic Human Authorization/);
     assert.match(res.claudeCodeCmd, /claude mcp add acme-erp/);
     const gi = await fs.readFile(path.join(tmpDir, '.gitignore'), 'utf8');
     assert.match(gi, /\.webgraft\//);
@@ -389,6 +398,181 @@ test('Static noise filtering (.md / /_head / /_next) and init SKILL.md + MCP con
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Product Experience: Bilingual intent routing, full readiness verify, playbook, cryptographic human approval & local Web UI', async () => {
+  const erp = await startEnterpriseErpFixture({ version: 'v1' });
+  const approvalDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-appr-test-'));
+  let consoleSrv = null;
+
+  try {
+    const [bundleRes, repoRes, adminCap] = await Promise.all([
+      analyzeLiveUrl(erp.baseUrl),
+      analyzeLocalDirectory(REPO_SRC_DIR, { evidenceTag: 'repo' }),
+      captureSessionViaCdp(erp.baseUrl, {
+        async interact(browser) {
+          await browser.evaluate(`(async () => {
+            document.getElementById('username').value = 'admin';
+            document.getElementById('btn-login').click();
+            await new Promise(r => setTimeout(r, 120));
+          })()`);
+        }
+      })
+    ]);
+
+    const ir = mergeCapabilities([...bundleRes.capabilities, ...repoRes.capabilities, ...adminCap.runtimeCandidates], {
+      baseUrl: erp.baseUrl,
+      bundleHash: bundleRes.bundleHash,
+      chunkCount: bundleRes.chunkCount
+    });
+
+    // Verify 3-tier risk classification: refundOrder is DANGEROUS_WRITE, approveOrder is WRITE
+    assert.equal(ir.capabilities.find((c) => c.id === 'orders.refundOrder').safety, 'DANGEROUS_WRITE');
+    assert.equal(ir.capabilities.find((c) => c.id === 'orders.approveOrder').safety, 'WRITE');
+
+    // 1. Full Readiness Verification (auto-harvests ORD-1001 to verify GET /api/v1/orders/:id too!)
+    const verifyRes = await verifyReadCapabilities({ ir, session: adminCap.session });
+    assert.ok(verifyRes.readinessSummary.VERIFIED_READY >= 5, `Expected >=5 verified ready, got ${JSON.stringify(verifyRes.readinessSummary)}`);
+    assert.equal(ir.capabilities.find((c) => c.id === 'orders.getOrderDetail').readiness, 'VERIFIED_READY');
+    assert.equal(ir.capabilities.find((c) => c.id === 'orders.refundOrder').readiness, 'APPROVAL_REQUIRED');
+
+    // Playbook renders clean Markdown guide
+    const playbook = renderCapabilitiesPlaybook(ir, { portalName: 'acme-erp' });
+    assert.match(playbook, /DANGEROUS_WRITE/);
+    assert.match(playbook, /VERIFIED_READY/);
+
+    // 2. Bilingual (ZH + EN) natural-language intent routing & inline arg extraction
+    const zhOrders = matchUserIntent(ir, '帮我查一下 Acme 待审批的订单');
+    assert.equal(zhOrders.recommended.capabilityId, 'orders.listOrders');
+    assert.equal(zhOrders.recommended.suggestedArgs.keyword, 'Acme');
+    assert.equal(zhOrders.recommended.suggestedArgs.status, 'pending');
+    assert.equal(zhOrders.recommended.requiresHumanApproval, false);
+
+    const enStock = matchUserIntent(ir, 'Check stock levels in US-WEST warehouse');
+    assert.equal(enStock.recommended.capabilityId, 'inventory.getInventorySummary');
+    assert.equal(enStock.recommended.suggestedArgs.warehouse, 'US-WEST');
+
+    const zhRefund = matchUserIntent(ir, '帮我把 ORD-1002 退款');
+    assert.equal(zhRefund.recommended.capabilityId, 'orders.refundOrder');
+    assert.equal(zhRefund.recommended.suggestedArgs.id, 'ORD-1002');
+    assert.equal(zhRefund.recommended.requiresHumanApproval, true);
+
+    // 3. Adversarial MCP Human Approval Gate (cannot self-approve, cannot tamper, cannot replay!)
+    const mcp = createMcpHandler({
+      ir,
+      session: adminCap.session,
+      approvalStoreDir: approvalDir,
+      portalName: 'acme-erp'
+    });
+
+    // Attempt A: Rogue LLM tries sneaking confirm=true directly in MCP -> MUST BE BLOCKED!
+    const rogueCall = await mcp.handleRequest({
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'invoke_capability',
+        arguments: {
+          capabilityId: 'orders.refundOrder',
+          args: { id: 'ORD-1002', reason: 'Duplicate charge' },
+          confirm: true
+        }
+      }
+    });
+    const roguePayload = JSON.parse(rogueCall.result.content[0].text);
+    assert.equal(roguePayload.ok, false);
+    assert.equal(roguePayload.status, 'APPROVAL_REQUIRED');
+    assert.ok(roguePayload.ticketId.startsWith('wg_'));
+    const ticketId = roguePayload.ticketId;
+
+    // Attempt B: LLM tries executing BEFORE human approves -> MUST BE BLOCKED (APPROVAL_PENDING)
+    const prematureCall = await mcp.handleRequest({
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'invoke_capability',
+        arguments: {
+          capabilityId: 'orders.refundOrder',
+          args: { id: 'ORD-1002', reason: 'Duplicate charge' },
+          approvalTicketId: ticketId
+        }
+      }
+    });
+    assert.equal(JSON.parse(prematureCall.result.content[0].text).error, 'APPROVAL_PENDING');
+
+    // Attempt C: Start local 127.0.0.1 Approval Console UI -> verify CSRF protection + real human approval
+    consoleSrv = await startApprovalConsoleServer({ storeDir: approvalDir, port: 0 });
+    const pageHtml = await (await fetch(consoleSrv.url)).text();
+    assert.match(pageHtml, new RegExp(ticketId));
+
+    // Invalid CSRF must return 403
+    const badCsrf = await fetch(`${consoleSrv.url}/decide`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ csrf: 'forged', ticketId, decision: 'APPROVED' })
+    });
+    assert.equal(badCsrf.status, 403);
+
+    // Legitimate human click with valid UI CSRF succeeds
+    const goodApprove = await fetch(`${consoleSrv.url}/decide`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ csrf: consoleSrv.uiCsrfToken, ticketId, decision: 'APPROVED' })
+    });
+    assert.equal(goodApprove.status, 200);
+
+    // Attempt D: Prompt-injected LLM tries TAMPERING ORD-1002 -> ORD-1003 using the approved ticket -> MUST BE BLOCKED!
+    const tamperCall = await mcp.handleRequest({
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'invoke_capability',
+        arguments: {
+          capabilityId: 'orders.refundOrder',
+          args: { id: 'ORD-1003', reason: 'Duplicate charge' },
+          approvalTicketId: ticketId
+        }
+      }
+    });
+    assert.equal(JSON.parse(tamperCall.result.content[0].text).error, 'APPROVAL_ARGS_MISMATCH');
+
+    // Attempt E: Exact human-approved args succeed!
+    const execCall = await mcp.handleRequest({
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'invoke_capability',
+        arguments: {
+          capabilityId: 'orders.refundOrder',
+          args: { id: 'ORD-1002', reason: 'Duplicate charge' },
+          approvalTicketId: ticketId
+        }
+      }
+    });
+    const execPayload = JSON.parse(execCall.result.content[0].text);
+    assert.equal(execPayload.ok, true);
+    assert.equal(execPayload.data.item.status, 'refunded');
+    assert.equal(execPayload.approvedBy.decidedBy, 'human-web-ui');
+
+    // Attempt F: Replaying the consumed single-use ticket -> MUST BE BLOCKED!
+    const replayCall = await mcp.handleRequest({
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'invoke_capability',
+        arguments: {
+          capabilityId: 'orders.refundOrder',
+          args: { id: 'ORD-1002', reason: 'Duplicate charge' },
+          approvalTicketId: ticketId
+        }
+      }
+    });
+    assert.equal(JSON.parse(replayCall.result.content[0].text).error, 'APPROVAL_ALREADY_CONSUMED');
+  } finally {
+    if (consoleSrv) await consoleSrv.close();
+    await erp.close();
+    await fs.rm(approvalDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 
 
 

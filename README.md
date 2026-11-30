@@ -5,10 +5,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#quick-start)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#verified-benchmarks--real-world-blind-tests)
-[![Tests](https://img.shields.io/badge/Tests-5%2F5%20passing-22c55e.svg)](#quick-start)
+[![Tests](https://img.shields.io/badge/Tests-6%2F6%20passing-22c55e.svg)](#quick-start)
 
-> **Don't boot Chrome 10,000 times a day.**
-> **WebGraft** grafts a **100× faster, typed, permission-safe pure-HTTP MCP server & CLI** directly onto your internal tools, legacy ERPs, admin portals, and web apps — powered by **JS bundle AST (`oxc-parser`) + optional source repo / OpenAPI evidence + inherited human RBAC + automatic Bundle-Diff Self-Healing**.
+> **Don't boot Chrome 10,000 times a day — talk to your legacy ERP or admin portal in plain language.**
+> **WebGraft** converts your internal tools, legacy ERPs, and admin portals into a **100× faster, verified, pure-HTTP MCP server & CLI** — with **bilingual natural-language intent routing**, **cryptographic out-of-band human approval for sensitive writes**, **inherited human RBAC**, and **Bundle-Diff Self-Healing**.
 
 ---
 
@@ -84,11 +84,16 @@ npx webgraft compile ./dist --repo ./src --openapi ./openapi.json
 # 3. Generate AI Agent SKILL.md + Claude Code / Cursor MCP config
 npx webgraft init --name acme-erp --ir capabilities.json --session .webgraft/session.json
 
-# 4. Run a single capability from CLI (WRITE actions preview safely in dry-run until --confirm)
-npx webgraft run orders.listOrders --args '{"keyword":"Acme"}'
-npx webgraft run orders.approveOrder --args '{"id":"ORD-1001","note":"OK"}' --confirm
+# 4. Ask in plain language (zero API knowledge needed — English or Chinese!)
+npx webgraft ask "list pending orders for Acme" --execute
+npx webgraft ask "Check stock levels in US-WEST warehouse" --execute
 
-# 5. Diff two releases or start the ultra-thin stdio MCP server
+# 5. Human-in-the-loop approval for sensitive WRITE / DANGEROUS_WRITE actions
+npx webgraft approvals --pending
+npx webgraft approve <ticketId>
+npx webgraft approve-ui          # Opens localhost-only (127.0.0.1) one-click approval console
+
+# 6. Diff two releases or start the ultra-thin MCP server (4 meta-tools + CAPABILITIES.md resource)
 npx webgraft diff capabilities-v1.json capabilities-v2.json
 npx webgraft mcp --ir capabilities.json --session .webgraft/session.json
 ```
