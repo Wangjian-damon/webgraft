@@ -376,6 +376,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     : await launchCdpBrowser({ headed: Boolean(options.headed), executablePath: options.executablePath });
 
   const requests = new Map();
+  const pendingBodyFetches = [];
 
   browser.cdp.on('Network.requestWillBeSent', (params, sid) => {
     if (browser.sessionId && sid !== browser.sessionId) return;
@@ -398,22 +399,19 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     rec.responseHeaders = params.response?.headers || {};
   });
 
-  browser.cdp.on('Network.loadingFinished', async (params, sid) => {
+  browser.cdp.on('Network.loadingFinished', (params, sid) => {
     if (browser.sessionId && sid !== browser.sessionId) return;
     const rec = requests.get(params.requestId);
     if (!rec) return;
-    try {
-      const bodyRes = await browser.cdp.send(
-        'Network.getResponseBody',
-        { requestId: params.requestId },
-        browser.sessionId
-      );
-      rec.responseBody = bodyRes.base64Encoded
-        ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
-        : bodyRes.body;
-    } catch {
-      // ignore unavailable body
-    }
+    const p = browser.cdp
+      .send('Network.getResponseBody', { requestId: params.requestId }, browser.sessionId)
+      .then((bodyRes) => {
+        rec.responseBody = bodyRes.base64Encoded
+          ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
+          : bodyRes.body;
+      })
+      .catch(() => {});
+    pendingBodyFetches.push(p);
   });
 
   try {
@@ -459,6 +457,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     }
 
     await new Promise((r) => setTimeout(r, options.settleMs ?? 300));
+    await Promise.allSettled(pendingBodyFetches);
 
     const cookies = await browser.getCookies([origin]);
     const traffic = [...requests.values()];
