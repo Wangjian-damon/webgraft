@@ -1,0 +1,394 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startEnterpriseErpFixture } from '../fixtures/enterprise-erp/server.mjs';
+import { analyzeLiveUrl, analyzeLocalDirectory } from '../src/extract/bundle-loader.mjs';
+import { mergeCapabilities } from '../src/ir/schema.mjs';
+import { captureSessionViaCdp } from '../src/cdp/browser.mjs';
+import { executeCapability, verifyReadCapabilities } from '../src/runtime/executor.mjs';
+import { createMcpHandler } from '../src/mcp/server.mjs';
+import { extractFromCode } from '../src/extract/ast-extractor.mjs';
+import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
+import { diffCapabilityGraphs } from '../src/runtime/diff.mjs';
+import { runInitSetup } from '../src/init/setup.mjs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_SRC_DIR = path.resolve(__dirname, '../fixtures/enterprise-erp/repo-src');
+
+test('End-to-end PoC: Triple-source extraction, CDP RBAC capture, pure-HTTP execution, safety gates, MCP & Bundle-Diff self-heal', async () => {
+  const erp = await startEnterpriseErpFixture({ version: 'v1' });
+
+  try {
+    // 1. Live bundle analysis (follows lazy chunks, skips vendor-charts.js)
+    const bundleRes = await analyzeLiveUrl(erp.baseUrl);
+    assert.equal(bundleRes.chunkCount, 3, 'Should analyze entry + 2 lazy business chunks');
+    assert.equal(bundleRes.skippedVendor, 1, 'Should skip vendor-charts.js');
+
+    const bundleOnlyIr = mergeCapabilities(bundleRes.capabilities, {
+      baseUrl: erp.baseUrl,
+      bundleHash: bundleRes.bundleHash,
+      chunkCount: bundleRes.chunkCount
+    });
+
+    const ids = bundleOnlyIr.capabilities.map((c) => c.id);
+    assert.ok(ids.includes('orders.listOrders'), `Missing orders.listOrders in ${ids}`);
+    assert.ok(ids.includes('orders.searchOrders'), `Missing orders.searchOrders in ${ids}`);
+    assert.ok(ids.includes('orders.approveOrder'), `Missing orders.approveOrder in ${ids}`);
+    assert.ok(ids.includes('orders.refundOrder'), `Missing orders.refundOrder in ${ids}`);
+    assert.ok(ids.includes('inventory.getInventorySummary'), `Missing hidden inventory.getInventorySummary in ${ids}`);
+    assert.ok(ids.includes('graphql.GetCustomerOverview'), `Missing graphql.GetCustomerOverview in ${ids}`);
+    assert.ok(ids.includes('graphql.UpdateCustomerTier'), `Missing graphql.UpdateCustomerTier in ${ids}`);
+    assert.ok(!ids.some((id) => id.includes('echarts')), 'Vendor fake endpoint must not leak into IR');
+
+    // Verify smart READ_POST vs WRITE classification
+    const searchCap = bundleOnlyIr.capabilities.find((c) => c.id === 'orders.searchOrders');
+    const approveCap = bundleOnlyIr.capabilities.find((c) => c.id === 'orders.approveOrder');
+    const gqlRead = bundleOnlyIr.capabilities.find((c) => c.id === 'graphql.GetCustomerOverview');
+    const gqlWrite = bundleOnlyIr.capabilities.find((c) => c.id === 'graphql.UpdateCustomerTier');
+    assert.equal(searchCap.safety, 'READ_POST');
+    assert.equal(approveCap.safety, 'WRITE');
+    assert.equal(gqlRead.safety, 'READ');
+    assert.equal(gqlWrite.safety, 'WRITE');
+
+    // 2. Repo source fusion (--repo TS + Vue SFC)
+    const repoRes = await analyzeLocalDirectory(REPO_SRC_DIR, { evidenceTag: 'repo' });
+    const fusedIr = mergeCapabilities([...bundleRes.capabilities, ...repoRes.capabilities], {
+      baseUrl: erp.baseUrl,
+      bundleHash: bundleRes.bundleHash,
+      chunkCount: bundleRes.chunkCount,
+      repoPath: REPO_SRC_DIR
+    });
+
+    const fusedListCap = fusedIr.capabilities.find((c) => c.id === 'orders.listOrders');
+    assert.equal(fusedListCap.confidence, 0.95, 'Bundle + Repo evidence should reach 0.95 confidence');
+    assert.match(fusedListCap.description, /List ERP orders/i);
+    assert.deepEqual(fusedListCap.queryParams.status.enum, ['pending', 'approved', 'refunded']);
+
+    // 3. Real CDP session capture as "operator" (clicks ONLY login + load orders + load customers; does NOT click inventory!)
+    const operatorCapture = await captureSessionViaCdp(erp.baseUrl, {
+      async interact(browser) {
+        await browser.evaluate(`(async () => {
+          document.getElementById('username').value = 'operator';
+          document.getElementById('btn-login').click();
+          await new Promise(r => setTimeout(r, 150));
+          document.getElementById('btn-load-orders').click();
+          await new Promise(r => setTimeout(r, 150));
+          document.getElementById('btn-load-customers').click();
+          await new Promise(r => setTimeout(r, 150));
+        })()`);
+      }
+    });
+
+    assert.ok(operatorCapture.session.cookies.some((c) => c.name === 'erp_sid'), 'Should capture HttpOnly erp_sid cookie');
+    assert.ok(operatorCapture.session.csrfToken.startsWith('csrf_'), 'Should capture dynamic CSRF token');
+
+    // Merge all 3 evidence sources
+    const ir = mergeCapabilities(
+      [...bundleRes.capabilities, ...repoRes.capabilities, ...operatorCapture.runtimeCandidates],
+      {
+        baseUrl: erp.baseUrl,
+        bundleHash: bundleRes.bundleHash,
+        chunkCount: bundleRes.chunkCount,
+        repoPath: REPO_SRC_DIR
+      }
+    );
+
+    const tripleListCap = ir.capabilities.find((c) => c.id === 'orders.listOrders');
+    assert.equal(tripleListCap.confidence, 0.99, 'Bundle + Repo + Runtime should reach 0.99 confidence');
+    // Verify secrets NEVER appear inside IR JSON
+    const irText = JSON.stringify(ir);
+    assert.ok(!irText.includes(operatorCapture.session.csrfToken), 'CSRF token must never leak into capabilities.json');
+    assert.ok(
+      !irText.includes(operatorCapture.session.cookies[0].value),
+      'Session cookie must never leak into capabilities.json'
+    );
+
+    // 4. Execute hidden/unclicked capability + READ_POST + GraphQL via pure HTTP (0 Chrome!)
+    const invRes = await executeCapability({
+      ir,
+      capabilityId: 'inventory.getInventorySummary',
+      args: { warehouse: 'US-WEST' },
+      session: operatorCapture.session
+    });
+    assert.equal(invRes.ok, true);
+    assert.equal(invRes.data.warehouse, 'US-WEST');
+    assert.equal(invRes.data.skuCount, 412);
+
+    const searchRes = await executeCapability({
+      ir,
+      capabilityId: 'orders.searchOrders',
+      args: { minAmount: 10000 },
+      session: operatorCapture.session
+    });
+    assert.equal(searchRes.ok, true, 'READ_POST should execute without write gate block');
+    assert.equal(searchRes.data.total, 2);
+
+    const gqlRes = await executeCapability({
+      ir,
+      capabilityId: 'graphql.GetCustomerOverview',
+      args: { tier: 'enterprise' },
+      session: operatorCapture.session
+    });
+    assert.equal(gqlRes.ok, true);
+    assert.equal(gqlRes.data.data.customers.length, 1);
+    assert.equal(gqlRes.data.data.customers[0].name, 'Acme Corp');
+
+    // 5. Write Safety Gate (dry-run by default -> executes when confirm=true)
+    const dryWrite = await executeCapability({
+      ir,
+      capabilityId: 'orders.approveOrder',
+      args: { id: 'ORD-1001', note: 'Looks good' },
+      session: operatorCapture.session,
+      confirm: false
+    });
+    assert.equal(dryWrite.ok, false);
+    assert.equal(dryWrite.dryRun, true);
+    assert.equal(dryWrite.blockedBySafetyGate, true);
+
+    const confirmedWrite = await executeCapability({
+      ir,
+      capabilityId: 'orders.approveOrder',
+      args: { id: 'ORD-1001', note: 'Approved via compiled MCP' },
+      session: operatorCapture.session,
+      confirm: true
+    });
+    assert.equal(confirmedWrite.ok, true);
+    assert.equal(confirmedWrite.data.item.status, 'approved');
+
+    // 6. Inherited Enterprise RBAC: operator CANNOT call admin-only refund (HTTP 200 envelope code=403)
+    const forbiddenRefund = await executeCapability({
+      ir,
+      capabilityId: 'orders.refundOrder',
+      args: { id: 'ORD-1002', reason: 'Attempt by operator' },
+      session: operatorCapture.session,
+      confirm: true
+    });
+    assert.equal(forbiddenRefund.ok, false);
+    assert.equal(forbiddenRefund.anomaly?.kind, 'FORBIDDEN');
+
+    // Capture admin session -> refund succeeds!
+    const adminCapture = await captureSessionViaCdp(erp.baseUrl, {
+      async interact(browser) {
+        await browser.evaluate(`(async () => {
+          document.getElementById('username').value = 'admin';
+          document.getElementById('btn-login').click();
+          await new Promise(r => setTimeout(r, 150));
+        })()`);
+      }
+    });
+    const adminRefund = await executeCapability({
+      ir,
+      capabilityId: 'orders.refundOrder',
+      args: { id: 'ORD-1002', reason: 'Approved admin refund' },
+      session: adminCapture.session,
+      confirm: true
+    });
+    assert.equal(adminRefund.ok, true);
+    assert.equal(adminRefund.data.item.status, 'refunded');
+
+    // 7. Bundle-Diff Self-Healing on live portal upgrade v1 -> v2 (/api/v1/orders -> /api/v2/orders, keyword -> searchTerm)
+    erp.setVersion('v2');
+    const healedRes = await executeCapability({
+      ir,
+      capabilityId: 'orders.listOrders',
+      args: { keyword: 'Initech' }, // caller still passes OLD v1 parameter name!
+      session: adminCapture.session,
+      autoHeal: true
+    });
+    assert.equal(healedRes.ok, true, `Expected self-heal to succeed: ${JSON.stringify(healedRes)}`);
+    assert.equal(healedRes.healed?.type, 'BUNDLE_DIFF_SELF_HEAL');
+    assert.equal(healedRes.healed.diff.oldPath, '/api/v1/orders');
+    assert.equal(healedRes.healed.diff.newPath, '/api/v2/orders');
+    assert.equal(healedRes.healed.diff.paramRenames.keyword, 'searchTerm');
+    assert.equal(healedRes.data.version, 'v2');
+    assert.equal(healedRes.data.items.length, 1);
+    assert.equal(healedRes.data.items[0].id, 'ORD-1003');
+
+    // 8. Enterprise HTTP-200 { code: 401 } session expiry detection
+    erp.expireSessions();
+    const expiredRes = await executeCapability({
+      ir,
+      capabilityId: 'orders.listOrders',
+      args: { keyword: 'Acme' },
+      session: adminCapture.session,
+      autoHeal: false
+    });
+    assert.equal(expiredRes.ok, false);
+    assert.equal(expiredRes.httpStatus, 200, 'Enterprise endpoint returns HTTP 200 with envelope code=401');
+    assert.equal(expiredRes.anomaly?.kind, 'AUTH_EXPIRED');
+
+    // 9. Progressive 3-tool MCP protocol verification (ultra-low context footprint)
+    const mcp = createMcpHandler({ ir, session: adminCapture.session });
+    const toolsReply = await mcp.handleRequest({ id: 1, method: 'tools/list' });
+    assert.equal(toolsReply.result.tools.length, 3);
+    const toolsChars = JSON.stringify(toolsReply.result.tools).length;
+    assert.ok(toolsChars < 1600, `Expected ultra-thin MCP tool schema (<400 tokens), got ${toolsChars} chars`);
+
+    const searchMcp = await mcp.handleRequest({
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'search_capabilities', arguments: { query: 'order' } }
+    });
+    const parsedSearch = JSON.parse(searchMcp.result.content[0].text);
+    assert.ok(parsedSearch.total >= 4);
+  } finally {
+    await erp.close();
+  }
+});
+
+test('Real-world minified patterns: Webpack (0, eF.request), param shadowing, Angular HttpClient', () => {
+  const sample = `
+    const e = "inline";
+    const API_BASE = "/api/v1";
+    async function getCity(e) {
+      return (0, eF.request)(\`/api/geographic/city/\${e}\`);
+    }
+    class TaskService {
+      createTask(payload) {
+        return this.http.post(API_BASE + "/tasks", { title: payload.title, priority: 1 });
+      }
+    }
+  `;
+  const extracted = extractFromCode(sample, 'chunk.async.js', { evidenceTag: 'bundle' });
+  const ir = mergeCapabilities(extracted.capabilities);
+  const city = ir.capabilities.find((c) => c.pathTemplate.includes('/geographic/city'));
+  const task = ir.capabilities.find((c) => c.pathTemplate === '/api/v1/tasks');
+
+  assert.ok(city, 'Should extract Webpack indirect call (0, eF.request)');
+  assert.equal(city.pathTemplate, '/api/geographic/city/:param0', 'Function parameter must shadow outer const e="inline"');
+  assert.ok(task, 'Should extract Angular this.http.post with base constant concat');
+  assert.equal(task.method, 'POST');
+  assert.equal(task.safety, 'WRITE');
+  assert.ok('title' in task.bodyParams);
+});
+
+test('Global protocol coverage: Webpack 4 chunk maps, Apollo gql tags, tRPC, OpenAPI fusion, and IR diff', () => {
+  const wp4Inline = `
+    function load(c) {
+      return "static/js/" + ({"chunk-commons":"chunk-commons"}[c] || c) + "." + {"chunk-0b94":"9a9f8c25","chunk-107f":"bb729d73"}[c] + ".js";
+    }
+  `;
+  const wp4Res = extractFromCode(wp4Inline, 'inline-script-0.js');
+  assert.ok(wp4Res.chunkImports.includes('static/js/chunk-0b94.9a9f8c25.js'));
+  assert.ok(wp4Res.chunkImports.includes('static/js/chunk-107f.bb729d73.js'));
+
+  const globalCode = `
+    const GET_ISSUES = gql\`query ListLinearIssues($teamId: ID!) { issues(teamId: $teamId) { id title } }\`;
+    const listRes = trpc.billing.listInvoices.useQuery({ status: "paid" });
+    const payRes = trpc.billing.refundInvoice.useMutation({ invoiceId: "inv_1" });
+  `;
+  const gRes = extractFromCode(globalCode, 'app.tsx');
+  const openApi = extractFromOpenApiSpec({
+    openapi: '3.0.3',
+    paths: {
+      '/api/v1/invoices/{invoiceId}': {
+        get: {
+          operationId: 'getInvoice',
+          summary: 'Get one invoice by ID',
+          parameters: [{ name: 'invoiceId', in: 'path', required: true, schema: { type: 'string' } }]
+        }
+      }
+    }
+  });
+  const ir1 = mergeCapabilities([...gRes.capabilities, ...openApi.capabilities]);
+  const ids = ir1.capabilities.map((c) => c.id);
+  assert.ok(ids.includes('graphql.ListLinearIssues'), `Missing Apollo gql op in ${ids}`);
+  assert.ok(ids.includes('trpc.listInvoices'), `Missing tRPC query in ${ids}`);
+  assert.ok(ids.includes('trpc.refundInvoice'), `Missing tRPC mutation in ${ids}`);
+  assert.ok(ids.includes('invoices.getInvoice'), `Missing OpenAPI capability in ${ids}`);
+  assert.equal(ir1.capabilities.find((c) => c.id === 'trpc.listInvoices').safety, 'READ');
+  assert.equal(ir1.capabilities.find((c) => c.id === 'trpc.refundInvoice').safety, 'WRITE');
+
+  // Verify IR diff catches moved & added capabilities
+  const ir2 = mergeCapabilities([
+    ...gRes.capabilities,
+    { method: 'GET', url: '/api/v2/invoices/:invoiceId', symbolName: 'getInvoice', evidence: ['bundle'] },
+    { method: 'GET', url: '/api/v2/health', symbolName: 'healthCheck', evidence: ['bundle'] }
+  ]);
+  const diff = diffCapabilityGraphs(ir1, ir2);
+  assert.equal(diff.summary.moved, 1);
+  assert.equal(diff.moved[0].oldPath, '/api/v1/invoices/:invoiceId');
+  assert.equal(diff.moved[0].newPath, '/api/v2/invoices/:invoiceId');
+  assert.equal(diff.summary.added, 1);
+});
+
+test('Tier-2 page-fetch fallback and safe READ-only verify command', async () => {
+  const erp = await startEnterpriseErpFixture({ version: 'v1' });
+  try {
+    const bundleRes = await analyzeLiveUrl(erp.baseUrl);
+    const capture = await captureSessionViaCdp(erp.baseUrl, {
+      async interact(browser) {
+        await browser.evaluate(`(async () => {
+          document.getElementById('username').value = 'operator';
+          document.getElementById('btn-login').click();
+          await new Promise(r => setTimeout(r, 120));
+        })()`);
+      }
+    });
+    const ir = mergeCapabilities([...bundleRes.capabilities, ...capture.runtimeCandidates], {
+      baseUrl: erp.baseUrl,
+      bundleHash: bundleRes.bundleHash,
+      chunkCount: bundleRes.chunkCount
+    });
+
+    // Safe READ-only verify never touches WRITE endpoints
+    const verifyReport = await verifyReadCapabilities({ ir, session: capture.session, limit: 10 });
+    assert.ok(verifyReport.checked >= 3);
+    assert.equal(verifyReport.passed, verifyReport.checked);
+
+    // Tier-2 page-fetch executes inside authenticated browser context with 0 DOM clicks
+    const invCap = ir.capabilities.find((c) => c.id === 'inventory.getInventorySummary');
+    invCap.mode = 'page-fetch';
+    const tier2Res = await executeCapability({
+      ir,
+      capabilityId: invCap.id,
+      args: { warehouse: 'EU-CENTRAL' },
+      session: capture.session
+    });
+    assert.equal(tier2Res.ok, true);
+    assert.equal(tier2Res.mode, 'page-fetch');
+    assert.equal(tier2Res.data.warehouse, 'EU-CENTRAL');
+  } finally {
+    await erp.close();
+  }
+});
+
+test('Static noise filtering (.md / /_head / /_next) and init SKILL.md + MCP config generator', async () => {
+  const noisy = `
+    fetch('/auth.md');
+    fetch('/_head');
+    fetch('/_next/data/abc.json');
+    fetch('/api/ai/chat/sessions');
+  `;
+  const extracted = extractFromCode(noisy, 'next-chunk.js');
+  const ir = mergeCapabilities(extracted.capabilities);
+  assert.equal(ir.capabilities.length, 1);
+  assert.equal(ir.capabilities[0].pathTemplate, '/api/ai/chat/sessions');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-init-'));
+  try {
+    await fs.writeFile(path.join(tmpDir, '.gitignore'), 'node_modules/\n', 'utf8');
+    const res = await runInitSetup({
+      targetDir: tmpDir,
+      portalName: 'acme-erp',
+      irPath: path.join(tmpDir, 'capabilities.json'),
+      sessionPath: path.join(tmpDir, '.webgraft/session.json'),
+      cliEntryPath: '/path/to/bin/cli.mjs'
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.gitignoreUpdated, true);
+    const skillText = await fs.readFile(res.skillPath, 'utf8');
+    assert.match(skillText, /Write Safety Gate/);
+    assert.match(res.claudeCodeCmd, /claude mcp add acme-erp/);
+    const gi = await fs.readFile(path.join(tmpDir, '.gitignore'), 'utf8');
+    assert.match(gi, /\.webgraft\//);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+

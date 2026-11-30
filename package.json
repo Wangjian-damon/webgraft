@@ -1,0 +1,43 @@
+{
+  "name": "webgraft",
+  "version": "0.1.0",
+  "description": "Graft a 100x faster, typed, self-healing pure-HTTP MCP server & CLI onto any web app — powered by JS bundle AST + optional repo/OpenAPI evidence + inherited user RBAC.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "webgraft": "./bin/cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "mcp",
+    "ai-agent",
+    "claude-code",
+    "cursor",
+    "rpa",
+    "browser-automation",
+    "web-compiler",
+    "api-discovery",
+    "graphql",
+    "trpc",
+    "self-healing",
+    "cli"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "bench": "node scripts/benchmark.mjs",
+    "demo": "node scripts/demo-showhn.mjs",
+    "blind-test": "node scripts/blind-test.mjs"
+  },
+  "dependencies": {
+    "oxc-parser": "^0.160.0"
+  }
+}
