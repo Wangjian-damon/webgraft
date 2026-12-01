@@ -1,7 +1,7 @@
 {
   "name": "webgraft",
   "version": "0.1.0",
-  "description": "Graft a 100x faster, typed, self-healing pure-HTTP MCP server & CLI onto any web app — powered by JS bundle AST + optional repo/OpenAPI evidence + inherited user RBAC.",
+  "description": "Turn authorized internal web portals and legacy ERPs into a permission-scoped Personal Capability Graph & 100x pure-HTTP MCP bridge inside your AI Agent — with fail-closed human confirmation, task feasibility unblocking, and Bundle-Diff self-healing.",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -10,6 +10,7 @@
   "files": [
     "bin/",
     "src/",
+    "skills/",
     "LICENSE",
     "README.md",
     "README.zh-CN.md"

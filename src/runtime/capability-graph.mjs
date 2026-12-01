@@ -1,0 +1,722 @@
+import { isMutatingSafety } from '../ir/schema.mjs';
+
+const AUTH_PLUMBING_RE = /\/(login|signin|logout|signout|session|refresh|csrf|token|captcha|oauth|sso)(\/|$)/i;
+const PRINCIPAL_ENDPOINT_RE = /\/(auth\/login|auth\/session|session|me|whoami|profile|user\/info|userinfo|current[-_]?user|account|permissions?|menus?|routes?)(\/|$)/i;
+
+const DOMAIN_ZH = {
+  orders: '订单',
+  order: '订单',
+  inventory: '库存',
+  stock: '库存',
+  warehouse: '仓库',
+  customers: '客户',
+  customer: '客户',
+  graphql: '业务数据',
+  users: '用户',
+  user: '用户',
+  accounts: '账号',
+  account: '账号',
+  invoices: '账单',
+  invoice: '账单',
+  payments: '付款',
+  payment: '付款',
+  tickets: '工单',
+  ticket: '工单',
+  products: '商品',
+  product: '商品',
+  depts: '部门',
+  dept: '部门',
+  roles: '角色',
+  role: '角色',
+  menus: '菜单',
+  articles: '文章',
+  tasks: '任务',
+  task: '任务',
+  projects: '项目',
+  project: '项目'
+};
+
+function normalizeStringArray(val) {
+  if (!val) return [];
+  if (typeof val === 'string') return val.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          return String(item.code || item.permission || item.name || item.role || item.path || '').trim();
+        }
+        return '';
+      })
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function dedupeLower(arr) {
+  return [...new Set((arr || []).map((s) => String(s).trim().toLowerCase()).filter(Boolean))];
+}
+
+function dedupeRaw(arr) {
+  return [...new Set((arr || []).map((s) => String(s).trim()).filter(Boolean))];
+}
+
+/**
+ * Extract non-secret user identity, roles, permissions, and accessible menus from
+ * typical enterprise /session, /me, /login, /user/info, or /menus JSON payloads.
+ * Strictly ignores tokens, passwords, cookies, and CSRF secrets.
+ */
+export function extractPrincipalFromPayload(urlPath = '', payload = null) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  if (urlPath && !PRINCIPAL_ENDPOINT_RE.test(urlPath)) return null;
+
+  const container =
+    (payload.user && typeof payload.user === 'object' ? payload.user : null) ||
+    (payload.currentUser && typeof payload.currentUser === 'object' ? payload.currentUser : null) ||
+    (payload.account && typeof payload.account === 'object' ? payload.account : null) ||
+    (payload.profile && typeof payload.profile === 'object' ? payload.profile : null) ||
+    (payload.data?.user && typeof payload.data.user === 'object' ? payload.data.user : null) ||
+    (payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : null) ||
+    payload;
+
+  const username = String(
+    container.username ||
+      container.userName ||
+      container.login ||
+      container.email ||
+      container.name ||
+      payload.username ||
+      ''
+  ).trim();
+
+  const displayName = String(
+    container.displayName || container.nickname || container.realName || container.name || username || ''
+  ).trim();
+
+  const roles = dedupeLower([
+    ...normalizeStringArray(container.role),
+    ...normalizeStringArray(container.roles),
+    ...normalizeStringArray(payload.role),
+    ...normalizeStringArray(payload.roles)
+  ]);
+
+  const permissions = dedupeLower([
+    ...normalizeStringArray(container.permissions),
+    ...normalizeStringArray(container.perms),
+    ...normalizeStringArray(container.authorities),
+    ...normalizeStringArray(container.scopes),
+    ...normalizeStringArray(payload.permissions),
+    ...normalizeStringArray(payload.perms),
+    ...normalizeStringArray(payload.authorities)
+  ]);
+
+  const menus = dedupeRaw([
+    ...normalizeStringArray(container.menus),
+    ...normalizeStringArray(payload.menus),
+    ...normalizeStringArray(payload.routes)
+  ]).slice(0, 50);
+
+  if (!username && roles.length === 0 && permissions.length === 0 && menus.length === 0) {
+    return null;
+  }
+
+  return {
+    username: username || undefined,
+    displayName: displayName || undefined,
+    roles,
+    permissions,
+    menus,
+    detectedFrom: urlPath || 'runtime',
+    updatedAt: new Date().toISOString()
+  };
+}
+
+export function mergePrincipals(prev = null, next = null) {
+  if (!prev) return next ? { ...next } : null;
+  if (!next) return { ...prev };
+  return {
+    username: next.username || prev.username,
+    displayName: next.displayName || prev.displayName,
+    roles: dedupeLower([...(prev.roles || []), ...(next.roles || [])]),
+    permissions: dedupeLower([...(prev.permissions || []), ...(next.permissions || [])]),
+    menus: dedupeRaw([...(prev.menus || []), ...(next.menus || [])]).slice(0, 50),
+    detectedFrom: next.detectedFrom || prev.detectedFrom,
+    updatedAt: next.updatedAt || new Date().toISOString()
+  };
+}
+
+export function isSystemPlumbingCapability(cap) {
+  if (!cap) return false;
+  if (AUTH_PLUMBING_RE.test(cap.pathTemplate || '')) return true;
+  if (/^(auth|session)\./i.test(cap.id || '')) return true;
+  return false;
+}
+
+function inferLogicalDomain(cap) {
+  const rawDomain = (cap.id.split('.')[0] || 'general').toLowerCase();
+  if (rawDomain !== 'graphql' && rawDomain !== 'trpc') return rawDomain;
+  const text = `${cap.operationName || ''} ${cap.symbolName || ''} ${cap.description || ''}`.toLowerCase();
+  for (const key of ['customer', 'order', 'inventory', 'invoice', 'user', 'product', 'ticket', 'task']) {
+    if (text.includes(key)) return key.endsWith('s') ? key : `${key}s`;
+  }
+  return rawDomain;
+}
+
+function inferLogicalAction(cap) {
+  const text = `${cap.id} ${cap.pathTemplate} ${cap.operationName || ''} ${cap.symbolName || ''}`.toLowerCase();
+  if (/refund|chargeback/.test(text)) return 'refund';
+  if (/approve|pass|confirm/.test(text)) return 'approve';
+  if (/reject|deny/.test(text)) return 'reject';
+  if (/delete|remove|purge|destroy|cancel/.test(text)) return 'delete';
+  if (/create|add|new|insert/.test(text)) return 'create';
+  if (/update|edit|modify|set|upgrade|patch/.test(text)) return 'update';
+  if (!isMutatingSafety(cap.safety)) return 'read';
+  return 'write';
+}
+
+export function inferCapabilityRequirements(cap) {
+  const domain = inferLogicalDomain(cap);
+  const action = inferLogicalAction(cap);
+  const requiredRoles = new Set(dedupeLower(cap.requiredRoles || []));
+  const requiredPermissions = new Set(dedupeLower(cap.requiredPermissions || []));
+
+  const hintText = `${cap.description || ''} ${cap.symbolName || ''} ${cap.pathTemplate || ''}`;
+  if (/\b(admin[-_\s]?only|requires?\s+admin|super[-_\s]?admin|仅管理员|管理员专属)\b/i.test(hintText)) {
+    requiredRoles.add('admin');
+  }
+  const roleMatch = hintText.match(/roles?\s*[:=]\s*\[?\s*['"]?([a-z0-9_-]+)/i);
+  if (roleMatch && roleMatch[1]) {
+    requiredRoles.add(roleMatch[1].toLowerCase());
+  }
+
+  return {
+    domain,
+    action,
+    inferredPermCode: `${domain}:${action}`,
+    requiredRoles: [...requiredRoles],
+    requiredPermissions: [...requiredPermissions]
+  };
+}
+
+/**
+ * Translate a technical capability into a clear, jargon-free Chinese business task label.
+ */
+export function humanizeCapability(cap) {
+  if (isSystemPlumbingCapability(cap)) {
+    return {
+      title: /login|signin/i.test(cap.pathTemplate || cap.id) ? '系统登录' : '会话状态检查',
+      category: 'system',
+      riskLabel: '系统内部'
+    };
+  }
+
+  const domain = inferLogicalDomain(cap);
+  const noun = DOMAIN_ZH[domain] || DOMAIN_ZH[domain.replace(/s$/, '')] || domain;
+  const text = `${cap.id} ${cap.pathTemplate} ${cap.operationName || ''} ${cap.symbolName || ''}`.toLowerCase();
+  const isWrite = isMutatingSafety(cap.safety);
+
+  let title;
+  if (!isWrite) {
+    if (/summary|overview|stats|dashboard|report/.test(text)) title = `查看${noun}概览`;
+    else if (/detail|by_id/.test(text) || Object.keys(cap.pathParams || {}).length > 0) title = `查看单个${noun}详情`;
+    else if (/search|filter|query/.test(text)) title = `按条件检索${noun}`;
+    else title = `查询${noun}列表`;
+  } else {
+    if (/refund/.test(text)) title = `办理${noun}退款`;
+    else if (/approve/.test(text)) title = `审批通过${noun}`;
+    else if (/reject/.test(text)) title = `驳回${noun}`;
+    else if (/delete|remove|purge/.test(text)) title = `删除${noun}`;
+    else if (/cancel/.test(text)) title = `取消${noun}`;
+    else if (/tier|level/.test(text)) title = `调整${noun}等级`;
+    else if (/create|add|new/.test(text)) title = `新建${noun}`;
+    else if (/update|edit|modify|set/.test(text)) title = `更新${noun}信息`;
+    else title = `办理${noun}变更`;
+  }
+
+  return {
+    title,
+    category: isWrite ? 'action' : 'query',
+    riskLabel:
+      cap.safety === 'DANGEROUS_WRITE'
+        ? '高危敏感（须本人确认）'
+        : isWrite
+          ? '常规办理（须本人确认）'
+          : '只读查询'
+  };
+}
+
+/**
+ * Evaluate whether a capability falls inside or outside the current principal's permission boundary.
+ */
+export function evaluateCapabilityAccess(cap, principal = null) {
+  const req = inferCapabilityRequirements(cap);
+  const userRoles = dedupeLower(principal?.roles || []);
+  const userPerms = new Set(dedupeLower(principal?.permissions || []));
+  const isSuper = userRoles.includes('admin') || userRoles.includes('superadmin') || userPerms.has('*');
+  const activeRoleSig = userRoles.join(',') || principal?.username || '';
+
+  // 1. Respect runtime-observed 403 self-pruning if it belongs to the same logged-in role/user
+  if (cap.access?.source === 'runtime-403' || cap.access?.source === 'read-probe-403') {
+    if (!activeRoleSig || !cap.access.forRole || cap.access.forRole === activeRoleSig) {
+      return cap.access;
+    }
+  }
+
+  // 2. Live READ probe results
+  if (cap.readiness === 'FORBIDDEN') {
+    return {
+      status: 'OUT_OF_SCOPE',
+      source: 'read-probe-403',
+      forRole: activeRoleSig || undefined,
+      reason: '当前账号无权访问此查询能力'
+    };
+  }
+  if (cap.readiness === 'AUTH_REQUIRED') {
+    return {
+      status: 'AUTH_REQUIRED',
+      source: 'read-probe-401',
+      reason: '需要先登录以确认个人权限范围'
+    };
+  }
+
+  // 3. Explicit role requirement mismatch (e.g. admin-only while logged in as operator)
+  if (req.requiredRoles.length > 0 && userRoles.length > 0 && !isSuper) {
+    const matched = req.requiredRoles.some((r) => userRoles.includes(r));
+    if (!matched) {
+      return {
+        status: 'OUT_OF_SCOPE',
+        source: 'role-policy',
+        forRole: activeRoleSig,
+        requiredRoles: req.requiredRoles,
+        reason: `仅限 ${req.requiredRoles.join('/')} 角色（当前身份：${userRoles.join('/')}）`
+      };
+    }
+  }
+
+  // 4. Explicit permission-code check when portal exposes user permissions
+  if (userPerms.size > 0 && !isSuper) {
+    if (req.requiredPermissions.length > 0) {
+      const hasAny = req.requiredPermissions.some((p) => userPerms.has(p));
+      if (!hasAny) {
+        return {
+          status: 'OUT_OF_SCOPE',
+          source: 'permission-policy',
+          forRole: activeRoleSig,
+          reason: `缺少权限 ${req.requiredPermissions.join(' / ')}`
+        };
+      }
+    }
+
+    const domainPrefix = `${req.domain}:`;
+    const hasDomainScopedPerms = [...userPerms].some((p) => p.startsWith(domainPrefix));
+    if (
+      hasDomainScopedPerms &&
+      !userPerms.has(`${req.domain}:*`) &&
+      !userPerms.has(req.inferredPermCode) &&
+      !isSystemPlumbingCapability(cap)
+    ) {
+      return {
+        status: 'OUT_OF_SCOPE',
+        source: 'permission-policy',
+        forRole: activeRoleSig,
+        reason: `当前权限范围未包含 ${req.inferredPermCode}`
+      };
+    }
+  }
+
+  if (cap.readiness === 'VERIFIED_READY' || isSuper || userPerms.has(req.inferredPermCode)) {
+    return {
+      status: 'AVAILABLE',
+      source: cap.readiness === 'VERIFIED_READY' ? 'verified' : 'permission-policy',
+      forRole: activeRoleSig || undefined
+    };
+  }
+
+  return {
+    status: isMutatingSafety(cap.safety) ? 'AVAILABLE' : 'UNKNOWN',
+    source: 'default',
+    forRole: activeRoleSig || undefined
+  };
+}
+
+/**
+ * Find companion READ lookup capabilities in the same domain that can auto-resolve a missing ID
+ * (e.g. before orders.approveOrder(id), suggest orders.listOrders / orders.searchOrders).
+ */
+export function buildResolutionPlan(ir, cap, missingRequired = []) {
+  if (!cap || !Array.isArray(missingRequired) || missingRequired.length === 0) return null;
+  const pathKeys = Object.keys(cap.pathParams || {});
+  const missingPathKey = missingRequired.find((k) => pathKeys.includes(k));
+  if (!missingPathKey) return null;
+
+  const domain = inferLogicalDomain(cap);
+  const lookupCaps = (ir?.capabilities || []).filter((c) => {
+    if (c.id === cap.id || isMutatingSafety(c.safety) || isSystemPlumbingCapability(c)) return false;
+    if (c.access?.status === 'OUT_OF_SCOPE') return false;
+    if (inferLogicalDomain(c) !== domain) return false;
+    return Object.keys(c.pathParams || {}).length === 0;
+  });
+
+  if (lookupCaps.length === 0) return null;
+  const primary = lookupCaps.find((c) => c.method === 'GET') || lookupCaps[0];
+  const primaryTitle = primary.businessTitle || humanizeCapability(primary).title;
+  const targetTitle = cap.businessTitle || humanizeCapability(cap).title;
+
+  return {
+    missingParam: missingPathKey,
+    lookupCapabilityId: primary.id,
+    steps: [primary.id, cap.id],
+    summary: `缺少 ${missingPathKey} 时，可先通过「${primaryTitle}」(${primary.id}) 定位目标记录，再办理「${targetTitle}」`
+  };
+}
+
+/**
+ * Analyze whether a user's concrete task can be completed within their permission boundary,
+ * the logical steps to achieve it, and—whenever blocked—actionable "我能怎么办" unblock options
+ * (including safe prep READ actions the agent can run immediately to draft an escalation/handover).
+ */
+export function buildTaskFeasibilityAdvisory({
+  ir = null,
+  appId = '',
+  appName = '',
+  cap = null,
+  access = null,
+  suggestedArgs = {},
+  missingRequired = [],
+  resolutionPlan = null,
+  apps = []
+}) {
+  // Case 1: No matching capability exists across connected systems
+  if (!cap) {
+    const queryableHints = [];
+    for (const app of apps) {
+      for (const c of app.ir?.capabilities || []) {
+        if (isSystemPlumbingCapability(c) || isMutatingSafety(c.safety)) continue;
+        if (c.access?.status === 'OUT_OF_SCOPE') continue;
+        queryableHints.push({
+          appId: app.meta?.appId,
+          appName: app.meta?.name || app.meta?.appId,
+          capabilityId: c.id,
+          title: c.businessTitle || humanizeCapability(c).title
+        });
+      }
+    }
+    return {
+      verdict: 'BLOCKED_NO_CAPABILITY',
+      canComplete: false,
+      summary: '当前已接入的系统里没有直接完成该动作的能力。',
+      logicalSteps: [],
+      unblockOptions: {
+        whyBlocked: '已接入系统的能力边界内不包含此操作。',
+        nextMoves: [
+          queryableHints.length > 0
+            ? `我可以先从已接入系统帮你拉取相关业务数据（如：${queryableHints.slice(0, 3).map((h) => h.title).join('、')}），帮你整理好所需信息或草稿。`
+            : '请先连接包含该业务功能的系统链接（connect_app），我接入后即可评估并帮你办理。',
+          '若该动作需要跨系统/线下完成，我可以帮你把前序资料核对并汇总成可直接发出的清单或说明。'
+        ],
+        relatedReadableCapabilities: queryableHints.slice(0, 5)
+      }
+    };
+  }
+
+  const title = cap.businessTitle || humanizeCapability(cap).title;
+  const domain = inferLogicalDomain(cap);
+  const effectiveAccess = access || cap.access || { status: 'UNKNOWN' };
+
+  // Case 2: Blocked by current user's permission boundary (OUT_OF_SCOPE)
+  if (effectiveAccess.status === 'OUT_OF_SCOPE') {
+    const allCaps = ir?.capabilities || [];
+    const pathKeys = Object.keys(cap.pathParams || {});
+    const targetId = (pathKeys.length === 1 ? suggestedArgs[pathKeys[0]] : undefined) ?? suggestedArgs.id;
+
+    // Find a safe READ prep action in the same domain so the agent can pull facts & draft a handover immediately!
+    const detailReadCap = targetId
+      ? allCaps.find(
+          (c) =>
+            !isMutatingSafety(c.safety) &&
+            !isSystemPlumbingCapability(c) &&
+            c.access?.status !== 'OUT_OF_SCOPE' &&
+            inferLogicalDomain(c) === domain &&
+            Object.keys(c.pathParams || {}).length === 1
+        )
+      : null;
+    const listReadCap = allCaps.find(
+      (c) =>
+        !isMutatingSafety(c.safety) &&
+        !isSystemPlumbingCapability(c) &&
+        c.access?.status !== 'OUT_OF_SCOPE' &&
+        inferLogicalDomain(c) === domain &&
+        Object.keys(c.pathParams || {}).length === 0
+    );
+
+    const prepCap = detailReadCap || listReadCap || null;
+    const prepArgs = {};
+    if (prepCap && detailReadCap && targetId) {
+      const pKey = Object.keys(detailReadCap.pathParams)[0];
+      prepArgs[pKey] = targetId;
+    } else if (prepCap && suggestedArgs.keyword) {
+      prepArgs.keyword = suggestedArgs.keyword;
+    }
+
+    const alternativesInScope = allCaps
+      .filter(
+        (c) =>
+          c.id !== cap.id &&
+          !isSystemPlumbingCapability(c) &&
+          inferLogicalDomain(c) === domain &&
+          c.access?.status !== 'OUT_OF_SCOPE'
+      )
+      .slice(0, 4)
+      .map((c) => ({
+        capabilityId: c.id,
+        title: c.businessTitle || humanizeCapability(c).title,
+        isWrite: isMutatingSafety(c.safety)
+      }));
+
+    const requiredRoles = effectiveAccess.requiredRoles?.length
+      ? effectiveAccess.requiredRoles.join('/')
+      : '更高权限角色（如管理员）';
+
+    const nextMoves = [];
+    if (prepCap) {
+      const prepTitle = prepCap.businessTitle || humanizeCapability(prepCap).title;
+      nextMoves.push(
+        `我可先用你现有权限执行「${prepTitle}」查出完整详情，帮你自动整理一份可直接发给 ${requiredRoles} 的代办/审批转交单。`
+      );
+    }
+    nextMoves.push(`如果你本人同时拥有 ${requiredRoles} 账号，可在浏览器切换该账号并重新连接系统，我将立即继续为你办完。`);
+    if (alternativesInScope.some((a) => a.isWrite)) {
+      const altTitles = alternativesInScope.filter((a) => a.isWrite).map((a) => `「${a.title}」`).join('、');
+      nextMoves.push(`在当前账号权限内，该业务域你还可以直接办理：${altTitles}。`);
+    }
+
+    return {
+      verdict: 'BLOCKED_PERMISSION',
+      canComplete: false,
+      summary: `当前账号无权直接办理「${title}」（${effectiveAccess.reason || '权限不足'}）。`,
+      logicalSteps: prepCap
+        ? [
+            `1. 立即为你查出目标记录的最新详情（权限内只读）`,
+            `2. 整理含单号、关键数据与办理诉求的转交摘要，交由 ${requiredRoles} 处理（或切号后由我继续办完）`
+          ]
+        : [`需由具备 ${requiredRoles} 权限的账号在 ${appName || '目标系统'} 中办理`],
+      unblockOptions: {
+        whyBlocked: effectiveAccess.reason || `当前账号无权执行「${title}」`,
+        requiredRoles: effectiveAccess.requiredRoles || [],
+        prepAction: prepCap
+          ? {
+              tool: 'run_read',
+              appId: appId || undefined,
+              capabilityId: prepCap.id,
+              title: prepCap.businessTitle || humanizeCapability(prepCap).title,
+              args: prepArgs,
+              purpose: '先拉取当前记录的完整业务事实，生成可直接发给有权限同事的转交摘要'
+            }
+          : null,
+        alternativesInScope,
+        nextMoves
+      }
+    };
+  }
+
+  // Case 3: Needs login / session refresh
+  if (effectiveAccess.status === 'AUTH_REQUIRED') {
+    return {
+      verdict: 'BLOCKED_AUTH',
+      canComplete: false,
+      summary: `需要先完成 ${appName || '目标系统'} 登录，才能确认权限并办理「${title}」。`,
+      logicalSteps: [`1. 弹出登录窗口完成一次登录`, `2. 登录后自动继续为你完成「${title}」`],
+      unblockOptions: {
+        whyBlocked: '尚未建立有效登录会话或会话已过期',
+        nextMoves: ['调用 connect_app(login="auto") 完成一次登录后即可继续办理。']
+      }
+    };
+  }
+
+  // Case 4: Actionable, but missing an ID that we can auto-resolve via a companion READ lookup
+  if (resolutionPlan) {
+    return {
+      verdict: 'AUTO_RESOLVE_THEN_ACT',
+      canComplete: true,
+      summary: `可以完成：先自动查出目标记录，再为你办理「${title}」。`,
+      logicalSteps: [
+        `1. 先自动查询定位目标记录（无需你手动翻找单号）`,
+        isMutatingSafety(cap.safety)
+          ? `2. 找到后弹出简明确认卡，经你确认即刻办理「${title}」并核验生效`
+          : `2. 找到后直接返回结果`
+      ],
+      unblockOptions: null
+    };
+  }
+
+  // Case 5: Missing a non-resolvable business parameter (e.g. refund reason or target tier)
+  if (missingRequired.length > 0) {
+    return {
+      verdict: 'NEEDS_CLARIFICATION',
+      canComplete: true,
+      summary: `可以完成「${title}」，只需补充：${missingRequired.join('、')}。`,
+      logicalSteps: [
+        `1. 向你确认缺失信息：${missingRequired.join('、')}`,
+        isMutatingSafety(cap.safety) ? `2. 经你确认后办理「${title}」并核验结果` : `2. 立即为你查询并返回结果`
+      ],
+      unblockOptions: null
+    };
+  }
+
+  // Case 6: Fully ready (either instant READ or confirmation-gated WRITE)
+  if (isMutatingSafety(cap.safety)) {
+    return {
+      verdict: 'NEEDS_CONFIRMATION',
+      canComplete: true,
+      summary: `可以完成：确认后即可为你办理「${title}」并核验生效。`,
+      logicalSteps: [`1. 弹出简明业务确认卡供你核对`, `2. 确认后立即办理并回读核验最终状态`],
+      unblockOptions: null
+    };
+  }
+
+  return {
+    verdict: 'CAN_COMPLETE_NOW',
+    canComplete: true,
+    summary: `可以直接完成「${title}」。`,
+    logicalSteps: [`1. 直接查询最新业务数据并呈现结论`],
+    unblockOptions: null
+  };
+}
+
+/**
+ * Annotate an IR in-place with the current user's Role-Scoped Personal Capability Profile.
+ */
+export function applyPersonalScopeToIr(ir, principal = null) {
+  if (!ir || !Array.isArray(ir.capabilities)) return ir;
+  const effectivePrincipal = principal || ir.personalProfile || null;
+  if (effectivePrincipal) {
+    ir.personalProfile = {
+      username: effectivePrincipal.username,
+      displayName: effectivePrincipal.displayName,
+      roles: dedupeLower(effectivePrincipal.roles || []),
+      permissions: dedupeLower(effectivePrincipal.permissions || []),
+      menus: dedupeRaw(effectivePrincipal.menus || []),
+      detectedFrom: effectivePrincipal.detectedFrom,
+      updatedAt: effectivePrincipal.updatedAt || new Date().toISOString()
+    };
+  }
+
+  for (const cap of ir.capabilities) {
+    const human = humanizeCapability(cap);
+    cap.businessTitle = human.title;
+    cap.category = human.category;
+    cap.riskLabel = human.riskLabel;
+    cap.access = evaluateCapabilityAccess(cap, ir.personalProfile);
+  }
+
+  const businessCaps = ir.capabilities.filter((c) => c.category !== 'system');
+  ir.stats = {
+    ...(ir.stats || {}),
+    total: ir.capabilities.length,
+    availableQuery: businessCaps.filter((c) => c.category === 'query' && c.access?.status !== 'OUT_OF_SCOPE' && c.access?.status !== 'AUTH_REQUIRED').length,
+    availableAction: businessCaps.filter((c) => c.category === 'action' && c.access?.status !== 'OUT_OF_SCOPE' && c.access?.status !== 'AUTH_REQUIRED').length,
+    outOfScope: businessCaps.filter((c) => c.access?.status === 'OUT_OF_SCOPE').length
+  };
+  return ir;
+}
+
+/**
+ * Build a unified cross-app Personal Capability Graph ("个人可做事情图谱") across all connected apps.
+ */
+export function buildPersonalCapabilityGraph(apps = []) {
+  const identities = [];
+  const canQuery = [];
+  const canAct = [];
+  const outOfScope = [];
+  const authNeeded = [];
+
+  for (const app of apps) {
+    const ir = app.ir;
+    if (!ir) continue;
+    const principal = app.session?.principal || ir.personalProfile || app.meta?.principal || null;
+    applyPersonalScopeToIr(ir, principal);
+
+    if (principal && (principal.username || principal.roles?.length)) {
+      identities.push({
+        appId: app.meta.appId,
+        appName: app.meta.name,
+        username: principal.username || 'unknown',
+        roles: principal.roles || [],
+        permissionCount: (principal.permissions || []).length
+      });
+    }
+
+    for (const cap of ir.capabilities || []) {
+      if (cap.category === 'system') continue;
+      const entry = {
+        appId: app.meta.appId,
+        appName: app.meta.name,
+        title: cap.businessTitle || humanizeCapability(cap).title,
+        capabilityId: cap.id,
+        category: cap.category,
+        riskLabel: cap.riskLabel,
+        safety: cap.safety,
+        access: cap.access?.status || 'UNKNOWN',
+        reason: cap.access?.reason || undefined
+      };
+
+      if (cap.access?.status === 'OUT_OF_SCOPE') {
+        outOfScope.push(entry);
+      } else if (cap.access?.status === 'AUTH_REQUIRED') {
+        authNeeded.push(entry);
+      } else if (cap.category === 'action') {
+        canAct.push(entry);
+      } else {
+        canQuery.push(entry);
+      }
+    }
+  }
+
+  const md = ['### 我的个人能力图谱'];
+  if (identities.length > 0) {
+    const idSummary = identities
+      .map((i) => `${i.appName}：${i.username}${i.roles.length ? `（${i.roles.join('/')}）` : ''}`)
+      .join('；');
+    md.push(`- **当前身份与权限范围**：${idSummary}`);
+  }
+  md.push(`- **能力边界总览**：可查 ${canQuery.length} 项 ｜ 可办 ${canAct.length} 项${outOfScope.length ? ` ｜ 超出权限已隔离 ${outOfScope.length} 项` : ''}`);
+
+  if (canQuery.length > 0) {
+    md.push('', '**我能直接查的事（即时返回）**');
+    for (const item of canQuery) {
+      md.push(`- ${item.title}（${item.appName}）`);
+    }
+  }
+  if (canAct.length > 0) {
+    md.push('', '**我能直接办的事（办前本人确认）**');
+    for (const item of canAct) {
+      const tag = item.safety === 'DANGEROUS_WRITE' ? ' · 高危敏感' : '';
+      md.push(`- ${item.title}（${item.appName}${tag}）`);
+    }
+  }
+  if (outOfScope.length > 0) {
+    md.push('', '**超出当前权限范围（已自动拦截，无需试错）**');
+    for (const item of outOfScope) {
+      md.push(`- ${item.title}（${item.appName}：${item.reason || '无权限'}）`);
+    }
+  }
+  if (authNeeded.length > 0) {
+    md.push('', `> 提示：还有 ${authNeeded.length} 项能力待登录后才能确认你的个人权限范围。`);
+  }
+
+  return {
+    identity: identities,
+    summary: {
+      connectedApps: apps.length,
+      canQuery: canQuery.length,
+      canAct: canAct.length,
+      outOfScope: outOfScope.length,
+      authNeeded: authNeeded.length
+    },
+    canQuery,
+    canAct,
+    outOfScope,
+    authNeeded,
+    graphMarkdown: md.join('\n')
+  };
+}

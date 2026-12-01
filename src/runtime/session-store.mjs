@@ -25,6 +25,11 @@ export function buildAuthHeaders(session, extra = {}) {
   if (session.bearerToken) {
     headers.authorization = `Bearer ${session.bearerToken}`;
   }
+  if (session.extraHeaders && typeof session.extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(session.extraHeaders)) {
+      if (k && v && !headers[k]) headers[k] = String(v);
+    }
+  }
   if (session.csrfToken) {
     headers[session.csrfHeaderName || 'x-csrf-token'] = session.csrfToken;
   }
@@ -37,8 +42,16 @@ export function redactSession(session) {
     origin: session.origin,
     cookieNames: (session.cookies || []).map((c) => c.name),
     hasBearerToken: Boolean(session.bearerToken),
+    extraHeaderNames: session.extraHeaders ? Object.keys(session.extraHeaders) : [],
     csrfHeaderName: session.csrfHeaderName || '',
     hasCsrfToken: Boolean(session.csrfToken),
+    principal: session.principal
+      ? {
+          username: session.principal.username,
+          roles: session.principal.roles || [],
+          permissions: session.principal.permissions || []
+        }
+      : undefined,
     updatedAt: session.updatedAt
   };
 }

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
+import { extractPrincipalFromPayload, mergePrincipals } from '../runtime/capability-graph.mjs';
 
 export async function discoverBrowserExecutable() {
   const candidates = [
@@ -328,6 +329,7 @@ function waitForEnter(promptText) {
 }
 
 const AUTH_COOKIE_HINT = /(sid|session|sess|token|auth|jwt|sso|login|access)/i;
+const EXTRA_AUTH_HEADER_RE = /^(x-token|x-access-token|access-token|x-auth-token|token|satoken|x-tenant-id)$/i;
 
 /**
  * Poll the open Chrome window until a new auth cookie, Bearer header, or CSRF token appears —
@@ -345,7 +347,7 @@ async function waitForAutoAuth({ browser, origin, requests, initialCookieSig, ti
     let hasRuntimeAuthHeader = false;
     for (const item of requests.values()) {
       for (const [hk, hv] of Object.entries(item.headers || {})) {
-        if (/^(authorization|x-csrf-token|x-xsrf-token)$/i.test(hk) && hv) {
+        if ((/^(authorization|x-csrf-token|x-xsrf-token)$/i.test(hk) || EXTRA_AUTH_HEADER_RE.test(hk)) && hv) {
           hasRuntimeAuthHeader = true;
           break;
         }
@@ -465,6 +467,8 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     let csrfHeaderName = '';
     let csrfToken = '';
     let bearerToken = '';
+    const extraHeaders = {};
+    let principal = null;
     const runtimeCandidates = [];
 
     for (const item of traffic) {
@@ -481,9 +485,15 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         if ((lower === 'x-csrf-token' || lower === 'x-xsrf-token') && hv) {
           csrfHeaderName = lower;
           csrfToken = String(hv);
-        }
-        if (lower === 'authorization' && /^Bearer\s+/i.test(String(hv))) {
-          bearerToken = String(hv).replace(/^Bearer\s+/i, '').trim();
+        } else if (lower === 'authorization' && hv) {
+          const val = String(hv).trim();
+          if (/^Bearer\s+/i.test(val)) {
+            bearerToken = val.replace(/^Bearer\s+/i, '').trim();
+          } else {
+            extraHeaders.authorization = val;
+          }
+        } else if (EXTRA_AUTH_HEADER_RE.test(lower) && hv) {
+          extraHeaders[lower] = String(hv);
         }
       }
 
@@ -494,6 +504,10 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
           if (parsedResp?.csrfToken && !csrfToken) {
             csrfHeaderName = csrfHeaderName || 'x-csrf-token';
             csrfToken = String(parsedResp.csrfToken);
+          }
+          const foundPrincipal = extractPrincipalFromPayload(parsedUrl.pathname, parsedResp);
+          if (foundPrincipal) {
+            principal = mergePrincipals(principal, foundPrincipal);
           }
         } catch {
           // non-json
@@ -560,6 +574,8 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       csrfHeaderName: csrfHeaderName || 'x-csrf-token',
       csrfToken,
       bearerToken,
+      extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+      principal: principal || undefined,
       updatedAt: new Date().toISOString()
     };
 

@@ -6,7 +6,7 @@ import { startEnterpriseErpFixture } from '../fixtures/enterprise-erp/server.mjs
 import { analyzeLiveUrl, analyzeLocalDirectory } from '../src/extract/bundle-loader.mjs';
 import { mergeCapabilities } from '../src/ir/schema.mjs';
 import { captureSessionViaCdp } from '../src/cdp/browser.mjs';
-import { executeCapability, verifyReadCapabilities } from '../src/runtime/executor.mjs';
+import { executeCapability, findCompanionReadDetailCap, verifyReadCapabilities } from '../src/runtime/executor.mjs';
 import { createMcpHandler } from '../src/mcp/server.mjs';
 import { extractFromCode } from '../src/extract/ast-extractor.mjs';
 import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
@@ -782,6 +782,193 @@ test('Zero-UI Global Multi-App Bridge: in-chat connect_app auto-auth, cross-app 
     assert.match(writeRes.outcomeReceipt.verifiedEffect, /pending.*approved/);
     assert.match(writeRes.outcomeReceipt.whereToSee, new RegExp(erp.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     assert.match(writeRes.outcomeReceipt.summaryMarkdown, /变更前.*变更后/);
+  } finally {
+    await erp.close();
+    await fs.rm(homeDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Personal Capability Graph: role-scoped boundaries (operator vs admin), optimal resolution plan, pre-approval auth guard, 403 self-pruning & companion detail precision', async () => {
+  const erp = await startEnterpriseErpFixture({ version: 'v1' });
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-pcg-test-'));
+
+  try {
+    let loginRole = 'operator';
+    let dialogPoppedCount = 0;
+    let reauthCount = 0;
+
+    const mcp = createMcpHandler({
+      homeDir,
+      nativeApprovalHandler: async () => {
+        dialogPoppedCount += 1;
+        return { approved: true, decidedBy: 'human-os-dialog' };
+      },
+      cdpCaptureHook: async (targetUrl) => {
+        reauthCount += 1;
+        return captureSessionViaCdp(targetUrl, {
+          autoDetectAuth: true,
+          async interact(browser) {
+            await browser.evaluate(`(async () => {
+              document.getElementById('username').value = '${loginRole}';
+              document.getElementById('btn-login').click();
+            })()`);
+          }
+        });
+      }
+    });
+
+    // 1. Connect as "operator": Personal Capability Graph must place refundOrder in outOfScope and hide login/session plumbing!
+    const opConnect = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'connect_app',
+            arguments: { url: erp.baseUrl, name: 'acme-erp', repoPath: REPO_SRC_DIR, login: 'auto', verify: true }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(opConnect.ok, true);
+    assert.deepEqual(opConnect.session.principal.roles, ['operator']);
+    const opGraph = opConnect.personalCapabilityGraph;
+    assert.ok(opGraph.canQuery.some((c) => c.capabilityId === 'orders.listOrders'));
+    assert.ok(opGraph.canAct.some((c) => c.capabilityId === 'orders.approveOrder'));
+    assert.ok(!opGraph.canAct.some((c) => c.capabilityId === 'orders.refundOrder'), 'operator must not see admin refund in canAct');
+    assert.ok(opGraph.outOfScope.some((c) => c.capabilityId === 'orders.refundOrder'), 'operator graph must explicitly isolate refundOrder in outOfScope');
+    assert.ok(!opGraph.canQuery.some((c) => /login|session/i.test(c.capabilityId)), 'Auth plumbing must stay hidden from Personal Capability Graph');
+    assert.match(opGraph.graphMarkdown, /我的个人能力图谱/);
+
+    // 2. list_apps surfaces unified Personal Capability Graph
+    const listed = JSON.parse(
+      (await mcp.handleRequest({ id: 2, method: 'tools/call', params: { name: 'list_apps', arguments: {} } })).result.content[0].text
+    );
+    assert.equal(listed.personalCapabilityGraph.summary.outOfScope, 1);
+
+    // 3. Permission-aware intent routing: operator asking to refund immediately sees BLOCKED_PERMISSION + concrete unblockOptions (with prepAction to pull order details for handover)!
+    const refundIntent = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'match_intent', arguments: { request: '帮我把 ORD-1002 退款' } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(refundIntent.recommended.capabilityId, 'orders.refundOrder');
+    assert.equal(refundIntent.recommended.outOfScope, true);
+    assert.equal(refundIntent.recommended.recommendedTool, null);
+    assert.equal(refundIntent.feasibility.verdict, 'BLOCKED_PERMISSION');
+    assert.equal(refundIntent.feasibility.canComplete, false);
+    assert.equal(refundIntent.feasibility.unblockOptions.prepAction.capabilityId, 'orders.getOrderDetail');
+    assert.equal(refundIntent.feasibility.unblockOptions.prepAction.args.id, 'ORD-1002');
+    assert.ok(refundIntent.feasibility.unblockOptions.nextMoves.length >= 2);
+
+    // 3b. Unsupported task ("给客户发一封催款邮件") returns BLOCKED_NO_CAPABILITY with actionable nextMoves instead of a dead end!
+    const unsupportedIntent = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 31,
+          method: 'tools/call',
+          params: { name: 'match_intent', arguments: { request: '帮我安排明天的航班接机' } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(unsupportedIntent.feasibility.verdict, 'BLOCKED_NO_CAPABILITY');
+    assert.equal(unsupportedIntent.feasibility.canComplete, false);
+    assert.ok(unsupportedIntent.feasibility.unblockOptions.nextMoves.length >= 1);
+
+    // 4. Permission-boundary pre-check on run_write: blocks BEFORE popping any OS approval dialog AND returns unblockOptions!
+    const blockedRefundReply = await mcp.handleRequest({
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'run_write',
+        arguments: {
+          appId: 'acme-erp',
+          capabilityId: 'orders.refundOrder',
+          impactSummary: '退款 ORD-1002',
+          args: { id: 'ORD-1002', reason: 'operator attempt' }
+        }
+      }
+    });
+    assert.equal(blockedRefundReply.result.isError, false, 'Permission boundary block must return isError=false');
+    const blockedRefund = JSON.parse(blockedRefundReply.result.content[0].text);
+    assert.equal(blockedRefund.error, 'PERMISSION_OUT_OF_SCOPE');
+    assert.equal(blockedRefund.blockedByPermissionBoundary, true);
+    assert.equal(blockedRefund.unblockOptions.prepAction.capabilityId, 'orders.getOrderDetail');
+    assert.equal(dialogPoppedCount, 0, 'Must NEVER pop an approval dialog for an out-of-scope action');
+
+    // 5. Optimal resolution plan: when user omits order ID ("帮我审批通过 Acme 的订单"), router links lookup -> approve with logicalSteps!
+    const planIntent = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 5,
+          method: 'tools/call',
+          params: { name: 'match_intent', arguments: { request: '帮我审批通过 Acme 的订单' } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(planIntent.recommended.capabilityId, 'orders.approveOrder');
+    assert.deepEqual(planIntent.recommended.resolutionPlan.steps, ['orders.listOrders', 'orders.approveOrder']);
+    assert.equal(planIntent.feasibility.verdict, 'AUTO_RESOLVE_THEN_ACT');
+    assert.ok(planIntent.feasibility.logicalSteps.length >= 2);
+
+    // 6. Pre-approval session expiry auto-refresh: expire ERP sessions -> run_write refreshes session BEFORE dialog and succeeds!
+    const beforeReauths = reauthCount;
+    erp.expireSessions();
+    const autoRefreshedWrite = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 6,
+          method: 'tools/call',
+          params: {
+            name: 'run_write',
+            arguments: {
+              appId: 'acme-erp',
+              capabilityId: 'orders.approveOrder',
+              impactSummary: '批准订单 ORD-1001',
+              args: { id: 'ORD-1001', note: 'Auto re-authed cleanly' }
+            }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(autoRefreshedWrite.ok, true);
+    assert.equal(reauthCount, beforeReauths + 1, 'Expired session must trigger auto-refresh cleanly');
+    assert.equal(dialogPoppedCount, 1);
+
+    // 7. Reconnect as "admin" -> refundOrder immediately becomes AVAILABLE in Personal Capability Graph!
+    loginRole = 'admin';
+    const adminConnect = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 7,
+          method: 'tools/call',
+          params: {
+            name: 'connect_app',
+            arguments: { url: erp.baseUrl, name: 'acme-erp', repoPath: REPO_SRC_DIR, login: 'headed', verify: true }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(adminConnect.ok, true);
+    assert.deepEqual(adminConnect.session.principal.roles, ['admin']);
+    assert.equal(adminConnect.personalCapabilityGraph.summary.outOfScope, 0);
+    assert.ok(adminConnect.personalCapabilityGraph.canAct.some((c) => c.capabilityId === 'orders.refundOrder'));
+
+    // 8. Companion read-back precision: never grab /orders/:id/logs or /orders/:id/invoice instead of /orders/:id!
+    const fakeIr = {
+      capabilities: [
+        { id: 'orders.getOrderLogs', method: 'GET', pathTemplate: '/api/v1/orders/:id/logs', safety: 'READ', pathParams: { id: { required: true } } },
+        { id: 'orders.getOrderInvoice', method: 'GET', pathTemplate: '/api/v1/orders/:id/invoice', safety: 'READ', pathParams: { id: { required: true } } },
+        { id: 'orders.getOrderDetail', method: 'GET', pathTemplate: '/api/v1/orders/:id', safety: 'READ', pathParams: { id: { required: true } } },
+        { id: 'orders.approveOrder', method: 'POST', pathTemplate: '/api/v1/orders/:id/approve', safety: 'WRITE', pathParams: { id: { required: true } } }
+      ]
+    };
+    const picked = findCompanionReadDetailCap(fakeIr, fakeIr.capabilities[3], { id: 'ORD-1001' });
+    assert.equal(picked?.detailCap?.id, 'orders.getOrderDetail', 'Must pick exact parent detail endpoint, not /logs or /invoice');
   } finally {
     await erp.close();
     await fs.rm(homeDir, { recursive: true, force: true }).catch(() => {});

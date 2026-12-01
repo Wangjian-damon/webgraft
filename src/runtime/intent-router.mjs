@@ -1,4 +1,10 @@
 import { isMutatingSafety } from '../ir/schema.mjs';
+import {
+  buildResolutionPlan,
+  buildTaskFeasibilityAdvisory,
+  evaluateCapabilityAccess,
+  humanizeCapability
+} from './capability-graph.mjs';
 
 /**
  * Bilingual (English + Chinese) domain concept synonym groups for enterprise admin portals & ERPs.
@@ -168,10 +174,11 @@ function extractInlineArgHints(userText, cap) {
  * Route a plain-language English or Chinese user request to the best matching compiled capabilities,
  * extracting inline argument hints, missing required params, and human-approval requirements.
  */
-export function matchUserIntent(ir, userPrompt, { limit = 5 } = {}) {
+export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, appId = '', appName = '' } = {}) {
   const queryText = String(userPrompt || '').trim();
   const userTokens = extractRawTokens(queryText);
   const userConcepts = extractConcepts(queryText);
+  const activePrincipal = principal || ir.personalProfile || null;
 
   const wantsWrite = [...userConcepts].some((c) => WRITE_INTENT_CONCEPTS.has(c));
   const wantsRead = [...userConcepts].some((c) => READ_INTENT_CONCEPTS.has(c)) && !wantsWrite;
@@ -180,6 +187,7 @@ export function matchUserIntent(ir, userPrompt, { limit = 5 } = {}) {
   for (const cap of ir.capabilities || []) {
     const capText = [
       cap.id,
+      cap.businessTitle || '',
       cap.pathTemplate,
       cap.symbolName || '',
       cap.operationName || '',
@@ -231,19 +239,38 @@ export function matchUserIntent(ir, userPrompt, { limit = 5 } = {}) {
     }
 
     if (score > 10) {
+      const access = evaluateCapabilityAccess(cap, activePrincipal);
+      const human = humanizeCapability(cap);
+      const resolutionPlan = buildResolutionPlan(ir, cap, missingRequired);
+      const feasibility = buildTaskFeasibilityAdvisory({
+        ir,
+        appId,
+        appName,
+        cap,
+        access,
+        suggestedArgs,
+        missingRequired,
+        resolutionPlan
+      });
       scored.push({
         capabilityId: cap.id,
+        businessTitle: cap.businessTitle || human.title,
         score,
         method: cap.method,
         pathTemplate: cap.pathTemplate,
         operationName: cap.operationName || undefined,
         safety: cap.safety,
         readiness: cap.readiness || (capIsWrite ? 'APPROVAL_REQUIRED' : 'UNVERIFIED'),
+        access: access.status,
+        outOfScope: access.status === 'OUT_OF_SCOPE',
+        outOfScopeReason: access.status === 'OUT_OF_SCOPE' ? access.reason : undefined,
         requiresHumanApproval: capIsWrite,
         description: cap.description || undefined,
         matchedConcepts,
         suggestedArgs,
-        missingRequired
+        missingRequired,
+        resolutionPlan: resolutionPlan || undefined,
+        feasibility
       });
     }
   }
@@ -251,18 +278,32 @@ export function matchUserIntent(ir, userPrompt, { limit = 5 } = {}) {
   scored.sort((a, b) => b.score - a.score);
   const top = scored.slice(0, limit);
   const best = top[0] || null;
+  const topFeasibility = best
+    ? best.feasibility
+    : buildTaskFeasibilityAdvisory({
+        ir,
+        appId,
+        appName,
+        cap: null,
+        apps: ir ? [{ meta: { appId: appId || 'portal', name: appName || 'portal' }, ir }] : []
+      });
 
   return {
     query: queryText,
     detectedConcepts: [...userConcepts],
+    feasibility: topFeasibility,
     recommended: best,
     candidates: top,
     guidance: !best
-      ? 'No confident capability match found. Try listing available capabilities with `webgraft list`.'
-      : best.requiresHumanApproval
-        ? `Matched ${best.capabilityId} (${best.safety}). Because this action mutates state, human approval is required before execution.`
-        : best.missingRequired.length > 0
-          ? `Matched ${best.capabilityId} (${best.safety}). Ask the user for missing required parameter(s): ${best.missingRequired.join(', ')}.`
-          : `Ready to execute ${best.capabilityId} (${best.safety}) via pure HTTP.`
+      ? '已接入系统里暂没有直接完成此任务的动作。请参考 feasibility.unblockOptions 向用户说明原因，并主动提出你能先帮他们拉取什么资料或起草什么内容。'
+      : best.outOfScope
+        ? `当前任务卡在权限边界：「${best.businessTitle}」（${best.outOfScopeReason || '无权限'}）。请勿弹出审批！优先执行 feasibility.unblockOptions.prepAction 拉取详情，然后直接告诉用户「做不了的原因 + 现在能怎么办（含可直接发给有权限同事的转交摘要 / 切号方案）」。`
+        : best.resolutionPlan
+          ? `任务可完成：按 feasibility.logicalSteps 先自动调用 ${best.resolutionPlan.lookupCapabilityId} 查出目标记录，再推进「${best.businessTitle}」。`
+          : best.requiresHumanApproval
+            ? `任务可完成：向用户简明说明逻辑方案并调用 run_write，由系统弹出确认卡经本人确认后办理「${best.businessTitle}」。`
+            : best.missingRequired.length > 0
+              ? `任务可完成，只需一句话向用户澄清缺失信息：${best.missingRequired.join('、')}。`
+              : `任务可直接完成：立即执行「${best.businessTitle}」并只交付业务结论。`
   };
 }

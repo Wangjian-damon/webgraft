@@ -159,9 +159,13 @@ export async function startEnterpriseErpFixture(options = {}) {
 
   function issueSession(username) {
     const role = username === 'admin' ? 'admin' : 'operator';
+    const permissions =
+      role === 'admin'
+        ? ['orders:read', 'orders:approve', 'orders:refund', 'inventory:read', 'customers:read', 'customers:update']
+        : ['orders:read', 'orders:approve', 'inventory:read', 'customers:read', 'customers:update'];
     const sid = crypto.randomBytes(16).toString('hex');
     const csrfToken = 'csrf_' + crypto.randomBytes(10).toString('hex');
-    const session = { sid, username, role, csrfToken, createdAt: Date.now() };
+    const session = { sid, username, role, permissions, csrfToken, createdAt: Date.now() };
     sessions.set(sid, session);
     return session;
   }
@@ -227,7 +231,7 @@ export async function startEnterpriseErpFixture(options = {}) {
         {
           ok: true,
           code: 0,
-          user: { username: session.username, role: session.role },
+          user: { username: session.username, role: session.role, permissions: session.permissions },
           csrfToken: session.csrfToken,
           token: session.sid
         },
@@ -245,7 +249,7 @@ export async function startEnterpriseErpFixture(options = {}) {
       return sendJson(res, 200, {
         ok: true,
         code: 0,
-        user: { username: session.username, role: session.role },
+        user: { username: session.username, role: session.role, permissions: session.permissions },
         csrfToken: session.csrfToken
       });
     }

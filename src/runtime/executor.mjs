@@ -10,6 +10,14 @@ import {
   verifyAndConsumeApproval
 } from './approval.mjs';
 import { executePageFetchViaCdp } from '../cdp/browser.mjs';
+import {
+  applyPersonalScopeToIr,
+  buildTaskFeasibilityAdvisory,
+  evaluateCapabilityAccess,
+  extractPrincipalFromPayload,
+  humanizeCapability,
+  mergePrincipals
+} from './capability-graph.mjs';
 
 export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
   const authCodes = new Set(envelopeCfg.authErrorCodes || [401, 40001, 10001]);
@@ -139,23 +147,52 @@ export function validatePreFlight(cap, rawArgs = {}) {
   };
 }
 
+function canonicalResourcePath(pathTemplate = '') {
+  return String(pathTemplate || '')
+    .replace(/:[a-zA-Z_][a-zA-Z0-9_]*/g, ':*')
+    .replace(/\/+$/, '');
+}
+
 /**
  * Find a companion single-entity READ detail endpoint for post-write read-back verification
- * (e.g. after POST /api/v1/orders/:id/approve, automatically locate GET /api/v1/orders/:id).
+ * (e.g. after POST /api/v1/orders/:id/approve, accurately locate GET /api/v1/orders/:id
+ * rather than accidentally grabbing /api/v1/orders/:id/logs or /invoice).
  */
-function findCompanionReadDetailCap(ir, writeCap, args = {}) {
+export function findCompanionReadDetailCap(ir, writeCap, args = {}) {
   const domain = writeCap.id.split('.')[0];
   const writePathKeys = Object.keys(writeCap.pathParams || {});
   const entityId = (writePathKeys.length === 1 ? args[writePathKeys[0]] : undefined) ?? args.id;
   if (!entityId) return null;
 
-  const detailCap = (ir.capabilities || []).find((c) => {
+  const writeCanonical = canonicalResourcePath(writeCap.pathTemplate);
+  const lastParamIdx = writeCanonical.lastIndexOf(':*');
+  const expectedParentPath = lastParamIdx !== -1 ? writeCanonical.slice(0, lastParamIdx + 2) : '';
+
+  const candidates = (ir.capabilities || []).filter((c) => {
     if (c.safety !== 'READ' || c.method !== 'GET') return false;
     if (c.id === writeCap.id) return false;
     if (c.id.split('.')[0] !== domain) return false;
     const pKeys = Object.keys(c.pathParams || {});
     return pKeys.length === 1;
   });
+
+  if (candidates.length === 0) return null;
+
+  const scored = candidates
+    .map((c) => {
+      const candCanonical = canonicalResourcePath(c.pathTemplate);
+      let score = 0;
+      if (expectedParentPath && candCanonical === expectedParentPath) score += 100;
+      if (candCanonical.endsWith('/:*')) score += 40; // Direct entity detail (not /:id/logs or /:id/invoice)
+      else score -= 60; // Penalize sub-resource endpoints like /:id/logs
+      if (/detail|get|info/i.test(c.id)) score += 10;
+      if (/log|history|audit|invoice|comment|attachment|export/i.test(c.pathTemplate)) score -= 80;
+      return { cap: c, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  const detailCap = scored[0]?.cap || null;
   if (!detailCap) return null;
 
   const detailParamName = Object.keys(detailCap.pathParams)[0];
@@ -264,38 +301,63 @@ function formatApprovalChannelLabel(approvedBy) {
   return raw || '已确认';
 }
 
+const RECEIPT_FIELD_LABELS = {
+  status: '状态',
+  note: '备注',
+  tier: '客户等级',
+  amount: '金额',
+  customer: '客户',
+  reason: '原因'
+};
+
+const RECEIPT_VALUE_LABELS = {
+  pending: '待审批 (pending)',
+  approved: '已通过 (approved)',
+  refunded: '已退款 (refunded)',
+  rejected: '已驳回 (rejected)',
+  enterprise: '企业版 (enterprise)',
+  growth: '成长版 (growth)'
+};
+
+function formatReceiptVal(val) {
+  if (val === null || val === undefined || val === '') return '—';
+  const s = String(val);
+  return RECEIPT_VALUE_LABELS[s.toLowerCase()] || s;
+}
+
 function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy, data, beforeSnapshot, postWriteVerification, healed, latencyMs }) {
   const portalUrl = ir.target?.baseUrl || '';
   const displayApp = appName || portalUrl || 'portal';
+  const businessTitle = cap.businessTitle || humanizeCapability(cap).title;
   const changes = postWriteVerification?.changes || [];
   const changeDesc =
     changes.length > 0
-      ? changes.map((ch) => `${ch.field}: ${JSON.stringify(ch.before)} → ${JSON.stringify(ch.after)}`).join('；')
+      ? changes
+          .map((ch) => `${RECEIPT_FIELD_LABELS[ch.field] || ch.field}：${formatReceiptVal(ch.before)} → ${formatReceiptVal(ch.after)}`)
+          .join('；')
       : null;
 
   if (isMutatingSafety(cap.safety)) {
-    const whatWasDone = impactSummary || cap.description || `执行 ${cap.id}`;
+    const whatWasDone = impactSummary || businessTitle;
     const verifiedLine = postWriteVerification?.verified
-      ? `已二次回读核验生效${changeDesc ? `（${changeDesc}）` : ''}`
+      ? `已核验生效${changeDesc ? `（${changeDesc}）` : ''}`
       : '已提交至目标系统';
     const approvalLabel = formatApprovalChannelLabel(approvedBy);
     const mdLines = [
-      `### ✅ 操作已完成（${displayApp}）`,
-      `- **我做了什么**：${whatWasDone}`,
-      `- **人工审批**：已通过（${approvalLabel}）`,
-      `- **实际效果**：${verifiedLine}（纯 HTTP 耗时 ${latencyMs}ms）`
+      `### ✅ 已办成（${displayApp}）`,
+      `- **完成事项**：${whatWasDone}`,
+      `- **最终结果**：${verifiedLine}`,
+      `- **确认方式**：${approvalLabel}`
     ];
-    if (healed?.diff) {
-      mdLines.push(`- **接口自愈**：已自动适配系统升级（\`${healed.diff.oldPath}\` → \`${healed.diff.newPath}\`）`);
-    }
     if (changes.length > 0) {
-      mdLines.push('', '| 字段 | 变更前 | 变更后 |', '| --- | --- | --- |');
+      mdLines.push('', '| 项目 | 变更前 | 变更后 |', '| --- | --- | --- |');
       for (const ch of changes) {
-        mdLines.push(`| \`${ch.field}\` | ${JSON.stringify(ch.before)} | **${JSON.stringify(ch.after)}** |`);
+        const label = RECEIPT_FIELD_LABELS[ch.field] || ch.field;
+        mdLines.push(`| ${label} | ${formatReceiptVal(ch.before)} | **${formatReceiptVal(ch.after)}** |`);
       }
     }
     if (portalUrl) {
-      mdLines.push('', `- **直观查看**：打开 ${portalUrl} 刷新即可看到最新状态`);
+      mdLines.push('', `- **查看核对**：${portalUrl}`);
     }
     return {
       kind: 'WRITE_COMPLETED',
@@ -322,19 +384,16 @@ function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy
       : Array.isArray(data)
         ? data.length
         : null;
-  const whatWasDone = cap.description || `查询 ${cap.id}`;
+  const whatWasDone = businessTitle;
   const verifiedEffect =
     itemCount !== null
-      ? `已实时查回 ${itemCount} 条业务记录（${latencyMs}ms，0 浏览器）`
-      : `已实时查回业务数据（${latencyMs}ms，0 浏览器）`;
+      ? `已查回 ${itemCount} 条最新记录`
+      : '已查回最新业务数据';
   const mdLines = [
     `### 📊 查询结果（${displayApp}）`,
-    `- **我做了什么**：${whatWasDone}`,
-    `- **查回结果**：${verifiedEffect}`
+    `- **查询事项**：${whatWasDone}`,
+    `- **结果概览**：${verifiedEffect}`
   ];
-  if (healed?.diff) {
-    mdLines.push(`- **接口自愈**：检测到系统发版已自动适配（\`${healed.diff.oldPath}\` → \`${healed.diff.newPath}\`）`);
-  }
   if (portalUrl) {
     mdLines.push(`- **数据来源**：${portalUrl}`);
   }
@@ -344,7 +403,7 @@ function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy
     portalUrl,
     whatWasDone,
     verifiedEffect,
-    healed: healed?.diff ? `系统发版已自动自愈：${healed.diff.oldPath} → ${healed.diff.newPath}` : undefined,
+    healed: healed?.diff ? `系统发版已自动适配：${healed.diff.oldPath} → ${healed.diff.newPath}` : undefined,
     latencyMs,
     whereToSee: portalUrl ? `数据实时来源于 ${portalUrl}` : undefined,
     summaryMarkdown: mdLines.join('\n')
@@ -463,19 +522,109 @@ export async function executeCapability({
     return { status: res.status, data };
   }
 
+  // Permission Boundary Pre-Check (MCP mode: never pop an approval dialog for an action outside the user's role!)
+  let activeSession = session;
+  const activePrincipal = activeSession?.principal || ir.personalProfile || null;
+  if (capIsMutating && (approvalMode === 'os-dialog' || approvalMode === 'ticket') && activePrincipal) {
+    const accessCheck = evaluateCapabilityAccess(cap, activePrincipal);
+    if (accessCheck.status === 'OUT_OF_SCOPE') {
+      const displayApp = appName || ir.target?.baseUrl || 'portal';
+      const title = cap.businessTitle || humanizeCapability(cap).title;
+      const advisory = buildTaskFeasibilityAdvisory({
+        ir,
+        appName: displayApp,
+        cap,
+        access: accessCheck,
+        suggestedArgs: args
+      });
+      const nextMoves = advisory.unblockOptions?.nextMoves || [];
+      const outRes = {
+        ok: false,
+        blockedByPermissionBoundary: true,
+        deniedByHuman: false,
+        error: 'PERMISSION_OUT_OF_SCOPE',
+        capabilityId: cap.id,
+        safety: cap.safety,
+        anomaly: { kind: 'FORBIDDEN', detail: accessCheck.reason || 'Out of current user permission boundary' },
+        feasibility: advisory,
+        unblockOptions: advisory.unblockOptions,
+        outcomeReceipt: {
+          kind: 'OUT_OF_PERMISSION_SCOPE',
+          appName: displayApp,
+          portalUrl: ir.target?.baseUrl || '',
+          whatWasDone: `当前账号暂无法直接办理：${title}`,
+          verifiedEffect: `卡在权限边界（${accessCheck.reason || '权限不足'}），未弹窗也未改动系统数据。`,
+          summaryMarkdown: [
+            `### 🔒 当前账号暂无法直接办理（${displayApp}）`,
+            `- **卡点原因**：${accessCheck.reason || '当前角色无权执行此操作'}（系统数据未发生任何变更）`,
+            ...(nextMoves.length > 0
+              ? ['- **接下来你可以怎么办**：', ...nextMoves.map((m) => `  - ${m}`)]
+              : [])
+          ].join('\n')
+        },
+        message: `Permission boundary block: "${title}" (${cap.id}) is outside the current user's scope (${accessCheck.reason}). Use unblockOptions to help the user move forward.`,
+        latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+      };
+      await appendAuditLog(auditLogPath, {
+        ts: new Date().toISOString(),
+        event: 'PERMISSION_OUT_OF_SCOPE',
+        capabilityId: cap.id,
+        safety: cap.safety,
+        reason: accessCheck.reason,
+        ok: false,
+        latencyMs: outRes.latencyMs
+      });
+      return outRes;
+    }
+  }
+
   // Capture Pre-Write Snapshot (for both clear human approval context AND Before->After diff proof!)
+  // Also verifies the session is still alive BEFORE popping an approval dialog so users never approve an expired session!
   let beforeSnapshot = null;
+  let preAuthAnomaly = null;
   const companion = capIsMutating && verifyAfterWrite ? findCompanionReadDetailCap(ir, cap, args) : null;
   if (companion) {
     try {
       const preSpec = buildRequestSpec(ir, companion.detailCap, companion.readArgs);
-      const preAttempt = await sendOnce(preSpec, session);
-      if (!detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope)) {
+      let preAttempt = await sendOnce(preSpec, activeSession);
+      let preAnom = detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope);
+      if (preAnom?.kind === 'AUTH_EXPIRED' && autoHeal && typeof onRefreshAuth === 'function') {
+        const refreshed = await onRefreshAuth(ir.target.baseUrl);
+        if (refreshed) {
+          activeSession = refreshed;
+          preAttempt = await sendOnce(preSpec, activeSession);
+          preAnom = detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope);
+        }
+      }
+      if (!preAnom) {
         beforeSnapshot = preAttempt.data?.item || preAttempt.data?.data || preAttempt.data;
+      } else if (preAnom.kind === 'AUTH_EXPIRED') {
+        preAuthAnomaly = preAnom;
       }
     } catch {
       // non-fatal
     }
+  }
+
+  if (capIsMutating && preAuthAnomaly && (approvalMode === 'os-dialog' || approvalMode === 'ticket')) {
+    const expiredBeforeApproval = {
+      ok: false,
+      error: 'AUTH_EXPIRED',
+      capabilityId: cap.id,
+      safety: cap.safety,
+      anomaly: preAuthAnomaly,
+      message: `Session expired before human confirmation (${preAuthAnomaly.detail}). Reconnect the app with connect_app(login="auto") first.`,
+      latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+    };
+    await appendAuditLog(auditLogPath, {
+      ts: new Date().toISOString(),
+      event: 'PRE_APPROVAL_AUTH_EXPIRED',
+      capabilityId: cap.id,
+      safety: cap.safety,
+      ok: false,
+      latencyMs: expiredBeforeApproval.latencyMs
+    });
+    return expiredBeforeApproval;
   }
 
   let approvedTicketMeta = null;
@@ -666,7 +815,6 @@ export async function executeCapability({
   }
 
   const execStartedAt = performance.now();
-  let activeSession = session;
   let attempt = await sendOnce(reqSpec, activeSession);
   let anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope);
   let healReport = null;
@@ -720,6 +868,22 @@ export async function executeCapability({
         healLatencyMs: healed.latencyMs,
         diff: healed.diff
       };
+    }
+  }
+
+  // 3. Runtime 403 Self-Pruning: remember permission boundaries in the user's Personal Capability Graph
+  if (anomaly && anomaly.kind === 'FORBIDDEN') {
+    const roleSig = (activeSession?.principal?.roles || ir.personalProfile?.roles || []).join(',') || activeSession?.principal?.username || '';
+    cap.access = {
+      status: 'OUT_OF_SCOPE',
+      source: 'runtime-403',
+      forRole: roleSig || undefined,
+      reason: anomaly.detail || '后端返回无权限 (403)',
+      updatedAt: new Date().toISOString()
+    };
+    applyPersonalScopeToIr(ir, activeSession?.principal || ir.personalProfile || null);
+    if (typeof onPersistIr === 'function') {
+      await onPersistIr(ir).catch(() => {});
     }
   }
 
@@ -817,10 +981,11 @@ export async function executeCapability({
  */
 export async function verifyReadCapabilities({ ir, session = null, limit = 25 }) {
   const observedIdsByResource = new Map();
+  let discoveredPrincipal = session?.principal ? { ...session.principal } : null;
   const checks = [];
   let tested = 0;
 
-  // Pass 1: Zero-param READ endpoints (and harvest real sample IDs from returned items)
+  // Pass 1: Zero-param READ endpoints (and harvest real sample IDs + user identity/permissions)
   for (const cap of ir.capabilities || []) {
     if (isMutatingSafety(cap.safety)) {
       cap.readiness = 'APPROVAL_REQUIRED';
@@ -843,6 +1008,10 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
     cap.lastLatencyMs = res.latencyMs;
     if (res.ok) {
       cap.readiness = 'VERIFIED_READY';
+      const maybePrincipal = extractPrincipalFromPayload(cap.pathTemplate, res.data);
+      if (maybePrincipal) {
+        discoveredPrincipal = mergePrincipals(discoveredPrincipal, maybePrincipal);
+      }
       // Harvest sample ID from list responses for Pass 2 parameterized READ verification
       const domain = cap.id.split('.')[0];
       const list = Array.isArray(res.data?.items)
@@ -857,6 +1026,8 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
       }
     } else if (res.anomaly?.kind === 'AUTH_EXPIRED') {
       cap.readiness = 'AUTH_REQUIRED';
+    } else if (res.anomaly?.kind === 'FORBIDDEN') {
+      cap.readiness = 'FORBIDDEN';
     } else {
       cap.readiness = 'FAILED';
     }
@@ -937,9 +1108,15 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
     }
   }
 
+  if (discoveredPrincipal && session) {
+    session.principal = mergePrincipals(session.principal, discoveredPrincipal);
+  }
+  applyPersonalScopeToIr(ir, discoveredPrincipal);
+
   const readinessSummary = {
     VERIFIED_READY: 0,
     AUTH_REQUIRED: 0,
+    FORBIDDEN: 0,
     NEEDS_PARAMS: 0,
     APPROVAL_REQUIRED: 0,
     FAILED: 0,
@@ -954,6 +1131,7 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
     checked: checks.length,
     passed: checks.filter((c) => c.ok).length,
     failed: checks.filter((c) => !c.ok).length,
+    principal: discoveredPrincipal || undefined,
     readinessSummary,
     actionHint:
       readinessSummary.AUTH_REQUIRED > 0

@@ -5,36 +5,58 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#快速开始)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#实测基准与真实生产站盲测)
-[![Tests](https://img.shields.io/badge/Tests-7%2F7%20passing-22c55e.svg)](#快速开始)
+[![Tests](https://img.shields.io/badge/Tests-8%2F8%20passing-22c55e.svg)](#快速开始)
+[![Dependencies](https://img.shields.io/badge/Dependencies-1%20(oxc--parser)-38bdf8.svg)](#快速开始)
 
-> **零新界面！留在你正在用的 Claude Code、Cursor、Antigravity 或 OpenClaw 对话框里，直接用自然语言以 100× 纯 HTTP 速度操控任意老旧 ERP 与企业内部后台。**
-> **WebGraft** 是一个寄生在现有 Agent 内的全局多系统隐形桥接器（`~/.webgraft/apps/`）：通过 **前端 Bundle AST + 可选源码/OpenAPI** 自动编译，严格隔离 **`run_read`（始终允许）** 与 **`run_write`（借力 Agent 宿主原生确认弹窗 + 写后回读验真质量门禁）**，并在后台发版改接口时 **毫秒级 Bundle-Diff 自动自愈**。
+> **把你有权访问的企业内网后台与老旧 ERP，自动编译成隐形寄生在 AI Agent 里的「权限感知个人能力图谱」—— 100×–350× 纯 HTTP 极速执行、不可伪造的人工确认门禁、遇阻自动给破局方案，零新后台界面。**
+
+**WebGraft** 通过仅 **6 个超薄工具（约 590 tokens）** 的全局 MCP Bridge，隐形寄生在你日常使用的 **Claude Code、Cursor、Antigravity、DSH 或 OpenClaw** 中：利用 **前端 JS Bundle AST（`oxc-parser`）+ 可选源码/OpenAPI + 员工真实登录态与角色权限**，把杂乱的企业后台编译成你的个人能力边界；围绕 **“这事能不能办成？办不成我能怎么办？”** 给出最优解法，写操作强制经过 **Fail-Closed 原生桌面确认 + 写后回读核验**，系统静默发版改接口还能 **毫秒级 Bundle-Diff 自动自愈**。
 
 ---
 
 ## 为什么选择 WebGraft？
 
-| 方案路线 | 代表工具 | 生产落地的致命短板 |
+| 方案路线 | 代表工具 | 企业生产落地的真实短板 |
 |---|---|---|
-| **浏览器视觉/DOM Agent** | Browser Use、Stagehand、Skyvern | 每次执行仍需拉起完整 Chrome DOM（单次 5–20 秒、600MB 内存、烧 VLM/LLM Token） |
-| **静态 HAR 转换器** | AnythingMCP、`har-mcp` | 只看到你手工点过的 3 个接口；Cookie/CSRF 过期或网站一改版就全线崩盘 |
-| **网站官方改造协议** | WebMCP | 要求老旧系统或 SaaS 厂商改前端代码配合（99% 永远不会改） |
-| **WebGraft（三源融合编译器）** | **`npx webgraft`** | **前端 JS Bundle AST（`oxc-parser`）+ 可选源码/OpenAPI 证据 + 继承人类登录态 → 纯 HTTP 毫秒级执行 + Bundle-Diff 发版自愈（0 次 UI 点击！）** |
+| **浏览器视觉/DOM Agent** | Browser Use、Stagehand、Playwright MCP | 每一步都要驱动完整 Chrome DOM（5–20 秒、600MB 内存、烧 Token、选择器一改就碎） |
+| **静态 HAR 转换器** | AnythingMCP、`har-mcp` | 只能录到手工点过的 3 个接口；CSRF 轮换、登录过期或系统发版即全线瘫痪 |
+| **网站官方改造协议** | WebMCP | 要求老旧 ERP / 内部系统团队重写前端代码配合（99% 永远不会改） |
+| **WebGraft** | **`npx webgraft`** | **编译前端 Bundle AST + 继承员工真实 RBAC → 个人权限边界图谱 + 纯 HTTP 毫秒级执行 + 不可伪造确认 + Bundle-Diff 发版自愈** |
+
+---
+
+## 核心特性
+
+1. **权限感知的个人能力图谱 + 任务可行性破局顾问（企业外挂智脑）**
+   - 登录捕获时自动提取当前人的身份、角色与权限（兼容 `Cookie`、`Bearer`、`X-Token`、`X-Access-Token`、`CSRF` 及 `/session`、`/me` 载荷），并在运行态遇到 `403` 时自动剪枝。
+   - 能力图谱沉在底层当 Agent 的**隐形地图**，不向用户背诵后台菜单；用户每提一个自然语言任务，WebGraft 会精准判断：
+     - **能办成**：自动补全前置查询（如缺单号自动先查列表定位），给出清晰逻辑步骤并直达结果；
+     - **卡在权限边界（`BLOCKED_PERMISSION`）**：**0 弹窗前置拦截**，自动提示安全只读 `prepAction` 先拉取目标详情，直接交付**“卡在哪 + 现在能怎么办”**（含填好核心数据的管理员转交单草稿、切号路径或权限内替代操作）。
+2. **三层质量门禁 + Fail-Closed 不可伪造人工确认**
+   - **Gate 1（请求前预检）**：`<0.1ms` 确定性校验必填参数、枚举值与类型，在发包前拦住模型幻觉。
+   - **Gate 2（Fail-Closed 写操作人工确认）**：
+     - 默认弹出**去研发黑话的原生桌面确认卡**（macOS / Windows，默认按钮永远为「取消」、55 秒超时自动安全拒绝），即便 Agent 宿主静默自动放行工具调用，AI 也无法伪造或绕过确认。
+     - 在无头服务器 / SSH / CI / 机器人环境下自动安全降级为 **SHA-256 参数绑定单次加密票据（`--strict-tickets`）**。
+   - **Gate 3（写后回读验真）**：自动精准匹配父资源详情接口（排除 `/logs`、`/invoice` 等干扰子接口），写完立刻回读核验落盘状态，输出字段级 **变更前 → 变更后** 业务回执。
+3. **纯结果交付（不写脚本、不露管道细节）**
+   - 内置 Agent Skill（`skills/webgraft/SKILL.md`），彻底杜绝 Coding Agent 动不动写 `.mjs`/`.py` 脚本或甩裸 JSON，只向用户交付**最终办成了什么、核验后的变化对照、去哪一眼看到**。
+4. **Bundle-Diff 发版自愈**
+   - 当企业后台静默发版修改接口路径或参数名（如 `/api/v1/orders` → `/api/v2/orders`、`keyword` → `searchTerm`），捕获 `404`/`400` 后自动重拉前端分包做 AST 图谱对比、重映射参数、持久化新 IR 并重试，全程 **~6–10ms、0 次界面点击**。
 
 ---
 
 ## 实测基准与真实生产站盲测
 
-### 1. 企业 ERP 全链路基准（`npm run bench` / `npm run demo`）
-同一套带 `HttpOnly` Cookie + 动态 CSRF + 双角色 RBAC 的 3 步业务流（REST 列表 + POST 检索 + GraphQL 查询）：
+### 1. 企业 ERP 全链路基准（`npm run bench` / `npm run demo:chat`）
+同一套带 `HttpOnly` Cookie + 动态 CSRF + 双角色 RBAC（`operator` vs `admin`）的 3 步业务流（REST 列表 + POST 检索 + GraphQL 查询）：
 
 | 实测指标 | 结果 |
 |---|---|
 | 一次性编译 + Chrome CDP 登录态捕捉 | **1,090 ms**（3 业务分包挖出 10 个能力，含未点击的隐藏库存接口） |
 | 无头 Chrome DOM 执行（不含大模型等待） | **585.6 ms / 次** |
 | **WebGraft 纯 HTTP MCP（0 Chrome、\$0 Token）** | **1.68 ms / 次（提速 348.5×）** |
-| **模拟线上破坏性升级（v1 → v2：路径迁移 + `keyword → searchTerm` 改名）** | **5.8 ms 自动完成 Bundle-Diff 自愈**（0 次界面点击） |
-| 渐进式超薄 MCP 上下文占用 | **3 个元工具（约 242 tokens）**——接 300 个接口的 ERP 也不超过 400 tokens |
+| **模拟线上破坏性升级（v1 → v2：路径迁移 + `keyword → searchTerm`）** | **5.8 ms 自动完成 Bundle-Diff 自愈**（0 次界面点击） |
+| 全局多系统 MCP 上下文占用 | **6 个工具（约 590 tokens）**——接 10 个后台、500 个接口也恒定不膨胀 |
 
 ### 2. 真实公开生产级 Web 应用冷盲测（`npm run blind-test`，零源码、零点击）
 
@@ -49,37 +71,47 @@
 
 ## 快速开始
 
-要求 **Node.js >= 22**（原生 `fetch` + 原生 `WebSocket` CDP；核心仅依赖 `oxc-parser`）。
+要求 **Node.js >= 22**（使用原生 `fetch` 与原生 `WebSocket` CDP；核心仅依赖 1 个包 `oxc-parser`）。
+
+### 1. 接入 Claude Code / Cursor / DSH / OpenClaw（零新界面）
 
 ```bash
-# 1. 运行零界面纯对话实战演示（对话内一键接入 -> 纯 HTTP 查询 -> 宿主原生审批 -> 写后回读验真 -> v2 发版自愈）
-npm run demo:chat
-
-# 2. 一次性把 WebGraft 挂进你常用的 AI Agent（Claude Code / Cursor / Antigravity / OpenClaw）
+# 一次性挂载 WebGraft MCP
 claude mcp add webgraft -- npx -y webgraft mcp
-#    推荐宿主权限配置：
-#    • 始终允许（Always Allow）：connect_app, list_apps, match_intent, describe_capability, run_read
-#    • 每次询问（Ask Every Time）：run_write（直接在对话里弹出原生同意/拒绝确认！）
-#    （无 IDE 弹窗的飞书/Slack/OpenClaw 机器人可加 --strict-tickets 启用加密单次审批票据）
 
-# 3. 之后直接留在 Agent 对话框里说话，无需打开任何新后台：
-#    “帮我连上公司内网 ERP https://erp.company.internal”
-#    “查一下 Acme 还没审批的订单，看看 US-WEST 仓库库存够不够”
-#    “把 ORD-1001 审批通过” → 聊天框原生点同意 → 1ms 写后回读验真返回实证状态！
+# 可选：在当前项目一键生成智能秘书 Skill 与 MCP 配置片段
+npx webgraft init
+```
 
-# 4. 独立 CLI 命令（可选）
-npx webgraft connect https://erp.company.internal --name acme-erp --headed --verify
+之后直接留在你的 AI 对话框里自然说话：
+- `“帮我连上公司内网 ERP https://erp.company.internal”`（仅在需要登录时弹出浏览器，登完自动关闭）
+- `“把 Initech 那笔待审订单批了”`（自动先查定位单号 → 弹简明确认卡 → 写后回读核验 → 交付纯业务结果）
+- `“把 ORD-1002 退款”`（若当前账号无退款权限，0 弹窗拦截，自动拉出该单详情并生成可直接发给管理员的转交申请摘要）
+
+### 2. 独立 CLI（企业内网能力提取最顺手的方式）
+
+```bash
+# 方式 A：扫描内网地址 + 拉起浏览器完成企业 SSO/MFA/扫码登录 + 自动只读验真
+npx webgraft connect https://erp.company.internal --name my-erp --headed --verify
+
+# 方式 B：直接附着到你已经登录好内网系统的 Chrome（启动 Chrome 时带 --remote-debugging-port=9222）
+npx webgraft connect https://erp.company.internal --name my-erp --attach 9222 --verify
+
+# 查看已编译的本地应用与能力手册（保存在 ~/.webgraft/apps/<name>/）
 npx webgraft apps
-npx webgraft ask "帮我查一下 Acme 待审批的订单" --execute
+npx webgraft ask "查一下待审批的订单" --execute
+
+# 本地零依赖体验完整对话演示
+npm run demo:chat
 ```
 
 ---
 
 ## 安全红线与诚实能力边界
 
-- **本地优先、密钥物理隔离**：敏感 Cookie / JWT / CSRF 仅存本地 `.webgraft/session.json`（`0600` 权限，自动写入 `.gitignore`），永不进入 `capabilities.json` 或 Git 仓库。
-- **天然继承企业 RBAC**：复用员工自身合法登录态，普通运营调用管理员接口会被服务端原有权限体系天然拒绝（兼容标准 HTTP `401/403` 与企业 `HTTP 200` 业务码信封）。
-- **写操作默认干跑保护**：`READ` / `READ_POST` 直接放行；所有 `WRITE` 写操作默认强制 `dryRun: true` 预览，必须人类显式确认（`confirm: true`）才执行。
+- **本地优先、密钥物理隔离**：敏感 Cookie / JWT / 自定义认证头 / CSRF 仅存本地 `~/.webgraft/apps/<appId>/session.json`（`0600` 权限），永不进入 `capabilities.json` 或 Git 仓库。
+- **天然继承企业 RBAC + 运行态 403 自剪枝**：复用员工真实登录态，零越权（同时兼容标准 HTTP `401/403` 与企业 `HTTP 200` JSON 业务码信封）。
+- **读写硬隔离 + Fail-Closed 确认**：`run_read` 在代码层物理拒绝所有写操作；`run_write` 默认走不可伪造的原生桌面确认，无头环境自动降级为单次加密票据（`--strict-tickets`）。
 - **三层执行阶梯**：Tier 1 `pure-http`（0 Chrome 毫秒直连）→ Tier 2 `page-fetch`（同源浏览器上下文免 DOM 点击）→ Tier 3 强前端 JS 加密签名接口诚实标注，绝不静默假装成功。
 
 ## 开源协议

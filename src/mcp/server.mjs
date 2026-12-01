@@ -6,8 +6,10 @@ import { findOpenApiInRepo, loadOpenApiSource } from '../extract/openapi-loader.
 import { mergeCapabilities } from '../ir/schema.mjs';
 import { captureSessionViaCdp } from '../cdp/browser.mjs';
 import { executeCapability, verifyReadCapabilities } from '../runtime/executor.mjs';
-import { loadSession, redactSession } from '../runtime/session-store.mjs';
+import { loadSession, redactSession, saveSession } from '../runtime/session-store.mjs';
 import { renderCapabilitiesPlaybook } from '../runtime/playbook.mjs';
+import { canUseNativeOsDialog } from '../runtime/approval.mjs';
+import { applyPersonalScopeToIr, buildPersonalCapabilityGraph } from '../runtime/capability-graph.mjs';
 import {
   getAppPaths,
   listRegisteredApps,
@@ -38,12 +40,12 @@ const BRIDGE_TOOLS = [
   },
   {
     name: 'list_apps',
-    description: 'List all connected web apps with capability counts and session status.',
+    description: 'List connected apps and return the unified, role-scoped Personal Capability Graph (what this user can query, act on, or lacks permission for).',
     inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'match_intent',
-    description: 'Route a plain-language request (EN/ZH) across connected apps, returning capabilityId, extracted args, missing params, and recommended tool (run_read/run_write).',
+    description: 'Assess whether a user task can be completed within their permission boundary, returning logical steps, auto-resolution paths, or actionable unblock options.',
     inputSchema: {
       type: 'object',
       required: ['request'],
@@ -107,6 +109,7 @@ export function createMcpHandler({
   portalName = 'portal',
   strictTickets = false,
   trustHostPrompt = false,
+  allowInteractiveReauth = false,
   nativeApprovalHandler = null, // optional test hook for os-dialog mode
   cdpCaptureHook = null // optional hook for fast automated tests
 } = {}) {
@@ -251,6 +254,10 @@ export function createMcpHandler({
       session: capturedSession
     });
 
+    const personalCapabilityGraph = buildPersonalCapabilityGraph([
+      { meta: saved.meta, ir: mergedIr, session: capturedSession }
+    ]);
+
     return {
       ok: true,
       appId: saved.meta.appId,
@@ -261,11 +268,12 @@ export function createMcpHandler({
       stats: mergedIr.stats,
       session: redactSession(capturedSession),
       readiness: verifyReport?.readinessSummary || undefined,
+      personalCapabilityGraph,
       playbookResource: `webgraft://apps/${saved.meta.appId}/playbook`,
       guidance:
         verifyReport?.readinessSummary?.AUTH_REQUIRED > 0
-          ? `Connected ${saved.meta.appId} (${mergedIr.stats.total} capabilities), but login is required. Call connect_app with login="headed" or login="attach" to capture your session.`
-          : `Connected ${saved.meta.appId} (${mergedIr.stats.total} capabilities ready). Call match_intent to route user requests naturally.`
+          ? `Connected ${saved.meta.appId}, but login is required. Call connect_app with login="headed" or login="attach" to capture your session.`
+          : `Connected ${saved.meta.appId}. The user's internal Personal Capability Graph is now ready (keep it internal unless the user explicitly asks to inspect permissions — simply confirm connection and ask what task they want completed).`
     };
   }
 
@@ -390,12 +398,15 @@ export function createMcpHandler({
         payload = await handleConnectApp(toolArgs);
       } else if (toolName === 'list_apps') {
         const apps = await resolveAllApps();
+        const personalCapabilityGraph = buildPersonalCapabilityGraph(apps);
         payload = {
           total: apps.length,
+          personalCapabilityGraph,
           apps: apps.map((a) => ({
             appId: a.meta.appId,
             name: a.meta.name,
             baseUrl: a.meta.baseUrl,
+            principal: a.session?.principal || a.ir?.personalProfile || a.meta?.principal || undefined,
             stats: a.ir.stats,
             hasSession: Boolean(a.session?.cookies?.length || a.session?.bearerToken),
             playbookUri: `webgraft://apps/${a.meta.appId}/playbook`
@@ -438,6 +449,27 @@ export function createMcpHandler({
         if (!app) {
           payload = { ok: false, error: 'APP_NOT_FOUND', message: 'Target app not found. Call list_apps or connect_app first.' };
         } else {
+          const buildRefreshHandler = () => {
+            if (!cdpCaptureHook && !(allowInteractiveReauth && canUseNativeOsDialog())) return null;
+            return async (portalUrl) => {
+              try {
+                const capRes = cdpCaptureHook
+                  ? await cdpCaptureHook(portalUrl, { headed: true, autoDetectAuth: true })
+                  : await captureSessionViaCdp(portalUrl, { headed: true, autoDetectAuth: true });
+                if (capRes?.session) {
+                  if (app.paths?.sessionPath) await saveSession(app.paths.sessionPath, capRes.session);
+                  if (capRes.session.principal) {
+                    applyPersonalScopeToIr(app.ir, capRes.session.principal);
+                    if (app.paths?.irPath) await fs.writeFile(app.paths.irPath, JSON.stringify(app.ir, null, 2));
+                  }
+                  return capRes.session;
+                }
+              } catch {
+                // fall through cleanly to AUTH_EXPIRED
+              }
+              return null;
+            };
+          };
           payload = await executeCapability({
             ir: app.ir,
             appName: app.meta.name || app.meta.appId,
@@ -446,6 +478,7 @@ export function createMcpHandler({
             session: app.session,
             allowedSafety: 'read',
             auditLogPath: effectiveAuditPath,
+            onRefreshAuth: buildRefreshHandler(),
             onPersistIr: app.paths?.irPath
               ? async (updated) => fs.writeFile(app.paths.irPath, JSON.stringify(updated, null, 2))
               : null
@@ -461,6 +494,27 @@ export function createMcpHandler({
             : trustHostPrompt
               ? 'host-native'
               : 'os-dialog';
+          const buildRefreshHandler = () => {
+            if (!cdpCaptureHook && !(allowInteractiveReauth && canUseNativeOsDialog())) return null;
+            return async (portalUrl) => {
+              try {
+                const capRes = cdpCaptureHook
+                  ? await cdpCaptureHook(portalUrl, { headed: true, autoDetectAuth: true })
+                  : await captureSessionViaCdp(portalUrl, { headed: true, autoDetectAuth: true });
+                if (capRes?.session) {
+                  if (app.paths?.sessionPath) await saveSession(app.paths.sessionPath, capRes.session);
+                  if (capRes.session.principal) {
+                    applyPersonalScopeToIr(app.ir, capRes.session.principal);
+                    if (app.paths?.irPath) await fs.writeFile(app.paths.irPath, JSON.stringify(app.ir, null, 2));
+                  }
+                  return capRes.session;
+                }
+              } catch {
+                // fall through cleanly to AUTH_EXPIRED
+              }
+              return null;
+            };
+          };
           payload = await executeCapability({
             ir: app.ir,
             appName: app.meta.name || app.meta.appId,
@@ -476,6 +530,7 @@ export function createMcpHandler({
             reason: String(toolArgs.impactSummary || ''),
             verifyAfterWrite: true,
             auditLogPath: effectiveAuditPath,
+            onRefreshAuth: buildRefreshHandler(),
             onPersistIr: app.paths?.irPath
               ? async (updated) => fs.writeFile(app.paths.irPath, JSON.stringify(updated, null, 2))
               : null
@@ -490,7 +545,11 @@ export function createMcpHandler({
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-          isError: payload?.ok === false && !payload?.approvalRequired && !payload?.deniedByHuman
+          isError:
+            payload?.ok === false &&
+            !payload?.approvalRequired &&
+            !payload?.deniedByHuman &&
+            !payload?.blockedByPermissionBoundary
         }
       };
     }
@@ -531,6 +590,7 @@ export async function startStdioMcpServer({
     portalName,
     strictTickets,
     trustHostPrompt,
+    allowInteractiveReauth: true,
     nativeApprovalHandler
   });
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });

@@ -3,8 +3,83 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { humanizeCapability } from './capability-graph.mjs';
 
 const execFileAsync = promisify(execFile);
+
+const FIELD_LABELS_ZH = {
+  id: '单号',
+  orderId: '订单号',
+  customer: '客户',
+  name: '名称',
+  amount: '金额',
+  total: '总额',
+  status: '当前状态',
+  tier: '客户等级',
+  warehouse: '仓库',
+  note: '备注',
+  reason: '原因'
+};
+
+const VALUE_LABELS_ZH = {
+  pending: '待审批',
+  approved: '已通过',
+  refunded: '已退款',
+  rejected: '已驳回',
+  cancelled: '已取消',
+  enterprise: '企业版',
+  growth: '成长版'
+};
+
+function formatHumanValue(key, val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (typeof val === 'number' && /amount|total|price|arr/i.test(key)) {
+    return val.toLocaleString('en-US');
+  }
+  const str = String(val);
+  const mapped = VALUE_LABELS_ZH[str.toLowerCase()];
+  return mapped || str;
+}
+
+function summarizeBusinessContext(beforeSnapshot, args = {}) {
+  const parts = [];
+  const usedKeys = new Set();
+
+  if (beforeSnapshot && typeof beforeSnapshot === 'object') {
+    const priority = ['id', 'customer', 'name', 'amount', 'status', 'tier'];
+    const orderedKeys = [
+      ...priority.filter((k) => beforeSnapshot[k] !== undefined && beforeSnapshot[k] !== ''),
+      ...Object.keys(beforeSnapshot).filter((k) => !priority.includes(k) && beforeSnapshot[k] !== undefined && beforeSnapshot[k] !== '')
+    ].slice(0, 4);
+
+    for (const k of orderedKeys) {
+      const label = FIELD_LABELS_ZH[k] || k;
+      const v = formatHumanValue(k, beforeSnapshot[k]);
+      if (v) {
+        parts.push(`${label} ${v}`);
+        usedKeys.add(k);
+      }
+    }
+  }
+
+  const extraParams = [];
+  for (const [k, raw] of Object.entries(args || {})) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    const label = FIELD_LABELS_ZH[k] || k;
+    const v = formatHumanValue(k, raw);
+    if (!usedKeys.has(k) && parts.length < 4 && /^(id|orderId|customer|name|warehouse)$/i.test(k)) {
+      parts.push(`${label} ${v}`);
+      usedKeys.add(k);
+    } else if (!usedKeys.has(k) && extraParams.length < 3) {
+      extraParams.push(`${label}：${v}`);
+    }
+  }
+
+  return {
+    subjectLine: parts.join(' ｜ '),
+    extraLine: extraParams.join(' ｜ ')
+  };
+}
 
 export function canUseNativeOsDialog() {
   if (process.env.WEBGRAFT_HEADLESS === '1' || process.env.CI === 'true') return false;
@@ -35,22 +110,19 @@ export async function requestNativeOsApproval({
   timeoutSec = 55
 }) {
   const isDanger = capability.safety === 'DANGEROUS_WRITE';
-  const riskHeader = isDanger ? '高危写操作授权 (DANGEROUS_WRITE)' : '敏感写操作授权 (WRITE)';
-  const lines = [
-    `应用系统：${appName}`,
-    `目标操作：${capability.id} [${capability.safety}]`,
-    `执行说明：${impactSummary || capability.description || `${capability.method} ${capability.pathTemplate}`}`,
-    `请求目标：${preview.method || capability.method} ${preview.url || capability.pathTemplate}`,
-    `变更参数：${JSON.stringify(args)}`
-  ];
-  if (beforeSnapshot && typeof beforeSnapshot === 'object') {
-    const brief = Object.entries(beforeSnapshot)
-      .slice(0, 5)
-      .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
-      .join(', ');
-    if (brief) lines.push(`当前状态：${brief}`);
+  const riskHeader = isDanger ? '高危操作确认' : '请确认办理';
+  const businessTitle = capability.businessTitle || humanizeCapability(capability).title;
+  const headline = impactSummary ? String(impactSummary).trim() : businessTitle;
+  const { subjectLine, extraLine } = summarizeBusinessContext(beforeSnapshot, args);
+
+  const lines = [`准备办理：${headline}`];
+  if (subjectLine) lines.push(`涉及对象：${subjectLine}`);
+  if (extraLine) lines.push(`办理内容：${extraLine}`);
+  lines.push(`所属系统：${appName}`);
+  if (isDanger) {
+    lines.push('风险提示：此操作涉及资金或不可逆变更，请核对后再确认。');
   }
-  lines.push('', 'AI 无法自行绕过此确认。是否批准本次单次执行？');
+  lines.push('', '点「取消」不会修改任何数据。是否确认办理？');
   const messageBody = lines.join('\n');
   const clampedTimeout = Math.max(15, Number(timeoutSec) || 55);
 
@@ -59,7 +131,7 @@ export async function requestNativeOsApproval({
       `tell me to activate\n` +
       `set dlgText to "${escapeAppleScriptString(messageBody)}"\n` +
       `set dlgTitle to "WebGraft · ${escapeAppleScriptString(riskHeader)}"\n` +
-      `set res to display dialog dlgText with title dlgTitle buttons {"拒绝", "批准本次执行"} default button "拒绝" cancel button "拒绝" with icon ${isDanger ? 'stop' : 'caution'} giving up after ${clampedTimeout}\n` +
+      `set res to display dialog dlgText with title dlgTitle buttons {"取消", "确认办理"} default button "取消" cancel button "取消" with icon ${isDanger ? 'stop' : 'caution'} giving up after ${clampedTimeout}\n` +
       `if gave up of res then\n` +
       `  return "TIMEOUT"\n` +
       `else\n` +
@@ -70,7 +142,7 @@ export async function requestNativeOsApproval({
         timeout: (clampedTimeout + 10) * 1000
       });
       const choice = String(stdout || '').trim();
-      if (choice === '批准本次执行') {
+      if (choice === '确认办理') {
         return { approved: true, decidedBy: 'human-os-dialog', platform: 'darwin' };
       }
       if (choice === 'TIMEOUT') {
@@ -78,7 +150,7 @@ export async function requestNativeOsApproval({
       }
       return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
     } catch (err) {
-      // Clicking cancel button ("拒绝") or pressing Esc causes osascript exit code 1 ("User canceled. (-128)")
+      // Clicking cancel button ("取消") or pressing Esc causes osascript exit code 1 ("User canceled. (-128)")
       const msg = String(err?.stderr || err?.message || '');
       if (/User canceled|-128/i.test(msg)) {
         return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };

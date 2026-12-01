@@ -4,6 +4,7 @@ import path from 'node:path';
 import { loadSession, saveSession } from './session-store.mjs';
 import { matchUserIntent } from './intent-router.mjs';
 import { renderCapabilitiesPlaybook } from './playbook.mjs';
+import { applyPersonalScopeToIr, buildTaskFeasibilityAdvisory } from './capability-graph.mjs';
 
 export function resolveWebGraftHome(overrideHome = '') {
   return path.resolve(overrideHome || process.env.WEBGRAFT_HOME || path.join(os.homedir(), '.webgraft'));
@@ -47,12 +48,21 @@ export async function saveRegisteredApp({ homeDir, appId, name, ir, session = nu
   const paths = getAppPaths(homeDir, appId || name || ir?.target?.baseUrl || 'portal');
   await fs.mkdir(paths.appDir, { recursive: true, mode: 0o700 });
 
+  applyPersonalScopeToIr(ir, session?.principal || ir?.personalProfile || null);
+
   const meta = {
     appId: paths.appId,
     name: name || paths.appId,
     baseUrl: ir?.target?.baseUrl || '',
     apiBaseUrls: ir?.target?.apiBaseUrls || [],
     bundleHash: ir?.target?.bundleHash || '',
+    principal: ir?.personalProfile
+      ? {
+          username: ir.personalProfile.username,
+          roles: ir.personalProfile.roles || [],
+          permissions: ir.personalProfile.permissions || []
+        }
+      : undefined,
     stats: ir?.stats || {},
     updatedAt: new Date().toISOString()
   };
@@ -132,7 +142,13 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
   const qLower = String(query || '').toLowerCase();
 
   for (const app of apps) {
-    const res = matchUserIntent(app.ir, query, { limit });
+    const principal = app.session?.principal || app.ir?.personalProfile || app.meta?.principal || null;
+    const res = matchUserIntent(app.ir, query, {
+      limit,
+      principal,
+      appId: app.meta.appId,
+      appName: app.meta.name
+    });
     for (const c of res.detectedConcepts || []) concepts.add(c);
     // Boost if the user explicitly named this app (e.g. "in crm" / "在 ERP 里")
     const nameTokens = `${app.meta.appId} ${app.meta.name}`.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
@@ -144,7 +160,7 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
         appName: app.meta.name,
         ...cand,
         score: cand.score + (appMentioned ? 22 : 0),
-        recommendedTool: cand.requiresHumanApproval ? 'run_write' : 'run_read'
+        recommendedTool: cand.outOfScope ? null : cand.requiresHumanApproval ? 'run_write' : 'run_read'
       });
     }
   }
@@ -152,19 +168,27 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
   allCandidates.sort((a, b) => b.score - a.score);
   const top = allCandidates.slice(0, limit);
   const best = top[0] || null;
+  const feasibility = best
+    ? best.feasibility
+    : buildTaskFeasibilityAdvisory({ cap: null, apps });
 
   return {
     query,
     connectedApps: apps.length,
     detectedConcepts: [...concepts],
+    feasibility,
     recommended: best,
     candidates: top,
     guidance: !best
-      ? `No confident match across ${apps.length} connected app(s). Try list_apps or refine your request.`
-      : best.requiresHumanApproval
-        ? `Matched [${best.appId}] ${best.capabilityId} (${best.safety}). Call run_write with a clear impactSummary — WebGraft enforces fail-closed human approval before mutating.`
-        : best.missingRequired.length > 0
-          ? `Matched [${best.appId}] ${best.capabilityId} (${best.safety}). Ask the user for missing required parameter(s): ${best.missingRequired.join(', ')}.`
-          : `Ready: call run_read on appId="${best.appId}", capabilityId="${best.capabilityId}".`
+      ? '已接入系统中没有直接完成该动作的能力。请基于 feasibility.unblockOptions 告诉用户为什么目前做不了，以及你现在可以帮他先拉取哪些数据或准备什么材料。'
+      : best.outOfScope
+        ? `任务卡在权限边界：当前账号在 ${best.appName} 中无权办理「${best.businessTitle}」（${best.outOfScopeReason || '权限不足'}）。切勿弹出审批！优先调用 feasibility.unblockOptions.prepAction 查清目标记录事实，再直接向用户说明卡点 + 给出「接下来可以怎么办」的实用出路（如现成的管理员转交摘要、切号路径或权限内替代操作）。`
+        : best.resolutionPlan
+          ? `任务可完成：按 feasibility.logicalSteps 先自动调用 ${best.resolutionPlan.lookupCapabilityId} 查出目标记录，再推进「${best.businessTitle}」。`
+          : best.requiresHumanApproval
+            ? `任务可完成：用一句话说明逻辑上将如何办理「${best.businessTitle}」，并调用 run_write（传入人话 impactSummary）经用户确认后执行并核验结果。`
+            : best.missingRequired.length > 0
+              ? `任务可完成，仅需向用户澄清缺失信息：${best.missingRequired.join('、')}。`
+              : `任务可直接完成：立即调用 run_read（appId="${best.appId}", capabilityId="${best.capabilityId}"）并只交付业务结论。`
   };
 }
