@@ -5,13 +5,17 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#快速开始)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#实测基准与真实生产站盲测)
-[![Tests](https://img.shields.io/badge/Tests-11%2F11%20passing-22c55e.svg)](#快速开始)
+[![Tests](https://img.shields.io/badge/Tests-13%2F13%20passing-22c55e.svg)](#快速开始)
 [![CI](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-1%20(oxc--parser)-38bdf8.svg)](#快速开始)
 
 > **把你有权访问的企业内网后台与老旧 ERP，自动编译成隐形寄生在 AI Agent 里的「权限感知个人能力图谱」—— 100×–350× 纯 HTTP 极速执行、不可伪造的人工确认门禁、遇阻自动给破局方案，零新后台界面。**
 
-**WebGraft** 通过仅 **6 个超薄工具（约 590 tokens）** 的全局 MCP Bridge，隐形寄生在你日常使用的 **Claude Code、Cursor、Antigravity、DSH 或 OpenClaw** 中：利用 **前端 JS Bundle AST（`oxc-parser`）+ 可选源码/OpenAPI + 员工真实登录态与角色权限**，把杂乱的企业后台编译成你的个人能力边界；围绕 **“这事能不能办成？办不成我能怎么办？”** 给出最优解法，写操作强制经过 **Fail-Closed 原生桌面确认 + 写后回读核验**，系统静默发版改接口还能 **毫秒级 Bundle-Diff 自动自愈**。
+<p align="center">
+  <img src="./docs/assets/webgraft-demo.gif" alt="WebGraft vs 传统浏览器 Agent：200倍纯 HTTP 提速、不可伪造原生确认弹窗与 12ms 发版自愈" width="100%" />
+</p>
+
+**WebGraft** 通过仅 **6 个超薄工具（约 590 tokens）** 的全局 MCP Bridge，隐形寄生在你日常使用的 **Claude Code、Cursor、Antigravity、DSH 或 OpenClaw** 中：利用 **前端 JS Bundle AST（`oxc-parser`）+ 可选源码/OpenAPI + 员工真实登录态与角色权限**，把杂乱的企业后台编译成你的个人能力边界；围绕 **“这事能不能办成？办不成我能怎么办？”** 给出最优解法，写操作强制经过 **Fail-Closed 原生桌面确认（中英自动适配）+ 写后回读核验**，系统静默发版改接口还能 **毫秒级 Bundle-Diff 自动自愈**。
 
 ---
 
@@ -41,8 +45,13 @@
    - **Gate 3（写后回读验真）**：自动精准匹配父资源详情接口（排除 `/logs`、`/invoice` 等干扰子接口），写完立刻回读核验落盘状态，输出字段级 **变更前 → 变更后** 业务回执。
 3. **纯结果交付（不写脚本、不露管道细节）**
    - 内置 Agent Skill（`skills/webgraft/SKILL.md`），彻底杜绝 Coding Agent 动不动写 `.mjs`/`.py` 脚本或甩裸 JSON，只向用户交付**最终办成了什么、核验后的变化对照、去哪一眼看到**。
-4. **Bundle-Diff 发版自愈**
-   - 当企业后台静默发版修改接口路径或参数名（如 `/api/v1/orders` → `/api/v2/orders`、`keyword` → `searchTerm`），捕获 `404`/`400` 后自动重拉前端分包做 AST 图谱对比、重映射参数、持久化新 IR 并重试，全程 **~6–10ms、0 次界面点击**。
+4. **Bundle-Diff 发版自愈 + 动态前缀运行时自动消解**
+   - 当企业后台静默发版修改接口路径或参数名（如 `/api/v1/orders` → `/api/v2/orders`、`keyword` → `searchTerm`），捕获 `404`/`400` 后自动重拉前端分包做 AST 图谱对比、重映射参数、持久化新 IR 并重试，全程 **~6–13ms、0 次界面点击**。
+   - 静态冷扫描遇到动态网关前缀（如 `/${env}/api/v1/resource-ql`）时诚实落入 `ir.unresolved`，登录抓包捕获真实流量后自动直连匹配并**级联消解同前缀未解路径**（`runtime-direct` + `runtime-prefix-cascade`）。
+5. **真实企业登录、全协议与异构领域通用路由（v0.3）**
+   - **多跳 SSO / OAuth / MFA 登录守护**：跳转 IdP / MFA 中间页绝不提前误关窗；自动提取 `localStorage`/`sessionStorage` JWT（含 Pinia/Vuex 存储）并放行同根域跨子域 API 网关（`admin.corp.com` → `api.corp.com`）。
+   - **传统协议 + 常驻池化 Tier-2 自动降级**：原生支持 `application/x-www-form-urlencoded`、`multipart/form-data` 文件上传、安全二进制/CSV 导出，并在遭遇前端签名（如 `x-sign`/WAF）403 时自动平滑降级到**常驻复用的浏览器页面上下文**。
+   - **领域无关 BM25 路由 + 紧凑 LLM 索引**：不限于 ERP，开箱适配外呼、工单、HR、财务、运维等异构系统；低置信度自动附带按域分组的 `compactIndex` 交给宿主 LLM 精准选路。
 
 ---
 
@@ -56,17 +65,23 @@
 | 一次性编译 + Chrome CDP 登录态捕捉 | **1,090 ms**（3 业务分包挖出 10 个能力，含未点击的隐藏库存接口） |
 | 无头 Chrome DOM 执行（不含大模型等待） | **585.6 ms / 次** |
 | **WebGraft 纯 HTTP MCP（0 Chrome、\$0 Token）** | **1.68 ms / 次（提速 348.5×）** |
-| **模拟线上破坏性升级（v1 → v2：路径迁移 + `keyword → searchTerm`）** | **5.8 ms 自动完成 Bundle-Diff 自愈**（0 次界面点击） |
+| **模拟线上破坏性升级（v1 → v2：路径迁移 + `keyword → searchTerm`）** | **5.8–13 ms 自动完成 Bundle-Diff 自愈**（0 次界面点击） |
 | 全局多系统 MCP 上下文占用 | **6 个工具（约 590 tokens）**——接 10 个后台、500 个接口也恒定不膨胀 |
 
-### 2. 真实公开生产级 Web 应用冷盲测（`npm run blind-test`，零源码、零点击）
+### 2. 7 大真实公开生产级 Web 应用冷盲测（`npm run blind-test`，零源码、零点击）
 
-| 真实公开目标 | 打包器 / 技术栈 | 冷提取真实 API 数 | 端点误报数 | 耗时 |
-|---|---|---|---|---|
-| `preview.pro.ant.design` | Webpack 5 + Umi + React | **25 个**（扫 36 分包，自动跳过 38 个三方包） | **0** | 7.8s |
-| `panjiachen.github.io/vue-element-admin` | Webpack 4 + Vue CLI（内联清单） | **14 个**（自动解析内联表拉取 76 个懒分包） | **0** | 5.8s |
-| `www.vben.pro` | Vite 6 + Rolldown + Vue 3 | **41 个完整 CRUD**（12 并发扫 100 分包） | **0** | 2.2s |
-| `app.cal.com/auth/login` | Next.js App Router | **6 个**（自动过滤 `.md`/`/_head`） | **0** | 3.1s |
+完整字段级实测与诚实边界分析见 [`docs/field-validation.md`](./docs/field-validation.md)。
+
+| 真实公开目标 | 打包器 / 技术栈 | 冷提取真实 API 数 | 未解动态前缀 | 端点误报数 | 耗时 |
+|---|---|---|---:|---:|---|
+| `preview.pro.ant.design` | Webpack 5 + Umi + React | **25 个**（扫 36 分包，跳过 38 三方包） | 0 | **0** | 6.2s |
+| `panjiachen.github.io/vue-element-admin` | Webpack 4 + Vue CLI（内联清单） | **14 个**（拉取 76 懒分包） | 0 | **0** | 7.4s |
+| `www.vben.pro` | Vite 6 + Rolldown + Vue 3 | **41 个完整 CRUD**（扫 100 分包） | 0 | **0** | 4.2s |
+| `app.cal.com/auth/login` | Next.js App Router | **6 个**（自动过滤 `.md`/`/_head`） | 3 | **0** | 5.7s |
+| `vue.ruoyi.vip` | Spring Boot + Vite + Vue 3（RuoYi） | **123 个**（拦截 2 个 `GET` 写冲突） | 0 | **0** | 3.1s |
+| `demo.gin-vue-admin.com` | Go Gin + Vite + Vue 3（GVA） | **149 个**（拦截 2 个 `GET` 写冲突） | 0 | **0** | 4.4s |
+| `pro.arco.design` | 字节 Arco Design Pro | **1 个** | 5 | **0** | 1.9s |
+| **合计（7 套主流栈）** | Webpack 4/5 · Vite 6 · Next.js | **359 个真实业务 API** | **8** | **0** | **1.9s–7.4s** |
 
 > **「误报 0」口径说明与冷提取安全边界**：上述 `0` 误报**仅指端点识别层**（区分真实业务 API 与三方库/静态资源噪音）。在未登录的纯静态冷提取阶段（`webgraft analyze`），`safety` 分级（`READ` / `READ_POST` / `WRITE` / `DANGEROUS_WRITE`）**仅供参考，不可单独作为无人值守写操作门禁依据**。WebGraft 会显式输出 `safetyConflict`（如 `GET` + 写动词冲突默认 fail-closed 拦截）、`safetyEvidence`、`schemaCompleteness`、`unresolved`（未解动态前缀队列）及 `authHints`（未登录时明确标注 `authCaptured: false` 与下一步指引）。
 

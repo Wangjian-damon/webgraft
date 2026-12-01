@@ -52,7 +52,7 @@ function askYesNo(promptText) {
 }
 
 function usage() {
-  console.log(`webgraft (v0.2.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
+  console.log(`webgraft (v0.3.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
 
 Usage:
   webgraft mcp [--strict-tickets] [--trust-host-prompt] [--home ~/.webgraft] [--ir capabilities.json]
@@ -179,7 +179,10 @@ async function main() {
         autoDetectAuth: Boolean(flags.headed),
         attachPort: flags.attach ? Number(flags.attach) : undefined,
         waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : undefined,
-        allowCrossOrigin: Boolean(flags['allow-cross-origin'])
+        allowCrossOrigin: Boolean(flags['allow-cross-origin']),
+        apiBaseUrls: analyzed.meta.apiBaseUrls,
+        tokenKeys: analyzed.meta.staticAuthHints?.detectedTokenKeys,
+        staticAuthHeaders: analyzed.meta.staticAuthHints?.detectedHeaders
       });
       session = captured.session;
       analyzed.allCandidates.push(...captured.runtimeCandidates);
@@ -468,17 +471,20 @@ async function main() {
     await saveSession(sessionPath, captured.session);
 
     let existingCandidates = [];
+    let existingUnresolved = [];
     let meta = { baseUrl: new URL(url).origin };
     try {
       const existingIr = JSON.parse(await fs.readFile(irPath, 'utf8'));
       meta = { ...meta, ...existingIr.target };
       existingCandidates = (existingIr.capabilities || []).map((c) => ({ ...c, url: c.pathTemplate }));
+      existingUnresolved = existingIr.unresolved || [];
     } catch {
       // fresh IR
     }
 
     const merged = mergeCapabilities([...existingCandidates, ...captured.runtimeCandidates], {
       ...meta,
+      unresolved: existingUnresolved,
       session: captured.session
     });
     await fs.writeFile(irPath, JSON.stringify(merged, null, 2), 'utf8');

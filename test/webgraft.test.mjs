@@ -3,16 +3,17 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startEnterpriseErpFixture } from '../fixtures/enterprise-erp/server.mjs';
+import { startHeterogeneousPortalFixture } from '../fixtures/heterogeneous-portal/server.mjs';
 import { analyzeLiveUrl, analyzeLocalDirectory } from '../src/extract/bundle-loader.mjs';
-import { buildAuthHints, classifySafetyDetailed, mergeCapabilities } from '../src/ir/schema.mjs';
-import { captureSessionViaCdp } from '../src/cdp/browser.mjs';
+import { buildAuthHints, classifySafetyDetailed, mergeCapabilities, resolveUnresolvedWithRuntimeTraffic } from '../src/ir/schema.mjs';
+import { captureSessionViaCdp, createPageFetchPool, extractStorageTokens, isAllowedApiOrigin, isAuthTransitionUrl } from '../src/cdp/browser.mjs';
 import { executeCapability, findCompanionReadDetailCap, validatePreFlight, verifyReadCapabilities } from '../src/runtime/executor.mjs';
 import { createMcpHandler } from '../src/mcp/server.mjs';
 import { extractFromCode } from '../src/extract/ast-extractor.mjs';
 import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
 import { diffCapabilityGraphs } from '../src/runtime/diff.mjs';
 import { runInitSetup } from '../src/init/setup.mjs';
-import { matchUserIntent } from '../src/runtime/intent-router.mjs';
+import { buildCompactCapabilityIndex, matchUserIntent } from '../src/runtime/intent-router.mjs';
 import { startApprovalConsoleServer } from '../src/runtime/approval-server.mjs';
 import { renderCapabilitiesPlaybook } from '../src/runtime/playbook.mjs';
 import { formatApprovalDialogText } from '../src/runtime/approval.mjs';
@@ -1220,6 +1221,254 @@ test('v0.2 EN/ZH auto-locale for native approval dialogs and outcome receipts', 
   assert.equal(zhDialog.approveLabel, '确认办理');
   assert.match(zhDialog.body, /准备办理：审批通过订单 ORD-1001/);
   assert.match(zhDialog.body, /待审批/);
+});
+
+test('v0.3 Auth & Prefix Hardening unit checks: SSO transition guard, cross-origin allowlist, storage token extraction, and incremental unresolved closure', () => {
+  // 1. SSO / IdP / OAuth / MFA transition guard must never prematurely close login windows
+  assert.equal(isAuthTransitionUrl('https://sso.okta.com/oauth/authorize', 'https://erp.corp.com'), true);
+  assert.equal(isAuthTransitionUrl('https://erp.corp.com/login', 'https://erp.corp.com'), true);
+  assert.equal(isAuthTransitionUrl('https://erp.corp.com/oauth/callback?code=123', 'https://erp.corp.com'), true);
+  assert.equal(isAuthTransitionUrl('https://erp.corp.com/#/mfa', 'https://erp.corp.com'), true);
+  assert.equal(isAuthTransitionUrl('https://erp.corp.com/dashboard', 'https://erp.corp.com'), false);
+  assert.equal(isAuthTransitionUrl('http://127.0.0.1:4180/', 'http://127.0.0.1:4180'), false);
+
+  // 2. Cross-origin sibling gateway allowlist (allows api.corp.com, blocks analytics/CDN telemetry)
+  assert.equal(isAllowedApiOrigin('https://api.corp.example', 'https://admin.corp.example'), true);
+  assert.equal(isAllowedApiOrigin('https://gateway.corp.com.cn', 'https://portal.corp.com.cn'), true);
+  assert.equal(isAllowedApiOrigin('https://www.google-analytics.com', 'https://admin.corp.example'), false);
+  assert.equal(isAllowedApiOrigin('https://sentry.io', 'https://admin.corp.example', { allowCrossOrigin: true }), false);
+  assert.equal(isAllowedApiOrigin('http://127.0.0.1:9999', 'http://127.0.0.1:4180', { allowedApiOrigins: ['http://127.0.0.1:9999'] }), true);
+
+  // 3. Storage token extraction (JWT, Pinia/Vuex JSON store, custom staticAuthHints token key)
+  const sampleJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.abcdef123456';
+  const tokRes = extractStorageTokens(
+    [
+      { storage: 'localStorage', key: 'vben_auth_store', value: JSON.stringify({ accessToken: sampleJwt, theme: 'dark' }) },
+      { storage: 'sessionStorage', key: 'portal_custom_tok', value: 'custom_secret_token_9999' }
+    ],
+    ['portal_custom_tok']
+  );
+  assert.equal(tokRes.bearerToken, sampleJwt);
+  assert.equal(tokRes.extraTokens.portal_custom_tok, 'custom_secret_token_9999');
+  assert.ok(tokRes.tokenKeys.includes('localStorage:vben_auth_store'));
+  assert.ok(tokRes.tokenKeys.includes('sessionStorage:portal_custom_tok'));
+
+  // 4. Incremental unresolved dynamic-prefix resolution + sibling cascade
+  const coldIr = mergeCapabilities(
+    [
+      {
+        method: 'POST',
+        rawPath: '/resource-ql',
+        pathTemplate: '/:gw/api/v1/resource-ql',
+        prefixTemplate: '/:gw/api/v1',
+        unresolvedPrefix: true,
+        queryParams: { name: { type: 'string', required: false } },
+        bodyParams: { actions: { type: 'array', required: false } },
+        evidence: ['bundle']
+      },
+      {
+        method: 'POST',
+        rawPath: '/standalone-ql',
+        pathTemplate: '/:gw/api/v1/standalone-ql',
+        prefixTemplate: '/:gw/api/v1',
+        unresolvedPrefix: true,
+        queryParams: { scope: { type: 'string', required: false } },
+        bodyParams: { query: { type: 'string', required: false } },
+        evidence: ['bundle']
+      }
+    ],
+    { baseUrl: 'https://portal.corp.example' }
+  );
+  assert.equal(coldIr.unresolved.length, 2);
+
+  // One runtime capture of /prod-gw/api/v1/resource-ql resolves BOTH direct + sibling cascade!
+  const healedIr = resolveUnresolvedWithRuntimeTraffic(coldIr, [
+    { method: 'POST', url: '/prod-gw/api/v1/resource-ql', evidence: ['runtime'] }
+  ]);
+  assert.equal(healedIr.unresolved.length, 0);
+  assert.equal(healedIr.stats.resolvedFromUnresolved, 2);
+  assert.equal(healedIr.target.resolvedPrefixes['/:gw/api/v1'], '/prod-gw/api/v1');
+  const directCap = healedIr.capabilities.find((c) => c.pathTemplate === '/prod-gw/api/v1/resource-ql');
+  const cascadeCap = healedIr.capabilities.find((c) => c.pathTemplate === '/prod-gw/api/v1/standalone-ql');
+  assert.ok(directCap && 'actions' in directCap.bodyParams && 'name' in directCap.queryParams);
+  assert.equal(directCap.resolvedFromUnresolved.source, 'runtime-direct');
+  assert.ok(cascadeCap && 'query' in cascadeCap.bodyParams && 'scope' in cascadeCap.queryParams);
+  assert.equal(cascadeCap.resolvedFromUnresolved.source, 'runtime-prefix-cascade');
+
+  // RuoYi real-world catch: GET /monitor/logininfor/unlock/:id must escalate fail-closed!
+  const unlockSafety = classifySafetyDetailed({ method: 'GET', pathTemplate: '/monitor/logininfor/unlock/:id' });
+  assert.equal(unlockSafety.safety, 'WRITE');
+  assert.equal(unlockSafety.safetyConflict, true);
+});
+
+test('v0.3 End-to-End Heterogeneous Enterprise Portal: multi-hop SSO+MFA, localStorage JWT, cross-origin API gateway, runtime unresolved closure, form-urlencoded, multipart upload, CSV export, Tier-2 pooled auto-fallback & domain-agnostic BM25 routing', async () => {
+  const portal = await startHeterogeneousPortalFixture();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-v03-'));
+  const pool = createPageFetchPool({ idleTtlMs: 30000 });
+
+  try {
+    // 1. Cold static bundle analysis discovers dynamic-prefix unresolved paths + form-urlencoded + multipart contentType + API origin
+    const bundleRes = await analyzeLiveUrl(portal.appOrigin, { allowCrossOrigin: true });
+    const coldIr = mergeCapabilities(bundleRes.capabilities, {
+      baseUrl: portal.appOrigin,
+      apiBaseUrls: bundleRes.baseUrls,
+      unresolved: bundleRes.unresolved,
+      prefixHints: bundleRes.prefixHints,
+      staticAuthHints: bundleRes.staticAuthHints,
+      bundleHash: bundleRes.bundleHash,
+      chunkCount: bundleRes.chunkCount
+    });
+    assert.ok(coldIr.unresolved.length >= 2, `Expected >=2 unresolved dynamic-prefix paths, got ${coldIr.unresolved.length}`);
+    const escalateCold = coldIr.capabilities.find((c) => c.pathTemplate === '/legacy/tickets/escalate');
+    const uploadCold = coldIr.capabilities.find((c) => c.pathTemplate === '/api/v1/attachments/upload');
+    assert.equal(escalateCold?.contentType, 'application/x-www-form-urlencoded');
+    assert.equal(uploadCold?.contentType, 'multipart/form-data');
+
+    // 2. Multi-hop SSO + MFA CDP capture: app(/login) -> idp(/oauth/authorize + intermediate cookie) -> idp(/mfa) -> app(/oauth/callback sets localStorage JWT) -> app(/dashboard fires cross-origin API)
+    const captured = await captureSessionViaCdp(`${portal.appOrigin}/login`, {
+      autoDetectAuth: true,
+      apiBaseUrls: [portal.apiOrigin],
+      tokenKeys: bundleRes.staticAuthHints?.detectedTokenKeys || [],
+      settleMs: 500,
+      async interact(browser) {
+        // Step 1: Click SSO button -> navigates to separate IdP origin
+        await browser.evaluate(`document.getElementById('btn-sso').click()`);
+        await new Promise((r) => setTimeout(r, 450));
+        // Step 2: Confirm we are on IdP origin and click MFA link (despite intermediate sso_state cookie!)
+        await browser.evaluate(`document.getElementById('go-mfa')?.click()`);
+        await new Promise((r) => setTimeout(r, 450));
+        // Step 3: Verify OTP on IdP -> redirects back to /oauth/callback -> /dashboard
+        await browser.evaluate(`document.getElementById('btn-mfa-ok')?.click()`);
+      }
+    });
+
+    assert.equal(captured.session.bearerToken, portal.validJwt, 'Must extract JWT from localStorage/runtime after full SSO+MFA chain');
+    assert.ok(captured.session.apiOrigins?.includes(portal.apiOrigin), 'Must record cross-origin API gateway origin');
+    assert.ok(captured.session.storageTokenKeys?.some((k) => k.includes('portal_access_token')));
+
+    // 3. Runtime capture automatically resolves BOTH unresolved dynamic-prefix paths (/resource-ql direct + /standalone-ql cascade)!
+    const ir = mergeCapabilities([...bundleRes.capabilities, ...captured.runtimeCandidates], {
+      baseUrl: portal.appOrigin,
+      apiBaseUrls: [...new Set([...bundleRes.baseUrls, portal.apiOrigin])],
+      unresolved: bundleRes.unresolved,
+      prefixHints: bundleRes.prefixHints,
+      staticAuthHints: bundleRes.staticAuthHints,
+      session: captured.session,
+      bundleHash: bundleRes.bundleHash,
+      chunkCount: bundleRes.chunkCount
+    });
+    assert.equal(ir.unresolved.length, 0, 'Runtime traffic must close unresolved dynamic-prefix paths via direct + cascade');
+    const standaloneCap = ir.capabilities.find((c) => c.pathTemplate === '/prod-gw/api/v1/standalone-ql');
+    assert.ok(standaloneCap, 'Sibling unresolved path /standalone-ql must cascade-resolve automatically');
+
+    // Execute cascade-resolved capability over pure HTTP against cross-origin API gateway!
+    const qlRes = await executeCapability({
+      ir,
+      capabilityId: standaloneCap.id,
+      args: { scope: 'billing', query: 'status=open' },
+      session: captured.session,
+      confirm: true
+    });
+    assert.equal(qlRes.ok, true);
+    assert.equal(qlRes.data.scope, 'billing');
+    assert.equal(qlRes.data.matched, 4);
+
+    // 4. Legacy application/x-www-form-urlencoded execution
+    const escalateCap = ir.capabilities.find((c) => c.pathTemplate === '/legacy/tickets/escalate');
+    const escRes = await executeCapability({
+      ir,
+      capabilityId: escalateCap.id,
+      args: { ticketId: 'TKT-801', level: 'P0' },
+      session: captured.session,
+      confirm: true
+    });
+    assert.equal(escRes.ok, true);
+    assert.equal(escRes.data.ticket.ticketId, 'TKT-801');
+    assert.equal(escRes.data.ticket.level, 'P0');
+    assert.equal(portal.escalatedTickets.length, 1);
+
+    // 5. Multipart/form-data file upload from disk
+    const attachFile = path.join(tmpDir, 'evidence.txt');
+    await fs.writeFile(attachFile, 'ATTACHMENT_HELLO_WORLD', 'utf8');
+    const uploadCap = ir.capabilities.find((c) => c.pathTemplate === '/api/v1/attachments/upload');
+    const upRes = await executeCapability({
+      ir,
+      capabilityId: uploadCap.id,
+      args: { ticketId: 'TKT-801', file: { filePath: attachFile, mimeType: 'text/plain' } },
+      session: captured.session,
+      confirm: true
+    });
+    assert.equal(upRes.ok, true);
+    assert.equal(upRes.data.uploaded, true);
+    assert.equal(upRes.data.filename, 'evidence.txt');
+    assert.equal(upRes.data.containsPayload, true);
+
+    // 6. Binary / CSV attachment export with safe metadata + disk save (no raw binary dump!)
+    const csvCap = ir.capabilities.find((c) => c.pathTemplate === '/api/v1/reports/compliance.csv');
+    const savedCsv = path.join(tmpDir, 'out.csv');
+    const csvRes = await executeCapability({
+      ir,
+      capabilityId: csvCap.id,
+      args: { __saveToPath: savedCsv },
+      session: captured.session
+    });
+    assert.equal(csvRes.ok, true);
+    assert.equal(csvRes.data.binary, true);
+    assert.equal(csvRes.data.filename, 'compliance-q3.csv');
+    assert.match(csvRes.data.textPreview, /TKT-801,alice,open/);
+    assert.equal(await fs.readFile(savedCsv, 'utf8'), 'ticketId,owner,status\nTKT-801,alice,open\nTKT-802,bob,closed\n');
+
+    // 7. Frontend-signed endpoint: pure-HTTP hits 403 x-sign -> auto-falls back to pooled Tier-2 page-fetch via window.__WEBGRAFT_REQUEST__!
+    const dispatchCap = ir.capabilities.find((c) => c.pathTemplate === '/api/v1/secure/dispatch');
+    assert.equal(dispatchCap.mode, 'pure-http');
+    const signedRes1 = await executeCapability({
+      ir,
+      capabilityId: dispatchCap.id,
+      args: { callee: '13800138000', templateId: 'TPL-9' },
+      session: captured.session,
+      confirm: true,
+      autoFallbackToPageFetch: true,
+      pageFetchPool: pool
+    });
+    assert.equal(signedRes1.ok, true, `Signed Tier-2 auto-fallback failed: ${JSON.stringify(signedRes1)}`);
+    assert.equal(signedRes1.healed?.type, 'TIER2_PAGE_FETCH_FALLBACK');
+    assert.equal(signedRes1.healed?.usedPageHook, true);
+    assert.equal(signedRes1.data.signed, true);
+    assert.equal(dispatchCap.mode, 'page-fetch', 'Successful Tier-2 fallback should promote capability mode');
+
+    // Second call reuses the warm pooled browser context without cold-launching Chrome!
+    const signedRes2 = await executeCapability({
+      ir,
+      capabilityId: dispatchCap.id,
+      args: { callee: '13900139000', templateId: 'TPL-10' },
+      session: captured.session,
+      confirm: true,
+      pageFetchPool: pool
+    });
+    assert.equal(signedRes2.ok, true);
+    assert.equal(portal.dispatches.length, 2);
+    assert.equal(pool.size(), 1);
+
+    // 8. Domain-agnostic BM25 intent routing + generic param extraction + compact LLM index fallback
+    const mDispatch = matchUserIntent(ir, '给 13800138000 发起一条外呼 templateId=TPL-9');
+    assert.equal(mDispatch.recommended?.capabilityId, dispatchCap.id);
+    assert.equal(mDispatch.recommended?.suggestedArgs?.callee, '13800138000');
+    assert.equal(mDispatch.recommended?.suggestedArgs?.templateId, 'TPL-9');
+
+    const mEscalate = matchUserIntent(ir, 'Escalate incident ticket TKT-801 level=P0');
+    assert.equal(mEscalate.recommended?.capabilityId, escalateCap.id);
+    assert.equal(mEscalate.recommended?.suggestedArgs?.ticketId, 'TKT-801');
+    assert.equal(mEscalate.recommended?.suggestedArgs?.level, 'P0');
+
+    const mObscure = matchUserIntent(ir, '把风控异常单推给外部引擎');
+    assert.ok(Array.isArray(mObscure.compactIndex) && mObscure.compactIndex.length === 1, 'Low-confidence/unknown phrasing must surface compactIndex for host LLM');
+    const compactIdx = buildCompactCapabilityIndex(ir);
+    assert.ok(Object.keys(compactIdx[0].domains).length >= 3);
+  } finally {
+    await pool.closeAll();
+    await portal.close();
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 });
 
 

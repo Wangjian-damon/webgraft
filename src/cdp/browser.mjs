@@ -283,22 +283,291 @@ export async function launchCdpBrowser(options = {}) {
   };
 }
 
+const BLOCKED_TELEMETRY_HOSTS =
+  /(^|\.)(google-analytics\.com|googletagmanager\.com|doubleclick\.net|sentry\.io|datadoghq\.com|segment\.io|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)$/i;
+
+const MULTI_PART_TLD_RE = /\.(?:co|com|org|net|gov|edu)\.[a-z]{2}$/i;
+
+function getRegistrableDomain(hostname = '') {
+  const host = String(hostname || '').toLowerCase().trim();
+  if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) return '';
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length < 2) return '';
+  if (MULTI_PART_TLD_RE.test(host) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return parts.slice(-2).join('.');
+}
+
+const AUTH_TRANSITION_PATH_RE =
+  /(^|\/|#\/)(login|signin|sign-in|sso|oauth|oauth2|authorize|auth\/callback|callback|cas\/login|mfa|2fa|otp|verify-code|captcha)(\/|$|\?|#)/i;
+
 /**
- * Tier 2 execution fallback: executes an authenticated fetch() INSIDE a real browser page context
- * (handles SameSite/HttpOnly/CORS/proxy quirks with ZERO DOM clicks).
+ * Determine whether a browser URL is still on an external IdP, SSO redirect chain,
+ * OAuth callback, MFA challenge, or login route — preventing premature auto-auth close.
  */
-export async function executePageFetchViaCdp({ origin, session, method, url, headers = {}, body = undefined }) {
-  const browser = await launchCdpBrowser();
+export function isAuthTransitionUrl(currentUrl, targetOrigin) {
+  const raw = String(currentUrl || '').trim();
+  if (!raw || raw === 'about:blank') return true;
+  let parsed;
   try {
+    parsed = new URL(raw);
+  } catch {
+    return true;
+  }
+  if (targetOrigin && parsed.origin !== targetOrigin) return true;
+  const pathAndHash = `${parsed.pathname}${parsed.hash || ''}`;
+  return AUTH_TRANSITION_PATH_RE.test(pathAndHash);
+}
+
+/**
+ * Decide whether a network request origin belongs to the target portal or its sibling API gateways
+ * (e.g. admin.corp.example -> api.corp.example or declared apiBaseUrls), excluding telemetry noise.
+ */
+export function isAllowedApiOrigin(candidateOrigin, pageOrigin, { allowedApiOrigins = [], allowCrossOrigin = false } = {}) {
+  if (!candidateOrigin) return false;
+  if (candidateOrigin === pageOrigin) return true;
+
+  let candHost = '';
+  let pageHost = '';
+  try {
+    candHost = new URL(candidateOrigin).hostname;
+    pageHost = new URL(pageOrigin).hostname;
+  } catch {
+    return false;
+  }
+
+  if (BLOCKED_TELEMETRY_HOSTS.test(candHost)) return false;
+  if (allowCrossOrigin) return true;
+  if ((allowedApiOrigins || []).includes(candidateOrigin)) return true;
+
+  const candRoot = getRegistrableDomain(candHost);
+  const pageRoot = getRegistrableDomain(pageHost);
+  if (candRoot && pageRoot && candRoot === pageRoot) return true;
+
+  return false;
+}
+
+const COMMON_STORAGE_TOKEN_KEY_RE =
+  /(^|[_.-])(token|access[-_]?token|auth[-_]?token|jwt|id[-_]?token|satoken|admin[-_]?token|authorization|bearer)($|[_.-])/i;
+const JWT_LIKE_RE = /^eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}$/;
+
+function unwrapPossibleTokenValue(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length < 8) return '';
+  if (JWT_LIKE_RE.test(trimmed)) return trimmed;
+  if (/^Bearer\s+\S{8,}$/i.test(trimmed)) return trimmed.replace(/^Bearer\s+/i, '').trim();
+
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return unwrapPossibleTokenValue(parsed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const k of ['accessToken', 'access_token', 'token', 'jwt', 'authToken', 'auth_token', 'id_token', 'value']) {
+          if (typeof parsed[k] === 'string' && parsed[k].trim().length >= 8) {
+            return parsed[k].trim().replace(/^Bearer\s+/i, '');
+          }
+        }
+        if (parsed.user && typeof parsed.user === 'object') {
+          for (const k of ['accessToken', 'access_token', 'token']) {
+            if (typeof parsed.user[k] === 'string' && parsed.user[k].trim().length >= 8) {
+              return parsed.user[k].trim().replace(/^Bearer\s+/i, '');
+            }
+          }
+        }
+      }
+    } catch {
+      // not valid JSON
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Extract auth tokens safely from browser localStorage / sessionStorage entries.
+ * Recognizes standard token keys, staticAuthHints.detectedTokenKeys, JWTs, and Pinia/Vuex JSON stores.
+ */
+export function extractStorageTokens(entries = [], customTokenKeys = []) {
+  const customLower = new Set((customTokenKeys || []).map((k) => String(k || '').toLowerCase()).filter(Boolean));
+  let bearerToken = '';
+  const extraTokens = {};
+  const tokenKeys = [];
+
+  for (const item of entries || []) {
+    const key = String(item?.key || '').trim();
+    const rawVal = typeof item?.value === 'string' ? item.value : '';
+    if (!key || !rawVal) continue;
+
+    const lowerKey = key.toLowerCase();
+    const matchesKey = customLower.has(lowerKey) || COMMON_STORAGE_TOKEN_KEY_RE.test(key);
+    const val = unwrapPossibleTokenValue(rawVal);
+    if (!val || val.length < 8) continue;
+
+    if (!matchesKey && !JWT_LIKE_RE.test(val)) continue;
+    // Ignore obvious non-token JSON dumps that weren't unwrapped
+    if (val.startsWith('{') || val.startsWith('[') || /\s/.test(val)) continue;
+
+    tokenKeys.push(`${item.storage || 'localStorage'}:${key}`);
+    extraTokens[key] = val;
+    if (!bearerToken && (JWT_LIKE_RE.test(val) || /access[-_]?token|bearer|jwt|authorization|token/i.test(key))) {
+      bearerToken = val;
+    }
+  }
+
+  return {
+    bearerToken,
+    extraTokens,
+    tokenKeys: [...new Set(tokenKeys)]
+  };
+}
+
+async function readBrowserStorageEntries(browser) {
+  try {
+    const entries = await browser.evaluate(`(() => {
+      const out = [];
+      for (const [name, store] of [['localStorage', window.localStorage], ['sessionStorage', window.sessionStorage]]) {
+        try {
+          if (!store) continue;
+          for (let i = 0; i < Math.min(store.length, 80); i++) {
+            const k = store.key(i);
+            if (!k) continue;
+            const v = store.getItem(k);
+            if (typeof v === 'string' && v.length <= 8192) {
+              out.push({ storage: name, key: k, value: v });
+            }
+          }
+        } catch {}
+      }
+      return out;
+    })()`);
+    return Array.isArray(entries) ? entries : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Reusable pooled CDP browser page context for Tier-2 page-fetch execution.
+ * Avoids cold-launching Chrome per call while auto-reclaiming idle browsers after TTL.
+ */
+export function createPageFetchPool({ idleTtlMs = 45000 } = {}) {
+  const pool = new Map(); // origin -> { browser, timer, cookieSig, busyPromise }
+
+  async function releaseOrigin(origin) {
+    const entry = pool.get(origin);
+    if (!entry) return;
+    pool.delete(origin);
+    if (entry.timer) clearTimeout(entry.timer);
+    await entry.browser.close().catch(() => {});
+  }
+
+  function touchTimer(origin, entry) {
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      releaseOrigin(origin).catch(() => {});
+    }, idleTtlMs);
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+  }
+
+  async function acquire(origin, session) {
+    const cookieSig = (session?.cookies || []).map((c) => `${c.name}=${c.value}`).sort().join(';');
+    let entry = pool.get(origin);
+    if (entry && entry.cookieSig === cookieSig) {
+      touchTimer(origin, entry);
+      return { browser: entry.browser, reused: true };
+    }
+    if (entry) {
+      await releaseOrigin(origin);
+    }
+    const browser = await launchCdpBrowser();
     if (session?.cookies?.length) {
       await browser.setCookies(session.cookies, origin);
     }
     await browser.navigate(origin);
+    entry = { browser, cookieSig, timer: null };
+    pool.set(origin, entry);
+    touchTimer(origin, entry);
+    return { browser, reused: false };
+  }
+
+  async function closeAll() {
+    const origins = [...pool.keys()];
+    for (const o of origins) {
+      await releaseOrigin(o);
+    }
+  }
+
+  return {
+    acquire,
+    closeAll,
+    size: () => pool.size
+  };
+}
+
+/**
+ * Tier 2 execution fallback: executes an authenticated fetch() (or page-exposed client hook)
+ * INSIDE a real browser page context (handles SameSite/HttpOnly/CORS/proxy/frontend-signing quirks
+ * with ZERO DOM clicks). Supports pooled browser reuse when `pool` is passed.
+ */
+export async function executePageFetchViaCdp({
+  origin,
+  session,
+  method,
+  url,
+  headers = {},
+  body = undefined,
+  pool = null,
+  pageClientHook = ''
+}) {
+  const managed = pool ? await pool.acquire(origin, session) : { browser: await launchCdpBrowser(), reused: false };
+  const browser = managed.browser;
+  try {
+    if (!pool) {
+      if (session?.cookies?.length) {
+        await browser.setCookies(session.cookies, origin);
+      }
+      await browser.navigate(origin);
+    }
     const safeHeaders = { ...headers };
     delete safeHeaders.cookie; // browser sends its own HttpOnly cookies via credentials: 'include'
-    const payload = JSON.stringify({ url, method, headers: safeHeaders, body });
+    const payload = JSON.stringify({ url, method, headers: safeHeaders, body, pageClientHook: pageClientHook || '' });
     const result = await browser.evaluate(`(async () => {
       const cfg = ${payload};
+      const hookName = cfg.pageClientHook || '__WEBGRAFT_REQUEST__';
+      const pageHook =
+        (typeof window[hookName] === 'function' && window[hookName]) ||
+        (window.__axios && typeof window.__axios.request === 'function'
+          ? (req) => window.__axios.request({ url: req.url, method: req.method, headers: req.headers, data: req.body ? JSON.parse(req.body) : undefined })
+          : null);
+      if (pageHook) {
+        try {
+          const hooked = await pageHook({ url: cfg.url, method: cfg.method, headers: cfg.headers, body: cfg.body });
+          if (hooked && typeof hooked === 'object' && 'status' in hooked) {
+            return {
+              status: Number(hooked.status || 200),
+              contentType: String(hooked.contentType || 'application/json'),
+              text: typeof hooked.data === 'string' ? hooked.data : JSON.stringify(hooked.data ?? hooked),
+              usedPageHook: true
+            };
+          }
+          return {
+            status: 200,
+            contentType: 'application/json',
+            text: typeof hooked === 'string' ? hooked : JSON.stringify(hooked),
+            usedPageHook: true
+          };
+        } catch (err) {
+          if (err?.response?.status) {
+            return {
+              status: Number(err.response.status),
+              contentType: 'application/json',
+              text: typeof err.response.data === 'string' ? err.response.data : JSON.stringify(err.response.data || {}),
+              usedPageHook: true
+            };
+          }
+        }
+      }
       const res = await fetch(cfg.url, {
         method: cfg.method,
         credentials: 'include',
@@ -306,7 +575,12 @@ export async function executePageFetchViaCdp({ origin, session, method, url, hea
         body: cfg.body
       });
       const text = await res.text();
-      return { status: res.status, text };
+      return {
+        status: res.status,
+        contentType: res.headers.get('content-type') || '',
+        text,
+        usedPageHook: false
+      };
     })()`);
     let data = result.text;
     try {
@@ -314,9 +588,17 @@ export async function executePageFetchViaCdp({ origin, session, method, url, hea
     } catch {
       // keep raw text
     }
-    return { status: result.status, data };
+    return {
+      status: result.status,
+      contentType: result.contentType || '',
+      data,
+      poolReused: managed.reused,
+      usedPageHook: Boolean(result.usedPageHook)
+    };
   } finally {
-    await browser.close();
+    if (!pool) {
+      await browser.close();
+    }
   }
 }
 
@@ -335,12 +617,33 @@ const AUTH_COOKIE_HINT = /(sid|session|sess|token|auth|jwt|sso|login|access)/i;
 const EXTRA_AUTH_HEADER_RE = /^(x-token|x-access-token|access-token|x-auth-token|token|satoken|x-tenant-id)$/i;
 
 /**
- * Poll the open Chrome window until a new auth cookie, Bearer header, or CSRF token appears —
- * enabling zero-terminal-friction login directly from inside an AI Agent chat!
+ * Poll the open Chrome window until authentication stabilizes on the target portal origin:
+ * - Never closes prematurely while the browser is on an external IdP, SSO hop, OAuth callback, or MFA route!
+ * - Detects new auth cookies, runtime auth headers, AND localStorage/sessionStorage tokens.
  */
-async function waitForAutoAuth({ browser, origin, requests, initialCookieSig, timeoutMs = 90000, pollMs = 300 }) {
+async function waitForAutoAuth({
+  browser,
+  origin,
+  requests,
+  initialCookieSig,
+  initialStorageSig = '',
+  customTokenKeys = [],
+  timeoutMs = 90000,
+  pollMs = 300,
+  settleMs = 450
+}) {
   const deadline = Date.now() + timeoutMs;
+  let sawAuthTransition = false;
+
   while (Date.now() < deadline) {
+    const currentUrl = await browser.evaluate('window.location.href').catch(() => '');
+    const inAuthTransition = isAuthTransitionUrl(currentUrl, origin);
+    if (inAuthTransition) {
+      sawAuthTransition = true;
+      await new Promise((r) => setTimeout(r, pollMs));
+      continue;
+    }
+
     const cookies = await browser.getCookies([origin]).catch(() => []);
     const currentSig = cookies.map((c) => `${c.name}=${c.value}`).sort().join(';');
     const hasNewAuthCookie =
@@ -349,6 +652,7 @@ async function waitForAutoAuth({ browser, origin, requests, initialCookieSig, ti
 
     let hasRuntimeAuthHeader = false;
     for (const item of requests.values()) {
+      if (item.status && (item.status === 401 || item.status === 403)) continue;
       for (const [hk, hv] of Object.entries(item.headers || {})) {
         if ((/^(authorization|x-csrf-token|x-xsrf-token)$/i.test(hk) || EXTRA_AUTH_HEADER_RE.test(hk)) && hv) {
           hasRuntimeAuthHeader = true;
@@ -358,8 +662,22 @@ async function waitForAutoAuth({ browser, origin, requests, initialCookieSig, ti
       if (hasRuntimeAuthHeader) break;
     }
 
-    if (hasNewAuthCookie || hasRuntimeAuthHeader) {
-      await new Promise((r) => setTimeout(r, 350)); // brief settle to capture follow-up init requests
+    const storageEntries = await readBrowserStorageEntries(browser);
+    const storageTokens = extractStorageTokens(storageEntries, customTokenKeys);
+    const currentStorageSig = Object.entries(storageTokens.extraTokens)
+      .map(([k, v]) => `${k}=${v}`)
+      .sort()
+      .join(';');
+    const hasNewStorageToken = Boolean(currentStorageSig && currentStorageSig !== initialStorageSig);
+
+    if (hasNewAuthCookie || hasRuntimeAuthHeader || hasNewStorageToken || (sawAuthTransition && cookies.length > 0)) {
+      await new Promise((r) => setTimeout(r, settleMs));
+      // Re-verify the page didn't immediately redirect back to IdP/login during settle
+      const settledUrl = await browser.evaluate('window.location.href').catch(() => '');
+      if (isAuthTransitionUrl(settledUrl, origin)) {
+        sawAuthTransition = true;
+        continue;
+      }
       return true;
     }
     await new Promise((r) => setTimeout(r, pollMs));
@@ -367,15 +685,95 @@ async function waitForAutoAuth({ browser, origin, requests, initialCookieSig, ti
   return false;
 }
 
+function parseRuntimePostBody(postData, rawContentType = '') {
+  const ct = String(rawContentType || '').toLowerCase();
+  const bodyParams = {};
+  let operationName = '';
+  let graphqlType = '';
+  let graphqlQuery = '';
+  let detectedContentType = '';
+
+  if (!postData) {
+    if (ct.includes('multipart/form-data')) detectedContentType = 'multipart/form-data';
+    else if (ct.includes('application/x-www-form-urlencoded')) detectedContentType = 'application/x-www-form-urlencoded';
+    return { bodyParams, operationName, graphqlType, graphqlQuery, contentType: detectedContentType };
+  }
+
+  if (ct.includes('multipart/form-data') || /Content-Disposition:\s*form-data/i.test(postData)) {
+    detectedContentType = 'multipart/form-data';
+    for (const m of postData.matchAll(/Content-Disposition:\s*form-data;\s*name="([^"]+)"(?:;\s*filename="([^"]+)")?/gi)) {
+      const fieldName = m[1];
+      const isFile = Boolean(m[2]);
+      bodyParams[fieldName] = { type: isFile ? 'file' : 'string', required: false };
+    }
+    return { bodyParams, operationName, graphqlType, graphqlQuery, contentType: detectedContentType };
+  }
+
+  if (ct.includes('application/x-www-form-urlencoded') || (!postData.trim().startsWith('{') && /^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$/.test(postData.trim()))) {
+    detectedContentType = 'application/x-www-form-urlencoded';
+    try {
+      const sp = new URLSearchParams(postData);
+      for (const [k, v] of sp.entries()) {
+        bodyParams[k] = { type: 'string', required: false, example: v };
+      }
+    } catch {
+      // ignore malformed
+    }
+    return { bodyParams, operationName, graphqlType, graphqlQuery, contentType: detectedContentType };
+  }
+
+  try {
+    const bodyObj = JSON.parse(postData);
+    detectedContentType = 'application/json';
+    if (bodyObj && typeof bodyObj === 'object' && !Array.isArray(bodyObj)) {
+      if (bodyObj.operationName || bodyObj.query) {
+        operationName = String(bodyObj.operationName || '');
+        graphqlQuery = String(bodyObj.query || '');
+        graphqlType = /^\s*mutation\b/i.test(graphqlQuery) ? 'mutation' : 'query';
+        if (bodyObj.variables && typeof bodyObj.variables === 'object') {
+          for (const [vk, vv] of Object.entries(bodyObj.variables)) {
+            bodyParams[vk] = { type: typeof vv, required: false, example: vv };
+          }
+        }
+      } else {
+        for (const [bk, bv] of Object.entries(bodyObj)) {
+          bodyParams[bk] = { type: typeof bv, required: false, example: bv };
+        }
+      }
+    }
+  } catch {
+    // non-JSON
+  }
+
+  return { bodyParams, operationName, graphqlType, graphqlQuery, contentType: detectedContentType };
+}
+
 /**
- * Capture live XHR/Fetch network traffic + authenticated session cookies/CSRF via CDP.
+ * Capture live XHR/Fetch network traffic + authenticated session cookies/CSRF/storage tokens via CDP.
  * Supports:
  * - Headless scripted capture (default)
- * - Interactive headed login (--headed: user logs in via SSO/MFA/QR, then presses Enter)
+ * - Interactive headed login (--headed: handles multi-hop SSO/OAuth/MFA without premature close)
  * - Attach to existing logged-in Chrome (--attachPort 9222)
+ * - Cross-origin sibling API gateways (admin.corp.com -> api.corp.com + declared apiBaseUrls)
  */
 export async function captureSessionViaCdp(targetUrl, options = {}) {
   const origin = new URL(targetUrl).origin;
+  const allowedApiOrigins = [
+    ...new Set(
+      (options.apiBaseUrls || [])
+        .map((u) => {
+          try {
+            return /^https?:\/\//i.test(String(u)) ? new URL(String(u)).origin : '';
+          } catch {
+            return '';
+          }
+        })
+        .filter(Boolean)
+    )
+  ];
+  const customTokenKeys = Array.isArray(options.tokenKeys) ? options.tokenKeys : [];
+  const staticAuthHeaders = Array.isArray(options.staticAuthHeaders) ? options.staticAuthHeaders : [];
+
   const browser = options.attachPort
     ? await attachCdpBrowser({ port: Number(options.attachPort), targetUrlMatch: origin })
     : await launchCdpBrowser({ headed: Boolean(options.headed), executablePath: options.executablePath });
@@ -426,10 +824,15 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
 
     const initialCookies = await browser.getCookies([origin]).catch(() => []);
     const initialCookieSig = initialCookies.map((c) => `${c.name}=${c.value}`).sort().join(';');
+    const initialStorageEntries = await readBrowserStorageEntries(browser);
+    const initialStorageTokens = extractStorageTokens(initialStorageEntries, customTokenKeys);
+    const initialStorageSig = Object.entries(initialStorageTokens.extraTokens)
+      .map(([k, v]) => `${k}=${v}`)
+      .sort()
+      .join(';');
 
     if (typeof options.interact === 'function') {
       if (options.autoDetectAuth) {
-        // Run interaction concurrently with auto-auth detector (lets tests verify auto-detection cleanly!)
         await Promise.all([
           options.interact(browser),
           waitForAutoAuth({
@@ -437,7 +840,10 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
             origin,
             requests,
             initialCookieSig,
-            timeoutMs: options.waitMs ?? 15000
+            initialStorageSig,
+            customTokenKeys,
+            timeoutMs: options.waitMs ?? 15000,
+            settleMs: options.settleMs ?? 400
           })
         ]);
       } else {
@@ -449,7 +855,10 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         origin,
         requests,
         initialCookieSig,
-        timeoutMs: options.waitMs ?? 90000
+        initialStorageSig,
+        customTokenKeys,
+        timeoutMs: options.waitMs ?? 90000,
+        settleMs: options.settleMs ?? 450
       });
     } else if (options.headed) {
       if (process.stdin.isTTY) {
@@ -464,8 +873,22 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     await new Promise((r) => setTimeout(r, options.settleMs ?? 300));
     await Promise.allSettled(pendingBodyFetches);
 
-    const cookies = await browser.getCookies([origin]);
     const traffic = [...requests.values()];
+    const observedApiOrigins = new Set([origin, ...allowedApiOrigins]);
+    for (const item of traffic) {
+      try {
+        const u = new URL(item.url);
+        if (isAllowedApiOrigin(u.origin, origin, { allowedApiOrigins, allowCrossOrigin: Boolean(options.allowCrossOrigin) })) {
+          observedApiOrigins.add(u.origin);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const cookies = await browser.getCookies([...observedApiOrigins]).catch(() => browser.getCookies([origin]));
+    const finalStorageEntries = await readBrowserStorageEntries(browser);
+    const storageTokens = extractStorageTokens(finalStorageEntries, customTokenKeys);
 
     let csrfHeaderName = '';
     let csrfToken = '';
@@ -481,10 +904,14 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       } catch {
         continue;
       }
-      if (!options.allowCrossOrigin && parsedUrl.origin !== origin) continue;
+      if (!isAllowedApiOrigin(parsedUrl.origin, origin, { allowedApiOrigins, allowCrossOrigin: Boolean(options.allowCrossOrigin) })) {
+        continue;
+      }
 
+      let rawContentType = '';
       for (const [hk, hv] of Object.entries(item.headers || {})) {
         const lower = hk.toLowerCase();
+        if (lower === 'content-type' && hv) rawContentType = String(hv);
         if ((lower === 'x-csrf-token' || lower === 'x-xsrf-token') && hv) {
           csrfHeaderName = lower;
           csrfToken = String(hv);
@@ -522,33 +949,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         queryParams[k] = { type: 'string', required: false, example: v };
       }
 
-      let bodyParams = {};
-      let operationName = '';
-      let graphqlType = '';
-      let graphqlQuery = '';
-      if (item.postData) {
-        try {
-          const bodyObj = JSON.parse(item.postData);
-          if (bodyObj && typeof bodyObj === 'object' && !Array.isArray(bodyObj)) {
-            if (bodyObj.operationName || bodyObj.query) {
-              operationName = String(bodyObj.operationName || '');
-              graphqlQuery = String(bodyObj.query || '');
-              graphqlType = /^\s*mutation\b/i.test(graphqlQuery) ? 'mutation' : 'query';
-              if (bodyObj.variables && typeof bodyObj.variables === 'object') {
-                for (const [vk, vv] of Object.entries(bodyObj.variables)) {
-                  bodyParams[vk] = { type: typeof vv, required: false, example: vv };
-                }
-              }
-            } else {
-              for (const [bk, bv] of Object.entries(bodyObj)) {
-                bodyParams[bk] = { type: typeof bv, required: false, example: bv };
-              }
-            }
-          }
-        } catch {
-          // ignore non-JSON body
-        }
-      }
+      const parsedBody = parseRuntimePostBody(item.postData, rawContentType);
 
       const hasCsrfHeader = Object.keys(item.headers || {}).some((h) =>
         /^(x-csrf-token|x-xsrf-token)$/i.test(h)
@@ -557,11 +958,13 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       runtimeCandidates.push({
         method: item.method,
         url: parsedUrl.pathname,
-        operationName,
-        graphqlType,
-        graphqlQuery,
+        origin: parsedUrl.origin !== origin ? parsedUrl.origin : undefined,
+        contentType: parsedBody.contentType || undefined,
+        operationName: parsedBody.operationName,
+        graphqlType: parsedBody.graphqlType,
+        graphqlQuery: parsedBody.graphqlQuery,
         queryParams,
-        bodyParams,
+        bodyParams: parsedBody.bodyParams,
         requiresCsrf: hasCsrfHeader,
         evidence: ['runtime'],
         sampleResponse:
@@ -571,12 +974,25 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       });
     }
 
+    // Fallback to browser localStorage/sessionStorage tokens when XHR headers didn't expose them yet
+    if (!bearerToken && storageTokens.bearerToken) {
+      const customHeaderHint = staticAuthHeaders.find((h) => EXTRA_AUTH_HEADER_RE.test(String(h || '')));
+      if (customHeaderHint && !extraHeaders[customHeaderHint.toLowerCase()]) {
+        extraHeaders[customHeaderHint.toLowerCase()] = storageTokens.bearerToken;
+      } else {
+        bearerToken = storageTokens.bearerToken;
+      }
+    }
+
+    const extraApiOrigins = [...observedApiOrigins].filter((o) => o !== origin);
     const session = {
       origin,
+      apiOrigins: extraApiOrigins.length > 0 ? extraApiOrigins : undefined,
       cookies: cookies.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path })),
       csrfHeaderName: csrfHeaderName || 'x-csrf-token',
       csrfToken,
       bearerToken,
+      storageTokenKeys: storageTokens.tokenKeys.length > 0 ? storageTokens.tokenKeys : undefined,
       extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
       principal: principal || undefined,
       updatedAt: new Date().toISOString()

@@ -1,0 +1,56 @@
+# WebGraft Live Production Field Validation Report (7 Public Portals)
+
+> **Date**: 2026-12-01  
+> **Mode**: Cold static bundle compilation (`node scripts/blind-test.mjs`, zero backend source code, zero manual UI clicking, zero hardcoded site adapters)  
+> **Scope of "0 Endpoint False Positives"**: Refers strictly to separating real business API endpoints from vendor libraries, router objects, and static assets. Cold heuristic `safety` tiers remain advisory until authenticated session capture + read-only verification.
+
+---
+
+## Summary Scorecard (7 Live Production Web Portals)
+
+| # | Live Production Target | Bundler / Stack | Chunks Scanned | Resolved APIs | Unresolved Dynamic-Prefix | Safety Conflicts Caught | Endpoint False Positives | Elapsed |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| 1 | `https://preview.pro.ant.design/` | Webpack 5 + Umi + React | 36 (38 vendor skipped) | **25** | 0 | 0 | **0** | 6.2s |
+| 2 | `https://panjiachen.github.io/vue-element-admin/` | Webpack 4 + Vue CLI (inline map) | 76 (3 vendor skipped) | **14** | 0 | 0 | **0** | 7.4s |
+| 3 | `https://www.vben.pro/` | Vite 6 + Rolldown + Vue 3 | 100 (10 vendor skipped) | **41** | 0 | 0 | **0** | 4.2s |
+| 4 | `https://app.cal.com/auth/login` | Next.js App Router | 63 | **6** | 3 | 0 | **0** | 5.7s |
+| 5 | `https://vue.ruoyi.vip/` | Spring Boot + Vite + Vue 3 (RuoYi) | 68 (2 vendor skipped) | **123** | 0 | **2*** | **0** | 3.1s |
+| 6 | `https://demo.gin-vue-admin.com/` | Go Gin + Vite + Vue 3 (GVA) | 100 | **149** | 0 | **2** | **0** | 4.4s |
+| 7 | `https://pro.arco.design/` | ByteDance Arco Design Pro | 3 | **1** | 5 | 0 | **0** | 1.9s |
+| **Total** | **7 Heterogeneous Production Stacks** | Webpack 4/5, Vite 6/Rolldown, Next.js | **446 chunks** | **359** | **8** | **4** | **0** | **1.9s–7.4s** |
+
+*\*Including `GET /monitor/logininfor/unlock/:param0` caught during this field validation run and added to fail-closed `GET_CONFLICT_WRITE_VERBS` in v0.3.0.*
+
+---
+
+## Honest Engineering Findings (What Worked vs Real Friction Found)
+
+### What Worked Cleanly Out of the Box
+1. **Large Enterprise Admin Portals (100+ endpoints)**: Both **RuoYi** (123 endpoints in 3.1s) and **Gin-Vue-Admin** (149 endpoints in 4.4s) compiled cleanly across lazy-loaded modules with zero vendor noise, automatically extracting static auth hints (`authorization`, `x-token`) and gateway prefixes (`/prod-api`, `/api`).
+2. **Honest Dynamic-Prefix Accounting**: On both **Cal.com** (`/:origin/v1/credits`, `/:origin/v1/generation`, `/:origin/v1/report`) and **Arco Design Pro** (`/:Oo/admin/api/notice/list`, `/:domain/v1/user/webid/:param0/update`), WebGraft refused to hallucinate missing prefixes and surfaced all 8 paths cleanly in `ir.unresolved` — ready for automatic runtime closure (`runtime-direct` + `runtime-prefix-cascade`) once a session is captured.
+3. **Fail-Closed Safety Conflict Detection**: Real portals genuinely ship mutating `GET` endpoints (e.g. RuoYi's `GET /monitor/logininfor/unlock/:id` and GVA's mutating `GET` actions). Field validation directly exposed `unlock`/`lock`/`clean`/`clear`, which are now enforced fail-closed in `src/ir/schema.mjs`.
+
+### Real-World Friction & How v0.3.0 Addresses It
+1. **Cross-Chunk `baseURL` Split (`vue-element-admin`, `RuoYi`, `Gin-Vue-Admin`)**:
+   - *Observation*: When `axios.create({ baseURL: '/prod-api' })` lives in `request.js` while business modules live in separate lazy chunks, WebGraft records `/prod-api` in `target.apiBaseUrls` but keeps lazy-chunk paths un-prefixed during cold static scans to avoid corrupting multi-gateway endpoints (such as `/qiniu/upload/token`).
+   - *v0.3.0 Mitigation*: Live runtime capture (`webgraft connect --headed` / `--attach 9222`) reconciles concrete prefixes and cascades learned gateway prefixes across unresolved paths automatically.
+2. **Low Static Body Schema Completeness on Minified Wrappers**:
+   - *Observation*: Minified JS wrappers (`request({ url, method: 'post', data })`) frequently pass opaque `data` identifiers from UI form state, leaving `schemaCompleteness: "none"` in cold static scans (e.g. 143/149 on Gin-Vue-Admin, 71/123 on RuoYi).
+   - *v0.3.0 Mitigation*: Gate 1 emits explicit `MISSING_BODY_SCHEMA` warnings propagated into Gate 2 approval modals/tickets, while optional `--repo` / `--openapi` fusion and runtime CDP capture upgrade schema completeness automatically.
+3. **Non-JSON Enterprise Payloads & Frontend Signing**:
+   - *v0.3.0 Mitigation*: Added first-class `application/x-www-form-urlencoded`, `multipart/form-data` file uploads, safe binary/CSV attachment handling, multi-hop SSO/MFA + `localStorage` JWT capture, and automatic pooled Tier-2 `page-fetch` fallback (verified end-to-end against `fixtures/heterogeneous-portal/server.mjs`).
+
+---
+
+## Reproducing This Report
+
+```bash
+node scripts/blind-test.mjs \
+  https://preview.pro.ant.design/ \
+  https://panjiachen.github.io/vue-element-admin/ \
+  https://www.vben.pro/ \
+  https://app.cal.com/auth/login \
+  https://vue.ruoyi.vip/ \
+  https://demo.gin-vue-admin.com/ \
+  https://pro.arco.design/
+```

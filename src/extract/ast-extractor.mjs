@@ -558,7 +558,15 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     if (s.length < 2 || s.length > 260) return false;
     if (IGNORED_EXTERNAL_HOSTS.test(s)) return false;
     if (/^https?:\/\//i.test(s)) {
-      return /\/(api|graphql|gql|trpc|rpc|rest|gateway|v\d+|auth|admin|system|orders?|users?|customers?|inventory)\b/i.test(s);
+      const noQs = s.split('?')[0];
+      if (STATIC_ASSET_EXT_RE.test(noQs)) return false;
+      const pathOnly = noQs.replace(/^https?:\/\/[^/]+/i, '');
+      if (!pathOnly || pathOnly === '/') return false;
+      if (/\/(api|graphql|gql|trpc|rpc|rest|gateway|v\d+|auth|admin|system|orders?|users?|customers?|inventory)\b/i.test(pathOnly)) {
+        return true;
+      }
+      const segs = pathOnly.split('/').filter(Boolean);
+      return segs.length >= 2 && /^\/[a-zA-Z0-9_.:/-]+$/.test(pathOnly) && /[a-zA-Z]/.test(pathOnly);
     }
     if (!s.startsWith('/')) return false;
     if (STATIC_ASSET_EXT_RE.test(s.split('?')[0])) return false;
@@ -901,6 +909,15 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     return null;
   }
 
+  function splitOriginAndPath(prefixStr) {
+    const raw = String(prefixStr || '').trim();
+    const m = raw.match(/^(https?:\/\/[^/]+)(\/.*)?$/i);
+    if (m) {
+      return { origin: m[1], pathPart: m[2] || '' };
+    }
+    return { origin: '', pathPart: raw };
+  }
+
   function extractPrefixFromWrapperUrlExpr(rawNode, paramNames, localVarExprs) {
     const node = unwrapExpr(rawNode);
     if (!node) return null;
@@ -927,11 +944,18 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         for (let i = 0; i < refIdx; i++) {
           const ev = evalStringExprDetailed(parts[i], 0, { n: 0 }, paramNames, false);
           if (!ev) return null;
-          if (i === 0 && (ev.leadingDynamic || ev.value.includes(':'))) dynamic = true;
-          if (ev.value.includes(':')) dynamic = true;
+          const partPath = ev.value.replace(/^https?:\/\/[^/]+/i, '');
+          if (i === 0 && (ev.leadingDynamic || partPath.includes(':'))) dynamic = true;
+          if (partPath.includes(':')) dynamic = true;
           acc += ev.value;
         }
-        if (acc && acc !== '/') return { prefix: acc, dynamic, paramKey: ref.key };
+        if (acc && acc !== '/') {
+          const { origin, pathPart } = splitOriginAndPath(acc);
+          if (origin && pathPart && dynamic) {
+            return { prefix: pathPart, origin, dynamic: true, paramKey: ref.key };
+          }
+          return { prefix: acc, origin: origin || undefined, dynamic, paramKey: ref.key };
+        }
       }
     }
     if (node.type === 'TemplateLiteral' && node.expressions?.length > 0) {
@@ -945,11 +969,18 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           if (i < refIdx) {
             const ev = evalStringExprDetailed(node.expressions[i], 0, { n: 0 }, paramNames, false);
             if (!ev) return null;
-            if (ev.leadingDynamic || ev.value.includes(':')) dynamic = true;
+            const partPath = ev.value.replace(/^https?:\/\/[^/]+/i, '');
+            if (ev.leadingDynamic || partPath.includes(':')) dynamic = true;
             acc += ev.value;
           }
         }
-        if (acc && acc !== '/') return { prefix: acc, dynamic, paramKey: ref.key };
+        if (acc && acc !== '/') {
+          const { origin, pathPart } = splitOriginAndPath(acc);
+          if (origin && pathPart && dynamic) {
+            return { prefix: pathPart, origin, dynamic: true, paramKey: ref.key };
+          }
+          return { prefix: acc, origin: origin || undefined, dynamic, paramKey: ref.key };
+        }
       }
     }
     return null;
@@ -1036,6 +1067,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         if (validStatic || validDynamic) {
           detected = {
             prefix: candidatePrefix.prefix,
+            origin: candidatePrefix.origin || undefined,
             dynamic: candidatePrefix.dynamic,
             paramKey: candidatePrefix.paramKey || null,
             defaultMethod
@@ -1120,6 +1152,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     if (fnBindingsCache.has(fnNode)) return fnBindingsCache.get(fnNode);
 
     const localObjects = new Map();
+    const localContentTypes = new Map();
     const paramFields = new Map();
     const paramIndexByName = new Map();
 
@@ -1166,9 +1199,11 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         } else if (init?.type === 'NewExpression' && init.callee?.type === 'Identifier') {
           if (init.callee.name === 'FormData') {
             localObjects.set(varName, {});
+            localContentTypes.set(varName, 'multipart/form-data');
           } else if (init.callee.name === 'URLSearchParams') {
             const a0 = unwrapExpr(init.arguments?.[0]);
             localObjects.set(varName, a0?.type === 'ObjectExpression' ? extractObjectFields(a0, localObjects, fnSchemas) : {});
+            localContentTypes.set(varName, 'application/x-www-form-urlencoded');
           }
         }
       }
@@ -1242,14 +1277,28 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     });
 
-    const result = { localObjects, paramFields, paramIndexByName };
+    const result = { localObjects, localContentTypes, paramFields, paramIndexByName };
     fnBindingsCache.set(fnNode, result);
     return result;
   }
 
+  function extractContentTypeFromHeadersNode(headersNode) {
+    const obj = unwrapExpr(headersNode);
+    if (!obj || obj.type !== 'ObjectExpression') return '';
+    for (const prop of obj.properties || []) {
+      if (prop.type !== 'Property') continue;
+      const k = getPropertyKeyName(prop.key);
+      if (k && k.toLowerCase() === 'content-type') {
+        const val = getStaticString(prop.value);
+        if (val) return val.split(';')[0].trim().toLowerCase();
+      }
+    }
+    return '';
+  }
+
   function extractFromPayloadNode(rawPayloadNode, fnSchemas, bindings, fnName = '') {
     const payloadNode = unwrapExpr(rawPayloadNode);
-    if (!payloadNode) return { fields: {}, graphql: null, schemaSources: [] };
+    if (!payloadNode) return { fields: {}, graphql: null, schemaSources: [], contentType: '' };
 
     // Unwrap JSON.stringify(arg)
     if (
@@ -1259,7 +1308,20 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       payloadNode.callee.property?.name === 'stringify' &&
       payloadNode.arguments?.[0]
     ) {
-      return extractFromPayloadNode(payloadNode.arguments[0], fnSchemas, bindings, fnName);
+      const sub = extractFromPayloadNode(payloadNode.arguments[0], fnSchemas, bindings, fnName);
+      return { ...sub, contentType: sub.contentType || 'application/json' };
+    }
+
+    // Unwrap qs.stringify(arg) / querystring.stringify(arg)
+    if (
+      payloadNode.type === 'CallExpression' &&
+      payloadNode.callee?.type === 'MemberExpression' &&
+      /^(qs|querystring|Qs)$/i.test(payloadNode.callee.object?.name || '') &&
+      getPropertyKeyName(payloadNode.callee.property) === 'stringify' &&
+      payloadNode.arguments?.[0]
+    ) {
+      const sub = extractFromPayloadNode(payloadNode.arguments[0], fnSchemas, bindings, fnName);
+      return { ...sub, contentType: 'application/x-www-form-urlencoded' };
     }
 
     // Object.assign({}, a, b)
@@ -1276,19 +1338,26 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         merged = mergeFieldMaps(merged, sub.fields);
         for (const s of sub.schemaSources) sources.add(s);
       }
-      return { fields: merged, graphql: null, schemaSources: [...sources] };
+      return { fields: merged, graphql: null, schemaSources: [...sources], contentType: '' };
     }
 
     // new URLSearchParams({ ... })
     if (payloadNode.type === 'NewExpression' && payloadNode.callee?.type === 'Identifier' && payloadNode.callee.name === 'URLSearchParams') {
-      return extractFromPayloadNode(payloadNode.arguments?.[0], fnSchemas, bindings, fnName);
+      const sub = extractFromPayloadNode(payloadNode.arguments?.[0], fnSchemas, bindings, fnName);
+      return { ...sub, contentType: 'application/x-www-form-urlencoded' };
+    }
+
+    // new FormData()
+    if (payloadNode.type === 'NewExpression' && payloadNode.callee?.type === 'Identifier' && payloadNode.callee.name === 'FormData') {
+      return { fields: {}, graphql: null, schemaSources: [], contentType: 'multipart/form-data' };
     }
 
     // Identifier referring to typed function param (--repo), local object/FormData/URLSearchParams, destructured param, or caller-site arg!
     if (payloadNode.type === 'Identifier') {
       const idName = payloadNode.name;
+      const inferredCt = bindings?.localContentTypes?.get(idName) || '';
       if (fnSchemas[idName]?.kind === 'object') {
-        return { fields: fnSchemas[idName].fields, graphql: null, schemaSources: ['repo-ts'] };
+        return { fields: fnSchemas[idName].fields, graphql: null, schemaSources: ['repo-ts'], contentType: inferredCt };
       }
       let fields = {};
       const sources = new Set();
@@ -1314,7 +1383,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           sources.add('bundle-callsite');
         }
       }
-      return { fields, graphql: null, schemaSources: [...sources] };
+      return { fields, graphql: null, schemaSources: [...sources], contentType: inferredCt };
     }
 
     if (payloadNode.type === 'ObjectExpression') {
@@ -1404,7 +1473,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     queryParams = {},
     bodyParams = {},
     schemaSources = [],
-    headers = {}
+    headers = {},
+    contentType = ''
   }) {
     if (!urlEval || !urlEval.value) return false;
     const rawUrl = urlEval.value.trim();
@@ -1419,6 +1489,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         rawPath: rawUrl,
         pathTemplate: combined,
         prefixTemplate: explicitBase.prefix,
+        origin: explicitBase.origin || undefined,
         unresolvedPrefix: true,
         reason: `Dynamic prefix "${explicitBase.prefix}" from request wrapper could not be statically resolved`,
         symbolName,
@@ -1496,6 +1567,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       queryParams,
       bodyParams,
       headers,
+      contentType: contentType || undefined,
       evidence: [evidenceTag],
       extractionKind,
       urlKey,
@@ -1546,6 +1618,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       let methodNode = null;
       let paramsNode = null;
       let dataNode = null;
+      let headersNode = null;
       let baseUrlNode = null;
       let hasRouterKey = false;
       let hasRequestSignal = Boolean(forcedMethod || calleeWrapperPrefix || KNOWN_HTTP_CALLEE_RE.test(calleeName));
@@ -1565,6 +1638,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         } else if (k === 'method') methodNode = prop.value;
         else if (k === 'params' || k === 'query') paramsNode = prop.value;
         else if (k === 'data' || k === 'body' || k === 'payload') dataNode = prop.value;
+        else if (k === 'headers') headersNode = prop.value;
         else if (BASE_URL_PROP_KEYS.has(k)) baseUrlNode = prop.value;
       }
 
@@ -1603,6 +1677,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
       const queryInfo = extractFromPayloadNode(paramsNode, fnSchemas, bindings, ctx.fnName);
       const bodyInfo = extractFromPayloadNode(dataNode, fnSchemas, bindings, ctx.fnName);
+      const headerContentType = extractContentTypeFromHeadersNode(headersNode);
       const schemaSources = [...new Set([...queryInfo.schemaSources, ...bodyInfo.schemaSources])];
 
       const emitted = emitEndpointCandidate({
@@ -1619,6 +1694,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         graphqlQuery: bodyInfo.graphql?.graphqlQuery || '',
         queryParams: queryInfo.fields,
         bodyParams: bodyInfo.fields,
+        contentType: headerContentType || bodyInfo.contentType || '',
         schemaSources
       });
       if (emitted) visitedConfigObjects.add(obj);
@@ -1637,6 +1713,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         let methodStr = 'GET';
         let methodExplicit = false;
         let bodyNode = null;
+        let fetchHeadersNode = null;
         if (args[1]?.type === 'ObjectExpression') {
           visitedConfigObjects.add(args[1]);
           for (const prop of args[1].properties || []) {
@@ -1649,10 +1726,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
                 methodExplicit = true;
               }
             } else if (k === 'body') bodyNode = prop.value;
+            else if (k === 'headers') fetchHeadersNode = prop.value;
           }
         }
         if (!methodExplicit && !bodyNode) methodExplicit = true; // fetch(url) is definitively GET
         const bodyInfo = extractFromPayloadNode(bodyNode, fnSchemas, bindings, ctx.fnName);
+        const fetchCt = extractContentTypeFromHeadersNode(fetchHeadersNode) || bodyInfo.contentType || '';
         if (
           emitEndpointCandidate({
             method: methodStr,
@@ -1667,6 +1746,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             graphqlQuery: bodyInfo.graphql?.graphqlQuery || '',
             queryParams: {},
             bodyParams: bodyInfo.fields,
+            contentType: fetchCt,
             schemaSources: bodyInfo.schemaSources
           })
         ) {
@@ -1690,7 +1770,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           let methodStr = forcedMethod || 'GET';
           let methodExplicit = Boolean(forcedMethod);
           let queryFields = {};
-          let bodyInfo = { fields: {}, graphql: null, schemaSources: [] };
+          let bodyInfo = { fields: {}, graphql: null, schemaSources: [], contentType: '' };
+          let memberHeaderCt = '';
           const schemaSources = new Set();
 
           if (propName === 'request' && args[1]?.type === 'ObjectExpression') {
@@ -1712,22 +1793,27 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
                 bodyInfo = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
                 for (const s of bodyInfo.schemaSources) schemaSources.add(s);
                 if (!methodExplicit) methodStr = 'POST';
+              } else if (k === 'headers') {
+                memberHeaderCt = extractContentTypeFromHeadersNode(prop.value) || memberHeaderCt;
               }
             }
           } else {
             const isBodyMethod = methodStr === 'POST' || methodStr === 'PUT' || methodStr === 'PATCH';
             bodyInfo = isBodyMethod
               ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName)
-              : { fields: {}, graphql: null, schemaSources: [] };
+              : { fields: {}, graphql: null, schemaSources: [], contentType: '' };
             for (const s of bodyInfo.schemaSources) schemaSources.add(s);
             const cfgNode = isBodyMethod ? args[2] : args[1];
             if (cfgNode?.type === 'ObjectExpression') {
               visitedConfigObjects.add(cfgNode);
               for (const prop of cfgNode.properties || []) {
-                if (prop.type === 'Property' && (getPropertyKeyName(prop.key) === 'params' || getPropertyKeyName(prop.key) === 'query')) {
+                const pk = prop.type === 'Property' ? getPropertyKeyName(prop.key) : '';
+                if (pk === 'params' || pk === 'query') {
                   const qi = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
                   queryFields = qi.fields;
                   for (const s of qi.schemaSources) schemaSources.add(s);
+                } else if (pk === 'headers') {
+                  memberHeaderCt = extractContentTypeFromHeadersNode(prop.value) || memberHeaderCt;
                 }
               }
             }
@@ -1747,6 +1833,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
               graphqlQuery: bodyInfo.graphql?.graphqlQuery || '',
               queryParams: queryFields,
               bodyParams: bodyInfo.fields,
+              contentType: memberHeaderCt || bodyInfo.contentType || '',
               schemaSources: [...schemaSources]
             })
           ) {

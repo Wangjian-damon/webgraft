@@ -4,7 +4,7 @@ import readline from 'node:readline';
 import { analyzeLiveUrl, analyzeLocalDirectory } from '../extract/bundle-loader.mjs';
 import { findOpenApiInRepo, loadOpenApiSource } from '../extract/openapi-loader.mjs';
 import { mergeCapabilities } from '../ir/schema.mjs';
-import { captureSessionViaCdp } from '../cdp/browser.mjs';
+import { captureSessionViaCdp, createPageFetchPool } from '../cdp/browser.mjs';
 import { executeCapability, verifyReadCapabilities } from '../runtime/executor.mjs';
 import { loadSession, redactSession, saveSession } from '../runtime/session-store.mjs';
 import { renderCapabilitiesPlaybook } from '../runtime/playbook.mjs';
@@ -19,6 +19,7 @@ import {
   saveRegisteredApp,
   slugifyAppId
 } from '../runtime/registry.mjs';
+import { buildCompactCapabilityIndex } from '../runtime/intent-router.mjs';
 
 const BRIDGE_TOOLS = [
   {
@@ -116,6 +117,7 @@ export function createMcpHandler({
   const effectiveHome = homeDir ? path.resolve(homeDir) : resolveWebGraftHome();
   const effectiveApprovalsDir = approvalStoreDir || path.join(effectiveHome, 'approvals');
   const effectiveAuditPath = auditLogPath || path.join(effectiveHome, 'audit.jsonl');
+  const mcpPageFetchPool = createPageFetchPool({ idleTtlMs: 45000 });
 
   // Optional single-app pinned mode (when caller passes an explicit ir object)
   const pinnedApp = ir
@@ -224,9 +226,15 @@ export function createMcpHandler({
     const loginMode = args.login || 'none';
 
     async function runCapture(opts) {
+      const enrichedOpts = {
+        ...opts,
+        apiBaseUrls: [...apiBaseUrls],
+        tokenKeys: staticAuthHints.detectedTokenKeys,
+        staticAuthHeaders: staticAuthHints.detectedHeaders
+      };
       const cap = cdpCaptureHook
-        ? await cdpCaptureHook(target, opts)
-        : await captureSessionViaCdp(target, opts);
+        ? await cdpCaptureHook(target, enrichedOpts)
+        : await captureSessionViaCdp(target, enrichedOpts);
       capturedSession = cap.session;
       allCandidates.push(...(cap.runtimeCandidates || []));
       return cap;
@@ -317,7 +325,7 @@ export function createMcpHandler({
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {}, resources: {}, prompts: {} },
-          serverInfo: { name: 'webgraft', version: '0.2.0' }
+          serverInfo: { name: 'webgraft', version: '0.3.0' }
         }
       };
     }
@@ -432,6 +440,7 @@ export function createMcpHandler({
         payload = {
           total: apps.length,
           personalCapabilityGraph,
+          compactIndex: buildCompactCapabilityIndex(apps),
           apps: apps.map((a) => ({
             appId: a.meta.appId,
             name: a.meta.name,
@@ -460,8 +469,11 @@ export function createMcpHandler({
               id: cap.id,
               method: cap.method,
               pathTemplate: cap.pathTemplate,
+              origin: cap.origin || undefined,
+              contentType: cap.contentType || undefined,
               protocol: cap.protocol,
               operationName: cap.operationName,
+              resolvedFromUnresolved: cap.resolvedFromUnresolved || undefined,
               safety: cap.safety,
               safetyConflict: Boolean(cap.safetyConflict),
               safetyEvidence: cap.safetyEvidence || undefined,
@@ -512,6 +524,7 @@ export function createMcpHandler({
             args: toolArgs.args || {},
             session: app.session,
             allowedSafety: 'read',
+            pageFetchPool: mcpPageFetchPool,
             auditLogPath: effectiveAuditPath,
             onRefreshAuth: buildRefreshHandler(),
             onPersistIr: app.paths?.irPath
@@ -564,6 +577,7 @@ export function createMcpHandler({
             impactSummary: String(toolArgs.impactSummary || ''),
             reason: String(toolArgs.impactSummary || ''),
             verifyAfterWrite: true,
+            pageFetchPool: mcpPageFetchPool,
             auditLogPath: effectiveAuditPath,
             onRefreshAuth: buildRefreshHandler(),
             onPersistIr: app.paths?.irPath
@@ -593,7 +607,7 @@ export function createMcpHandler({
     return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
 
-  return { handleRequest, tools: BRIDGE_TOOLS };
+  return { handleRequest, tools: BRIDGE_TOOLS, close: () => mcpPageFetchPool.closeAll() };
 }
 
 export async function startStdioMcpServer({

@@ -40,8 +40,13 @@ export function redactSession(session) {
   if (!session) return null;
   return {
     origin: session.origin,
+    apiOrigins: Array.isArray(session.apiOrigins) && session.apiOrigins.length > 0 ? session.apiOrigins : undefined,
     cookieNames: (session.cookies || []).map((c) => c.name),
     hasBearerToken: Boolean(session.bearerToken),
+    storageTokenKeys:
+      Array.isArray(session.storageTokenKeys) && session.storageTokenKeys.length > 0
+        ? session.storageTokenKeys
+        : undefined,
     extraHeaderNames: session.extraHeaders ? Object.keys(session.extraHeaders) : [],
     csrfHeaderName: session.csrfHeaderName || '',
     hasCsrfToken: Boolean(session.csrfToken),

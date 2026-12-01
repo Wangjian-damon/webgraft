@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { computeSchemaCompleteness, isMutatingSafety } from '../ir/schema.mjs';
 import { buildAuthHeaders } from './session-store.mjs';
 import { healCapabilityFromBundleDiff } from './self-heal.mjs';
@@ -9,7 +10,7 @@ import {
   requestNativeOsApproval,
   verifyAndConsumeApproval
 } from './approval.mjs';
-import { executePageFetchViaCdp } from '../cdp/browser.mjs';
+import { createPageFetchPool, executePageFetchViaCdp } from '../cdp/browser.mjs';
 import {
   applyPersonalScopeToIr,
   buildTaskFeasibilityAdvisory,
@@ -20,6 +21,25 @@ import {
 } from './capability-graph.mjs';
 import { resolveLocale } from './locale.mjs';
 
+const SIGNATURE_OR_WAF_RE = /\b(sign|signature|x-sign|nonce|hmac|sm4|aes|encrypt|encrypted|anti[-_]?replay|browser[-_\s]?context|waf|cors)\b/i;
+const BINARY_CONTENT_TYPE_RE = /^(application\/(pdf|octet-stream|zip|gzip|vnd\.ms-excel|vnd\.openxmlformats-officedocument\.|msword)|image\/|audio\/|video\/)/i;
+
+let sharedPageFetchPool = null;
+function getSharedPageFetchPool() {
+  if (!sharedPageFetchPool) {
+    sharedPageFetchPool = createPageFetchPool({ idleTtlMs: 45000 });
+  }
+  return sharedPageFetchPool;
+}
+
+export async function closeDefaultPageFetchPool() {
+  if (sharedPageFetchPool) {
+    const p = sharedPageFetchPool;
+    sharedPageFetchPool = null;
+    await p.closeAll();
+  }
+}
+
 export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
   const authCodes = new Set(envelopeCfg.authErrorCodes || [401, 40001, 10001]);
   const forbiddenCodes = new Set(envelopeCfg.forbiddenCodes || [403]);
@@ -27,13 +47,15 @@ export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
 
   if (httpStatus === 401) return { kind: 'AUTH_EXPIRED', detail: 'HTTP 401 Unauthorized' };
   if (httpStatus === 403) {
-    const msg = String(jsonBody?.msg || jsonBody?.message || jsonBody?.errors?.[0]?.message || '');
+    const msg = String(jsonBody?.msg || jsonBody?.message || jsonBody?.errors?.[0]?.message || (typeof jsonBody === 'string' ? jsonBody.slice(0, 200) : ''));
     if (/csrf/i.test(msg)) return { kind: 'CSRF_INVALID', detail: msg };
+    if (SIGNATURE_OR_WAF_RE.test(msg)) return { kind: 'BROWSER_CONTEXT_REQUIRED', detail: msg };
     return { kind: 'FORBIDDEN', detail: msg || 'HTTP 403 Forbidden' };
   }
   if (httpStatus === 404) return { kind: 'ENDPOINT_DRIFT', detail: jsonBody?.msg || 'HTTP 404 Not Found' };
   if (httpStatus === 400) {
     const msg = String(jsonBody?.msg || jsonBody?.message || '');
+    if (SIGNATURE_OR_WAF_RE.test(msg)) return { kind: 'BROWSER_CONTEXT_REQUIRED', detail: msg };
     if (/unknown|parameter|field|expected|deprecated|schema/i.test(msg)) {
       return { kind: 'SCHEMA_DRIFT', detail: msg };
     }
@@ -42,10 +64,13 @@ export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
   if (httpStatus >= 500) return { kind: 'SERVER_ERROR', detail: `HTTP ${httpStatus}` };
 
   // Inspect enterprise HTTP-200 JSON error envelopes
-  if (jsonBody && typeof jsonBody === 'object') {
+  if (jsonBody && typeof jsonBody === 'object' && !jsonBody.binary) {
     const code = jsonBody.code ?? jsonBody.errcode ?? jsonBody.errno;
     const msg = String(jsonBody.msg || jsonBody.message || jsonBody.errmsg || '');
     if (typeof code === 'number' && !successCodes.has(code)) {
+      if (SIGNATURE_OR_WAF_RE.test(msg)) {
+        return { kind: 'BROWSER_CONTEXT_REQUIRED', detail: `Envelope code=${code} (${msg})` };
+      }
       if (authCodes.has(code) || /session|expired|unauth|login/i.test(msg)) {
         return { kind: 'AUTH_EXPIRED', detail: `Envelope code=${code} (${msg})` };
       }
@@ -58,6 +83,9 @@ export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
       return { kind: 'BUSINESS_ERROR', detail: `Envelope code=${code} (${msg})` };
     }
     if (jsonBody.success === false) {
+      if (SIGNATURE_OR_WAF_RE.test(msg)) {
+        return { kind: 'BROWSER_CONTEXT_REQUIRED', detail: msg };
+      }
       return { kind: 'BUSINESS_ERROR', detail: msg || 'Envelope success=false' };
     }
   }
@@ -65,7 +93,8 @@ export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
   return null;
 }
 
-function resolveApiOrigin(ir) {
+function resolveApiOrigin(ir, cap = null) {
+  if (cap?.origin && /^https?:\/\//i.test(cap.origin)) return cap.origin;
   const explicitOrigin = (ir.target?.apiBaseUrls || []).find((u) => /^https?:\/\//i.test(u));
   return explicitOrigin || ir.target?.baseUrl || '';
 }
@@ -227,13 +256,18 @@ export function findCompanionReadDetailCap(ir, writeCap, args = {}) {
   return { detailCap, readArgs: { [detailParamName]: entityId } };
 }
 
-function buildRequestSpec(ir, cap, rawArgs = {}) {
-  const baseUrl = resolveApiOrigin(ir);
+async function buildRequestSpec(ir, cap, rawArgs = {}) {
+  const baseUrl = resolveApiOrigin(ir, cap);
   if (!baseUrl) throw new Error('Capability IR missing target.baseUrl');
 
   const aliases = cap.paramAliases || {};
   const args = {};
+  let saveToPath = '';
   for (const [k, v] of Object.entries(rawArgs || {})) {
+    if (k === '__saveToPath' || k === 'saveToPath') {
+      saveToPath = String(v || '').trim();
+      continue;
+    }
     args[aliases[k] || k] = v;
   }
 
@@ -256,17 +290,22 @@ function buildRequestSpec(ir, cap, rawArgs = {}) {
 
   const url = new URL(resolvedPath, baseUrl);
   let body = undefined;
+  let contentType = '';
+  let previewBody = undefined;
 
   if (cap.protocol === 'graphql') {
     const variables = {};
     for (const [k, v] of Object.entries(args)) {
       if (!usedKeys.has(k) && v !== undefined) variables[k] = v;
     }
-    body = JSON.stringify({
+    const gqlPayload = {
       operationName: cap.operationName,
       query: cap.graphqlQuery || '',
       variables
-    });
+    };
+    body = JSON.stringify(gqlPayload);
+    contentType = 'application/json';
+    previewBody = gqlPayload;
   } else if (cap.method === 'GET' || cap.method === 'HEAD' || cap.method === 'DELETE') {
     for (const [k, v] of Object.entries(args)) {
       if (!usedKeys.has(k) && v !== undefined && v !== null) {
@@ -274,17 +313,79 @@ function buildRequestSpec(ir, cap, rawArgs = {}) {
       }
     }
   } else {
+    // Route declared queryParams onto URL query string even on POST/PUT/PATCH requests
+    const declaredQueryKeys = new Set(Object.keys(cap.queryParams || {}));
     const payload = {};
     for (const [k, v] of Object.entries(args)) {
-      if (!usedKeys.has(k) && v !== undefined) payload[k] = v;
+      if (usedKeys.has(k) || v === undefined) continue;
+      if (declaredQueryKeys.has(k) && !(k in (cap.bodyParams || {}))) {
+        if (v !== null) url.searchParams.set(k, String(v));
+      } else {
+        payload[k] = v;
+      }
     }
-    body = JSON.stringify(payload);
+
+    const declaredCt = String(cap.contentType || '').toLowerCase();
+    const hasFileArg = Object.values(payload).some(
+      (v) => v && typeof v === 'object' && !Array.isArray(v) && (typeof v.filePath === 'string' || typeof v.filename === 'string')
+    );
+
+    if (declaredCt === 'multipart/form-data' || hasFileArg) {
+      const form = new FormData();
+      const previewSummary = {};
+      for (const [k, v] of Object.entries(payload)) {
+        if (v && typeof v === 'object' && !Array.isArray(v) && (v.filePath || v.filename)) {
+          let bytesBuf;
+          let fname = v.filename || 'upload.bin';
+          if (v.filePath) {
+            const resolvedFile = path.resolve(String(v.filePath));
+            bytesBuf = await fs.readFile(resolvedFile);
+            fname = v.filename || path.basename(resolvedFile);
+          } else {
+            bytesBuf = Buffer.isBuffer(v.content)
+              ? v.content
+              : v.encoding === 'base64'
+                ? Buffer.from(String(v.content || ''), 'base64')
+                : Buffer.from(String(v.content ?? ''), 'utf8');
+          }
+          const mime = v.mimeType || 'application/octet-stream';
+          form.append(k, new Blob([bytesBuf], { type: mime }), fname);
+          previewSummary[k] = `[File: ${fname} (${bytesBuf.length} bytes, ${mime})]`;
+        } else if (v !== null) {
+          form.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+          previewSummary[k] = v;
+        }
+      }
+      body = form;
+      contentType = 'multipart/form-data'; // Note: do NOT set raw header manually; fetch attaches boundary
+      previewBody = previewSummary;
+    } else if (declaredCt === 'application/x-www-form-urlencoded') {
+      const sp = new URLSearchParams();
+      for (const [k, v] of Object.entries(payload)) {
+        if (v === null) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) sp.append(k, String(item));
+        } else {
+          sp.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+        }
+      }
+      body = sp.toString();
+      contentType = 'application/x-www-form-urlencoded';
+      previewBody = payload;
+    } else {
+      body = JSON.stringify(payload);
+      contentType = 'application/json';
+      previewBody = payload;
+    }
   }
 
   return {
     method: cap.method,
     url: url.toString(),
-    body
+    body,
+    contentType,
+    previewBody,
+    saveToPath: saveToPath || undefined
   };
 }
 
@@ -532,6 +633,8 @@ export async function executeCapability({
   locale = '',
   verifyAfterWrite = true,
   autoHeal = true,
+  autoFallbackToPageFetch = true,
+  pageFetchPool = null,
   onPersistIr = null,
   onRefreshAuth = null,
   auditLogPath = null
@@ -590,34 +693,86 @@ export async function executeCapability({
     return gateFail;
   }
 
-  const reqSpec = buildRequestSpec(ir, cap, args);
+  const reqSpec = await buildRequestSpec(ir, cap, args);
   const preview = {
     method: reqSpec.method,
     url: reqSpec.url,
-    body: reqSpec.body ? JSON.parse(reqSpec.body) : undefined
+    contentType: reqSpec.contentType || undefined,
+    body: reqSpec.previewBody !== undefined ? reqSpec.previewBody : undefined
   };
 
-  async function sendOnce(spec, activeSession) {
-    const headers = buildAuthHeaders(activeSession, {
-      accept: 'application/json',
-      ...(spec.body ? { 'content-type': 'application/json' } : {}),
+  function extractDispositionFilename(disposition = '') {
+    const m =
+      String(disposition || '').match(/filename\*=UTF-8''([^;\s]+)/i) ||
+      String(disposition || '').match(/filename=["']?([^"';]+)["']?/i);
+    if (!m) return '';
+    try {
+      return decodeURIComponent(m[1].trim());
+    } catch {
+      return m[1].trim();
+    }
+  }
+
+  async function sendOnce(spec, activeSession, { forcePageFetch = false } = {}) {
+    const extraHeaders = {
+      accept: 'application/json, text/plain, */*',
+      ...(spec.body && spec.contentType && spec.contentType !== 'multipart/form-data'
+        ? { 'content-type': spec.contentType }
+        : {}),
       ...(cap.headers || {})
-    });
-    if (cap.mode === 'page-fetch') {
+    };
+    const headers = buildAuthHeaders(activeSession, extraHeaders);
+    const usePageFetch = forcePageFetch || cap.mode === 'page-fetch';
+
+    if (usePageFetch) {
+      const pageBody = typeof spec.body === 'string' ? spec.body : undefined;
       return executePageFetchViaCdp({
         origin: ir.target.baseUrl,
         session: activeSession,
         method: spec.method,
         url: spec.url,
         headers,
-        body: spec.body
+        body: pageBody,
+        pool: pageFetchPool || null,
+        pageClientHook: cap.pageClientHook || ''
       });
     }
+
     const res = await fetch(spec.url, {
       method: spec.method,
       headers,
       body: spec.body
     });
+    const respCt = (res.headers.get('content-type') || '').toLowerCase();
+    const disp = res.headers.get('content-disposition') || '';
+    const isAttachment = /\battachment\b/i.test(disp);
+    const isCsv = respCt.includes('text/csv');
+    const isBinary = BINARY_CONTENT_TYPE_RE.test(respCt) || (isAttachment && !respCt.includes('application/json'));
+
+    if (isBinary || isCsv) {
+      const ab = await res.arrayBuffer();
+      const buf = Buffer.from(ab);
+      const filename = extractDispositionFilename(disp) || path.basename(new URL(spec.url).pathname) || 'download.bin';
+      const digest = crypto.createHash('sha256').update(buf).digest('hex');
+      let savedPath;
+      if (spec.saveToPath) {
+        const resolvedSave = path.resolve(spec.saveToPath);
+        await fs.mkdir(path.dirname(resolvedSave), { recursive: true });
+        await fs.writeFile(resolvedSave, buf);
+        savedPath = resolvedSave;
+      }
+      const binaryPayload = {
+        binary: true,
+        contentType: respCt.split(';')[0].trim() || 'application/octet-stream',
+        filename,
+        bytes: buf.length,
+        sha256: digest,
+        savedPath,
+        textPreview: isCsv ? buf.toString('utf8').split(/\r?\n/).slice(0, 10).join('\n') : undefined
+      };
+      return { status: res.status, contentType: respCt, data: binaryPayload };
+    }
+
     const text = await res.text();
     let data = text;
     try {
@@ -625,7 +780,7 @@ export async function executeCapability({
     } catch {
       // keep raw text
     }
-    return { status: res.status, data };
+    return { status: res.status, contentType: respCt, data };
   }
 
   // Permission Boundary Pre-Check (MCP mode: never pop an approval dialog for an action outside the user's role!)
@@ -691,7 +846,7 @@ export async function executeCapability({
   const companion = capIsMutating && verifyAfterWrite ? findCompanionReadDetailCap(ir, cap, args) : null;
   if (companion) {
     try {
-      const preSpec = buildRequestSpec(ir, companion.detailCap, companion.readArgs);
+      const preSpec = await buildRequestSpec(ir, companion.detailCap, companion.readArgs);
       let preAttempt = await sendOnce(preSpec, activeSession);
       let preAnom = detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope);
       if (preAnom?.kind === 'AUTH_EXPIRED' && autoHeal && typeof onRefreshAuth === 'function') {
@@ -1006,7 +1161,7 @@ export async function executeCapability({
     });
     if (healed.healed) {
       if (typeof onPersistIr === 'function') await onPersistIr(ir);
-      const retrySpec = buildRequestSpec(ir, cap, healed.remappedArgs);
+      const retrySpec = await buildRequestSpec(ir, cap, healed.remappedArgs);
       attempt = await sendOnce(retrySpec, activeSession);
       anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope);
       healReport = {
@@ -1014,6 +1169,34 @@ export async function executeCapability({
         healLatencyMs: healed.latencyMs,
         diff: healed.diff
       };
+    }
+  }
+
+  // 2b. Automatic Tier-2 Pooled Page-Fetch Fallback when pure-HTTP hits frontend-signing / WAF / browser-context gates
+  if (
+    anomaly &&
+    anomaly.kind === 'BROWSER_CONTEXT_REQUIRED' &&
+    autoFallbackToPageFetch &&
+    cap.mode !== 'page-fetch' &&
+    ir.target?.baseUrl
+  ) {
+    try {
+      const fbAttempt = await sendOnce(reqSpec, activeSession, { forcePageFetch: true });
+      const fbAnomaly = detectResponseAnomaly(fbAttempt.status, fbAttempt.data, ir.envelope);
+      if (!fbAnomaly) {
+        attempt = fbAttempt;
+        anomaly = null;
+        cap.mode = 'page-fetch';
+        if (typeof onPersistIr === 'function') await onPersistIr(ir).catch(() => {});
+        healReport = {
+          type: 'TIER2_PAGE_FETCH_FALLBACK',
+          detail: 'Auto-switched to pooled browser page context to satisfy frontend signing/CORS/WAF check',
+          poolReused: Boolean(fbAttempt.poolReused),
+          usedPageHook: Boolean(fbAttempt.usedPageHook)
+        };
+      }
+    } catch {
+      // keep original BROWSER_CONTEXT_REQUIRED anomaly cleanly
     }
   }
 
@@ -1038,7 +1221,7 @@ export async function executeCapability({
   if (!anomaly && capIsMutating && verifyAfterWrite && companion) {
     const rbStart = performance.now();
     try {
-      const rbSpec = buildRequestSpec(ir, companion.detailCap, companion.readArgs);
+      const rbSpec = await buildRequestSpec(ir, companion.detailCap, companion.readArgs);
       const rbAttempt = await sendOnce(rbSpec, activeSession);
       const rbAnomaly = detectResponseAnomaly(rbAttempt.status, rbAttempt.data, ir.envelope);
       const afterSnapshot = rbAttempt.data?.item || rbAttempt.data?.data || rbAttempt.data;

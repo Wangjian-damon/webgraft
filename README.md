@@ -5,13 +5,17 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#quick-start)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#verified-benchmarks--real-world-blind-tests)
-[![Tests](https://img.shields.io/badge/Tests-11%2F11%20passing-22c55e.svg)](#quick-start)
+[![Tests](https://img.shields.io/badge/Tests-13%2F13%20passing-22c55e.svg)](#quick-start)
 [![CI](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-1%20(oxc--parser)-38bdf8.svg)](#quick-start)
 
 > **Turn the fragmented internal portals & legacy ERPs you have access to into an invisible, permission-scoped Personal Capability Graph inside your AI Agent — 100×–350× faster pure-HTTP execution, fail-closed human confirmation, and zero new dashboards.**
 
-**WebGraft** lives silently inside **Claude Code, Cursor, Antigravity, DSH, or OpenClaw** via an ultra-lean **6-tool MCP bridge (`~590` tokens)**. It compiles authorized web apps from **live JS bundles (`oxc-parser` AST) + optional repo/OpenAPI + inherited user session**, maps your **exact role & permission boundary**, evaluates **whether a task can be completed (and what you can do next if blocked)**, enforces **fail-closed native OS human confirmation + Post-Write Read-Back verification**, and **auto-heals in milliseconds via Bundle-Diff** when portals silently upgrade.
+<p align="center">
+  <img src="./docs/assets/webgraft-demo.gif" alt="WebGraft vs Browser Agent: 200x+ Pure-HTTP speed, Fail-Closed OS Approval Modal, and 12ms Bundle-Diff Self-Heal" width="100%" />
+</p>
+
+**WebGraft** lives silently inside **Claude Code, Cursor, Antigravity, DSH, or OpenClaw** via an ultra-lean **6-tool MCP bridge (`~590` tokens)**. It compiles authorized web apps from **live JS bundles (`oxc-parser` AST) + optional repo/OpenAPI + inherited user session**, maps your **exact role & permission boundary**, evaluates **whether a task can be completed (and what you can do next if blocked)**, enforces **fail-closed native OS human confirmation (EN/ZH) + Post-Write Read-Back verification**, and **auto-heals in milliseconds via Bundle-Diff** when portals silently upgrade.
 
 ---
 
@@ -41,8 +45,13 @@
    - **Gate 3 (Post-Write Read-Back Verification)**: Automatically locates the exact parent `GET` detail endpoint (ignoring `/logs` or `/invoice` sub-resources), verifies the persisted write, and computes field-level `before → after` receipts.
 3. **Pure Business Outcome Delivery (Zero Scripts, Zero Plumbing)**
    - Ships with an Agent skill (`skills/webgraft/SKILL.md`) that keeps the assistant focused on **what was accomplished, verified before → after effect, and where to view it** — never dumping `.mjs` scripts, HTTP paths, or raw JSON.
-4. **Bundle-Diff Self-Healing**
-   - When an ERP silently ships breaking `v1 → v2` endpoint moves or parameter renames (`/api/v1/orders` → `/api/v2/orders`, `keyword` → `searchTerm`), WebGraft catches `404`/`400`, re-fetches live chunks, diffs the AST capability graph, remaps renamed parameters, persists the updated IR, and retries in **~6–10ms** with 0 UI clicks.
+4. **Bundle-Diff Self-Healing & Runtime Unresolved-Prefix Closure**
+   - When an ERP silently ships breaking `v1 → v2` endpoint moves or parameter renames (`/api/v1/orders` → `/api/v2/orders`, `keyword` → `searchTerm`), WebGraft catches `404`/`400`, re-fetches live chunks, diffs the AST capability graph, remaps renamed parameters, persists the updated IR, and retries in **~6–13ms** with 0 UI clicks.
+   - When cold static scans encounter dynamic gateway prefixes (`/${env}/api/v1/resource-ql`), WebGraft surfaces them honestly in `ir.unresolved` and **automatically resolves + cascades them** (`runtime-direct` + `runtime-prefix-cascade`) the moment live traffic is captured.
+5. **Real Enterprise Auth, Protocols & Domain-Agnostic Routing (v0.3)**
+   - **Multi-hop SSO / OAuth / MFA Guard**: Never closes headed login windows prematurely on intermediate IdP/MFA cookies; captures `localStorage` / `sessionStorage` JWTs (incl. Pinia/Vuex stores) and cross-origin sibling API gateways (`admin.corp.com` → `api.corp.com`).
+   - **Non-JSON Enterprise Protocols + Pooled Tier-2 Fallback**: Native `application/x-www-form-urlencoded`, `multipart/form-data` file uploads, safe binary/CSV attachment exports, and automatic fallback to a **warm pooled browser page context** when endpoints enforce frontend `x-sign`/WAF checks.
+   - **Domain-Agnostic BM25 Router + Compact LLM Index**: Routes arbitrary non-ERP domains (call centers, helpdesks, HR, finance, DevOps) in `<1ms` and surfaces a compact domain-grouped `compactIndex` whenever semantic LLM judgment is needed.
 
 ---
 
@@ -56,17 +65,23 @@ Same 3-step authenticated ERP workflow (REST list + POST search + GraphQL query)
 | One-time compile + Chrome CDP session capture | **1,090 ms** (10 capabilities across 3 chunks, incl. unclicked hidden APIs) |
 | Headless Chrome DOM workflow *(excl. LLM wait)* | **585.6 ms avg** |
 | **WebGraft Pure-HTTP MCP (0 Chrome, \$0 LLM)** | **1.68 ms avg (348.5× faster)** |
-| **Breaking Portal Upgrade (`v1 → v2`: URL moved + `keyword → searchTerm`)** | **Self-healed in 5.8 ms** via Bundle-Diff AST (0 UI clicks) |
+| **Breaking Portal Upgrade (`v1 → v2`: URL moved + `keyword → searchTerm`)** | **Self-healed in 5.8–13 ms** via Bundle-Diff AST (0 UI clicks) |
 | Global Multi-App MCP Schema Footprint | **6 tools (~590 tokens total)** — stays constant even across 10 portals & 500 endpoints |
 
-### 2. Cold Blind Tests on Live Production Web Apps (`npm run blind-test`, zero source code)
+### 2. Cold Blind Tests on 7 Live Production Web Apps (`npm run blind-test`, zero source code)
 
-| Live Production Target | Bundler / Stack | Real APIs Discovered | Endpoint False Positives | Elapsed |
-|---|---|---|---|---|
-| `preview.pro.ant.design` | Webpack 5 + Umi + React | **25 APIs** (36 chunks, 38 vendor skipped) | **0** | 7.8s |
-| `panjiachen.github.io/vue-element-admin` | Webpack 4 + Vue CLI (inline map) | **14 APIs** (76 lazy chunks auto-discovered) | **0** | 5.8s |
-| `www.vben.pro` | Vite 6 + Rolldown + Vue 3 | **41 CRUD APIs** (100 concurrent chunks) | **0** | 2.2s |
-| `app.cal.com/auth/login` | Next.js App Router | **6 APIs** (static `.md`/`/_head` filtered) | **0** | 3.1s |
+Full field report with honest friction notes: [`docs/field-validation.md`](./docs/field-validation.md).
+
+| Live Production Target | Bundler / Stack | Real APIs Discovered | Unresolved Dynamic-Prefix | Endpoint False Positives | Elapsed |
+|---|---|---|---:|---:|---|
+| `preview.pro.ant.design` | Webpack 5 + Umi + React | **25 APIs** (36 chunks, 38 vendor skipped) | 0 | **0** | 6.2s |
+| `panjiachen.github.io/vue-element-admin` | Webpack 4 + Vue CLI (inline map) | **14 APIs** (76 lazy chunks) | 0 | **0** | 7.4s |
+| `www.vben.pro` | Vite 6 + Rolldown + Vue 3 | **41 CRUD APIs** (100 chunks) | 0 | **0** | 4.2s |
+| `app.cal.com/auth/login` | Next.js App Router | **6 APIs** (static `.md`/`/_head` filtered) | 3 | **0** | 5.7s |
+| `vue.ruoyi.vip` | Spring Boot + Vite + Vue 3 (RuoYi) | **123 APIs** (2 `GET` write-conflicts caught) | 0 | **0** | 3.1s |
+| `demo.gin-vue-admin.com` | Go Gin + Vite + Vue 3 (GVA) | **149 APIs** (2 `GET` write-conflicts caught) | 0 | **0** | 4.4s |
+| `pro.arco.design` | ByteDance Arco Design Pro | **1 API** | 5 | **0** | 1.9s |
+| **Total (7 Stacks)** | Webpack 4/5 · Vite 6 · Next.js | **359 Real APIs** | **8** | **0** | **1.9s–7.4s** |
 
 > **Scope of "0 False Positives" & Cold-Extraction Safety Boundary**: `0` applies strictly to **API endpoint discovery** (separating real business endpoints from vendor/static noise). In unauthenticated cold static extraction (`webgraft analyze`), heuristic `safety` tiers (`READ` / `READ_POST` / `WRITE` / `DANGEROUS_WRITE`) are **advisory only** and must **never** be treated as a standalone unattended write-safety gate. WebGraft surfaces `safetyConflict`, `safetyEvidence`, `schemaCompleteness`, `unresolved` dynamic-prefix paths, and explicit `authHints` (`authCaptured: false` until login) — and fails closed on `GET` + mutating-verb conflicts and unknown `POST` endpoints.
 

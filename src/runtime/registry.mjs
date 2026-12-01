@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { loadSession, saveSession } from './session-store.mjs';
-import { matchUserIntent } from './intent-router.mjs';
+import { buildCompactCapabilityIndex, matchUserIntent } from './intent-router.mjs';
 import { renderCapabilitiesPlaybook } from './playbook.mjs';
 import { applyPersonalScopeToIr, buildTaskFeasibilityAdvisory } from './capability-graph.mjs';
 
@@ -171,6 +171,7 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
   const feasibility = best
     ? best.feasibility
     : buildTaskFeasibilityAdvisory({ cap: null, apps });
+  const compactIndex = !best || best.score < 32 ? buildCompactCapabilityIndex(apps) : undefined;
 
   return {
     query,
@@ -179,8 +180,9 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
     feasibility,
     recommended: best,
     candidates: top,
+    compactIndex,
     guidance: !best
-      ? '已接入系统中没有直接完成该动作的能力。请基于 feasibility.unblockOptions 告诉用户为什么目前做不了，以及你现在可以帮他先拉取哪些数据或准备什么材料。'
+      ? '未命中确定性快捷路由。请先检查 compactIndex 是否有语义匹配的业务能力（如有，直接调用 describe_capability 确认参数后执行）；若确无直接能力，请基于 feasibility.unblockOptions 告诉用户为什么目前做不了以及可以提供哪些替代帮助。'
       : best.outOfScope
         ? `任务卡在权限边界：当前账号在 ${best.appName} 中无权办理「${best.businessTitle}」（${best.outOfScopeReason || '权限不足'}）。切勿弹出审批！优先调用 feasibility.unblockOptions.prepAction 查清目标记录事实，再直接向用户说明卡点 + 给出「接下来可以怎么办」的实用出路（如现成的管理员转交摘要、切号路径或权限内替代操作）。`
         : best.resolutionPlan

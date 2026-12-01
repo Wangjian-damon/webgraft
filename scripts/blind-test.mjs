@@ -6,7 +6,9 @@ const TARGETS = process.argv.slice(2).length
   : [
       'https://preview.pro.ant.design/',
       'https://panjiachen.github.io/vue-element-admin/',
-      'https://www.vben.pro/'
+      'https://www.vben.pro/',
+      'https://vue.ruoyi.vip/',
+      'https://demo.gin-vue-admin.com/'
     ];
 
 for (const url of TARGETS) {
