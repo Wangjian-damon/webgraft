@@ -4,6 +4,14 @@
   "description": "Turn authorized internal web portals and legacy ERPs into a permission-scoped Personal Capability Graph & 100x pure-HTTP MCP bridge inside your AI Agent — with fail-closed human confirmation, task feasibility unblocking, and Bundle-Diff self-healing.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wangjian-damon/webgraft.git"
+  },
+  "homepage": "https://github.com/Wangjian-damon/webgraft#readme",
+  "bugs": {
+    "url": "https://github.com/Wangjian-damon/webgraft/issues"
+  },
   "bin": {
     "webgraft": "./bin/cli.mjs"
   },
