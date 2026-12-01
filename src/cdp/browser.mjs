@@ -179,8 +179,11 @@ export async function launchCdpBrowser(options = {}) {
   }
 
   const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-chrome-'));
+  const needsLinuxCiNoSandbox =
+    process.platform === 'linux' && (process.env.CI === 'true' || process.env.WEBGRAFT_NO_SANDBOX === '1' || process.getuid?.() === 0);
   const args = [
     ...(options.headed ? [] : ['--headless=new']),
+    ...(needsLinuxCiNoSandbox ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
     '--disable-gpu',
     '--no-first-run',
     '--no-default-browser-check',

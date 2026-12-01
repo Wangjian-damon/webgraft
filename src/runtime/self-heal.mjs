@@ -75,6 +75,11 @@ export async function healCapabilityFromBundleDiff({ ir, capability, args = {}, 
   });
   const freshIr = mergeCapabilities(freshBundle.capabilities, {
     baseUrl,
+    apiBaseUrls: freshBundle.baseUrls,
+    unresolved: freshBundle.unresolved,
+    prefixHints: freshBundle.prefixHints,
+    staticAuthHints: freshBundle.staticAuthHints,
+    session,
     bundleHash: freshBundle.bundleHash,
     chunkCount: freshBundle.chunkCount
   });

@@ -1,0 +1,110 @@
+{
+  "name": "intranet-portal-manual-adapter-ground-truth",
+  "description": "Synthetic anonymized ground truth modeling real enterprise intranet portal blind-test cases (v0.2 regression fixture)",
+  "expectedEndpoints": [
+    {
+      "method": "GET",
+      "path": "/api/v1/system/health",
+      "safety": "READ",
+      "safetyConflict": false
+    },
+    {
+      "method": "POST",
+      "path": "/aiCall/jwtToken",
+      "safety": "READ_POST",
+      "safetyConflict": false,
+      "requiredBodyParams": ["appCode"]
+    },
+    {
+      "method": "GET",
+      "path": "/gateway/callingSetAgentInfo",
+      "safety": "WRITE",
+      "safetyConflict": true
+    },
+    {
+      "method": "POST",
+      "path": "/common/initial-data",
+      "safety": "READ_POST",
+      "safetyConflict": false
+    },
+    {
+      "method": "POST",
+      "path": "/common/merchant-list-by-page",
+      "safety": "READ_POST",
+      "safetyConflict": false,
+      "requiredBodyParams": ["pageNo", "pageSize"]
+    },
+    {
+      "method": "POST",
+      "path": "/schedule/gateway/tasks/start",
+      "safety": "WRITE",
+      "safetyConflict": false,
+      "requiredBodyParams": ["taskId", "mode"]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/roles/list",
+      "safety": "READ_POST",
+      "safetyConflict": false,
+      "requiredBodyParams": ["keyword"]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/roles/revoke",
+      "safety": "DANGEROUS_WRITE",
+      "safetyConflict": false,
+      "requiredBodyParams": ["userId", "roleId"]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/custom/opaqueAction",
+      "safety": "WRITE",
+      "safetyConflict": false,
+      "expectedSchemaCompleteness": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/gateway/call/dispatch",
+      "safety": "WRITE",
+      "safetyConflict": false,
+      "requiredBodyParams": ["callee", "templateId"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/logs/listSendHistory",
+      "safety": "READ",
+      "safetyConflict": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/audit/summary",
+      "safety": "READ",
+      "safetyConflict": false
+    }
+  ],
+  "expectedUnresolved": [
+    {
+      "method": "POST",
+      "rawPath": "/resource-ql",
+      "requiredQueryParams": ["name"],
+      "requiredBodyParams": ["actions"]
+    },
+    {
+      "method": "POST",
+      "rawPath": "/standalone-ql",
+      "requiredQueryParams": ["scope"],
+      "requiredBodyParams": ["query"]
+    }
+  ],
+  "forbiddenNoisePaths": [
+    "/dashboard",
+    "/settings",
+    "/call-center",
+    "/agents"
+  ],
+  "expectedApiBaseUrls": [
+    "/api/v1",
+    "/schedule/gateway",
+    "/gateway"
+  ]
+}

@@ -188,19 +188,37 @@ export function createMcpHandler({
       : await analyzeLocalDirectory(target, { evidenceTag: 'bundle' });
 
     const allCandidates = [...bundleRes.capabilities];
+    const allUnresolved = [...(bundleRes.unresolved || [])];
+    const allPrefixHints = [...(bundleRes.prefixHints || [])];
     const apiBaseUrls = new Set(bundleRes.baseUrls || []);
+    const staticAuthHeaders = new Set(bundleRes.staticAuthHints?.detectedHeaders || []);
+    const staticTokenKeys = new Set(bundleRes.staticAuthHints?.detectedTokenKeys || []);
+    let usesCredentials = Boolean(bundleRes.staticAuthHints?.usesCredentials);
 
     if (args.repoPath) {
       const repoRes = await analyzeLocalDirectory(path.resolve(String(args.repoPath)), { evidenceTag: 'repo' });
       allCandidates.push(...repoRes.capabilities);
+      allUnresolved.push(...(repoRes.unresolved || []));
+      allPrefixHints.push(...(repoRes.prefixHints || []));
       for (const b of repoRes.baseUrls || []) apiBaseUrls.add(b);
+      for (const h of repoRes.staticAuthHints?.detectedHeaders || []) staticAuthHeaders.add(h);
+      for (const k of repoRes.staticAuthHints?.detectedTokenKeys || []) staticTokenKeys.add(k);
+      if (repoRes.staticAuthHints?.usesCredentials) usesCredentials = true;
       const autoOa = await findOpenApiInRepo(path.resolve(String(args.repoPath)));
       allCandidates.push(...autoOa.capabilities);
+      for (const b of autoOa.baseUrls || []) apiBaseUrls.add(b);
     }
     if (args.openApiPath) {
       const oaRes = await loadOpenApiSource(String(args.openApiPath));
       allCandidates.push(...oaRes.capabilities);
+      for (const b of oaRes.baseUrls || []) apiBaseUrls.add(b);
     }
+
+    const staticAuthHints = {
+      detectedHeaders: [...staticAuthHeaders],
+      usesCredentials,
+      detectedTokenKeys: [...staticTokenKeys]
+    };
 
     let capturedSession = await loadSession(paths.sessionPath);
     const loginMode = args.login || 'none';
@@ -225,6 +243,10 @@ export function createMcpHandler({
     let mergedIr = mergeCapabilities(allCandidates, {
       baseUrl: isUrl ? bundleRes.baseUrl : '',
       apiBaseUrls: [...apiBaseUrls],
+      unresolved: allUnresolved,
+      prefixHints: allPrefixHints,
+      staticAuthHints,
+      session: capturedSession,
       bundleHash: bundleRes.bundleHash,
       chunkCount: bundleRes.chunkCount,
       repoPath: args.repoPath ? path.resolve(String(args.repoPath)) : undefined
@@ -239,8 +261,13 @@ export function createMcpHandler({
         mergedIr = mergeCapabilities(allCandidates, {
           baseUrl: bundleRes.baseUrl,
           apiBaseUrls: [...apiBaseUrls],
+          unresolved: allUnresolved,
+          prefixHints: allPrefixHints,
+          staticAuthHints,
+          session: capturedSession,
           bundleHash: bundleRes.bundleHash,
-          chunkCount: bundleRes.chunkCount
+          chunkCount: bundleRes.chunkCount,
+          repoPath: args.repoPath ? path.resolve(String(args.repoPath)) : undefined
         });
         verifyReport = await verifyReadCapabilities({ ir: mergedIr, session: capturedSession });
       }
@@ -265,7 +292,10 @@ export function createMcpHandler({
       baseUrl: mergedIr.target.baseUrl,
       elapsedMs: Math.round(performance.now() - t0),
       chunksAnalyzed: bundleRes.chunkCount,
+      apiBaseUrls: mergedIr.target.apiBaseUrls,
+      authHints: mergedIr.target.authHints,
       stats: mergedIr.stats,
+      unresolvedCount: (mergedIr.unresolved || []).length,
       session: redactSession(capturedSession),
       readiness: verifyReport?.readinessSummary || undefined,
       personalCapabilityGraph,
@@ -287,7 +317,7 @@ export function createMcpHandler({
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {}, resources: {}, prompts: {} },
-          serverInfo: { name: 'webgraft', version: '0.1.0' }
+          serverInfo: { name: 'webgraft', version: '0.2.0' }
         }
       };
     }
@@ -433,10 +463,15 @@ export function createMcpHandler({
               protocol: cap.protocol,
               operationName: cap.operationName,
               safety: cap.safety,
+              safetyConflict: Boolean(cap.safetyConflict),
+              safetyEvidence: cap.safetyEvidence || undefined,
               recommendedTool: cap.safety === 'READ' || cap.safety === 'READ_POST' ? 'run_read' : 'run_write',
               readiness: cap.readiness || undefined,
               requiresCsrf: cap.requiresCsrf,
               confidence: cap.confidence,
+              confidenceEvidence: cap.confidenceEvidence || undefined,
+              schemaCompleteness: cap.schemaCompleteness || undefined,
+              schemaSources: cap.schemaSources || undefined,
               evidence: cap.evidence,
               description: cap.description,
               pathParams: cap.pathParams,

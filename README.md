@@ -5,7 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#quick-start)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#verified-benchmarks--real-world-blind-tests)
-[![Tests](https://img.shields.io/badge/Tests-8%2F8%20passing-22c55e.svg)](#quick-start)
+[![Tests](https://img.shields.io/badge/Tests-11%2F11%20passing-22c55e.svg)](#quick-start)
+[![CI](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-1%20(oxc--parser)-38bdf8.svg)](#quick-start)
 
 > **Turn the fragmented internal portals & legacy ERPs you have access to into an invisible, permission-scoped Personal Capability Graph inside your AI Agent — 100×–350× faster pure-HTTP execution, fail-closed human confirmation, and zero new dashboards.**
@@ -60,12 +61,14 @@ Same 3-step authenticated ERP workflow (REST list + POST search + GraphQL query)
 
 ### 2. Cold Blind Tests on Live Production Web Apps (`npm run blind-test`, zero source code)
 
-| Live Production Target | Bundler / Stack | Real APIs Discovered | False Positives | Elapsed |
+| Live Production Target | Bundler / Stack | Real APIs Discovered | Endpoint False Positives | Elapsed |
 |---|---|---|---|---|
 | `preview.pro.ant.design` | Webpack 5 + Umi + React | **25 APIs** (36 chunks, 38 vendor skipped) | **0** | 7.8s |
 | `panjiachen.github.io/vue-element-admin` | Webpack 4 + Vue CLI (inline map) | **14 APIs** (76 lazy chunks auto-discovered) | **0** | 5.8s |
 | `www.vben.pro` | Vite 6 + Rolldown + Vue 3 | **41 CRUD APIs** (100 concurrent chunks) | **0** | 2.2s |
 | `app.cal.com/auth/login` | Next.js App Router | **6 APIs** (static `.md`/`/_head` filtered) | **0** | 3.1s |
+
+> **Scope of "0 False Positives" & Cold-Extraction Safety Boundary**: `0` applies strictly to **API endpoint discovery** (separating real business endpoints from vendor/static noise). In unauthenticated cold static extraction (`webgraft analyze`), heuristic `safety` tiers (`READ` / `READ_POST` / `WRITE` / `DANGEROUS_WRITE`) are **advisory only** and must **never** be treated as a standalone unattended write-safety gate. WebGraft surfaces `safetyConflict`, `safetyEvidence`, `schemaCompleteness`, `unresolved` dynamic-prefix paths, and explicit `authHints` (`authCaptured: false` until login) — and fails closed on `GET` + mutating-verb conflicts and unknown `POST` endpoints.
 
 ---
 

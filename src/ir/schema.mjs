@@ -2,26 +2,70 @@ import crypto from 'node:crypto';
 
 export const VALID_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
-const READ_POST_WORDS = new Set([
-  'list', 'query', 'search', 'page', 'paged', 'get', 'find', 'detail', 'details',
-  'info', 'fetch', 'overview', 'summary', 'count', 'stats', 'stat', 'report',
-  'export', 'check', 'validate', 'verify', 'preview', 'lookup', 'select', 'tree',
-  'options'
+const READ_VERBS = new Set([
+  'get', 'query', 'list', 'search', 'find', 'fetch', 'lookup', 'select',
+  'count', 'check', 'validate', 'verify', 'preview', 'load', 'read',
+  'show', 'view', 'describe', 'export', 'download', 'whoami'
 ]);
 
-const DANGEROUS_WRITE_WORDS = new Set([
+const READ_NOUNS = new Set([
+  'detail', 'details', 'info', 'summary', 'overview', 'stat', 'stats',
+  'tree', 'options', 'page', 'paged', 'initial', 'bootstrap', 'meta', 'metadata',
+  'i18n', 'locale'
+]);
+
+const DANGEROUS_VERBS = new Set([
   'delete', 'del', 'remove', 'rm', 'drop', 'purge', 'destroy', 'wipe', 'truncate',
   'refund', 'pay', 'charge', 'transfer', 'payout', 'withdraw',
-  'ban', 'revoke', 'reset', 'password', 'secret', 'token', 'role', 'roles', 'permission', 'permissions'
+  'ban', 'revoke', 'reset', 'kill', 'terminate', 'force'
 ]);
 
-const WRITE_WORDS = new Set([
+const WRITE_VERBS = new Set([
   'create', 'add', 'new', 'insert', 'save', 'update', 'edit', 'modify', 'set',
-  'put', 'patch', 'approve', 'reject', 'cancel', 'submit', 'commit', 'publish',
-  'archive', 'sync', 'import', 'upload', 'assign', 'enable', 'disable', 'toggle',
-  'bind', 'unbind', 'login', 'logout', 'register',
-  ...DANGEROUS_WRITE_WORDS
+  'put', 'patch', 'upsert', 'approve', 'reject', 'cancel', 'submit', 'commit',
+  'publish', 'unpublish', 'archive', 'unarchive', 'sync', 'import', 'upload',
+  'assign', 'unassign', 'enable', 'disable', 'toggle', 'bind', 'unbind',
+  'start', 'stop', 'pause', 'resume', 'restart', 'send', 'notify', 'push',
+  'dispatch', 'trigger', 'exec', 'execute', 'run', 'invoke', 'dial', 'hangup',
+  'login', 'logout', 'signin', 'signout', 'register', 'grant', 'close', 'open',
+  'lock', 'unlock', 'move', 'copy', 'clone', 'merge', 'split', 'retry', 'redo',
+  'rollback'
 ]);
+
+// Verbs that strongly signal mutation when found on a GET/HEAD/OPTIONS endpoint
+const GET_CONFLICT_WRITE_VERBS = new Set([
+  'set', 'update', 'edit', 'modify', 'save', 'create', 'add', 'insert', 'upsert',
+  'approve', 'reject', 'cancel', 'submit', 'commit', 'publish', 'unpublish',
+  'archive', 'unarchive', 'sync', 'import', 'upload', 'assign', 'unassign',
+  'enable', 'disable', 'toggle', 'bind', 'unbind', 'start', 'stop', 'pause',
+  'resume', 'restart', 'send', 'notify', 'push', 'dispatch', 'trigger',
+  'exec', 'execute', 'run', 'grant', 'rollback', 'dial', 'hangup',
+  ...DANGEROUS_VERBS
+]);
+
+// Sensitive nouns only escalate to DANGEROUS_WRITE when paired with a mutating verb or destructive HTTP method
+const SENSITIVE_NOUNS = new Set([
+  'password', 'passwd', 'secret', 'secrets', 'role', 'roles',
+  'permission', 'permissions', 'perm', 'perms', 'privilege', 'acl',
+  'authz', 'credential', 'credentials', 'apikey'
+]);
+
+const TOKEN_NOUNS = new Set([
+  'token', 'tokens', 'jwt', 'jwttoken', 'accesstoken', 'authtoken', 'csrftoken', 'refreshtoken'
+]);
+
+const EXTRACTION_RANK = {
+  openapi: 6,
+  runtime: 5,
+  'graphql-tag': 5,
+  'trpc-call': 5,
+  'direct-call': 4,
+  'wrapper-call': 3,
+  'object-literal': 2,
+  'string-constant': 1
+};
+
+const KNOWN_API_PREFIX_RE = /^\/(?:api|rest|rpc|trpc|gateway|open-?api|v\d+)(?:\/|$)|^\/[a-zA-Z0-9_-]+\/(?:api|gateway)(?:\/|$)/i;
 
 function splitIdentifierWords(str) {
   return String(str || '')
@@ -42,19 +86,30 @@ export function normalizeUrlTemplate(rawUrl, baseUrl = '') {
   let u = rawUrl.trim();
   if (!u) return null;
 
-  // Strip query string if accidentally baked in, keeping path clean
-  let inlineQueryKeys = [];
+  // Strip query string if baked in, keeping path clean while capturing query param hints
+  const inlineQueryKeys = [];
+  const inlineQueryParams = {};
   const qIdx = u.indexOf('?');
   if (qIdx !== -1) {
     const qs = u.slice(qIdx + 1);
     for (const pair of qs.split('&')) {
-      const [k] = pair.split('=');
-      if (k && !k.includes('${') && !k.includes(':')) inlineQueryKeys.push(k.trim());
+      const eqIdx = pair.indexOf('=');
+      const rawK = eqIdx === -1 ? pair : pair.slice(0, eqIdx);
+      const rawV = eqIdx === -1 ? '' : pair.slice(eqIdx + 1);
+      const k = rawK.trim();
+      if (k && !k.includes('${') && !k.includes(':')) {
+        inlineQueryKeys.push(k);
+        inlineQueryParams[k] = {
+          type: 'string',
+          required: false,
+          example: rawV ? rawV.trim() : undefined
+        };
+      }
     }
     u = u.slice(0, qIdx);
   }
 
-  // Strip origin if same-origin or parse pathname for absolute URLs
+  // Strip origin or prepend baseUrl cleanly (fixing v0.1 bug where leading "/" skipped baseUrl!)
   let origin = '';
   if (/^https?:\/\//i.test(u)) {
     try {
@@ -64,8 +119,25 @@ export function normalizeUrlTemplate(rawUrl, baseUrl = '') {
     } catch {
       return null;
     }
-  } else if (baseUrl && !u.startsWith('/')) {
-    u = `${baseUrl.replace(/\/+$/, '')}/${u.replace(/^\/+/, '')}`;
+  } else if (baseUrl) {
+    let cleanBase = String(baseUrl).trim();
+    if (/^https?:\/\//i.test(cleanBase)) {
+      try {
+        const parsedBase = new URL(cleanBase);
+        origin = parsedBase.origin;
+        cleanBase = parsedBase.pathname.replace(/\/+$/, '');
+      } catch {
+        cleanBase = '';
+      }
+    } else {
+      cleanBase = cleanBase.replace(/\/+$/, '');
+    }
+    const cleanPath = u.startsWith('/') ? u : `/${u}`;
+    if (cleanBase && cleanBase !== '/' && cleanPath !== cleanBase && !cleanPath.startsWith(`${cleanBase}/`)) {
+      u = `${cleanBase}${cleanPath}`;
+    } else {
+      u = cleanPath;
+    }
   } else if (!u.startsWith('/')) {
     return null;
   }
@@ -100,7 +172,8 @@ export function normalizeUrlTemplate(rawUrl, baseUrl = '') {
     pathTemplate: u,
     origin,
     pathParams,
-    inlineQueryKeys
+    inlineQueryKeys,
+    inlineQueryParams
   };
 }
 
@@ -118,22 +191,196 @@ export function canonicalEndpointKey(method, pathTemplate, operationName = '') {
   return `${String(method || 'GET').toUpperCase()} ${genericPath}${op}`;
 }
 
-export function classifySafety({ method, pathTemplate, symbolName = '', operationName = '', graphqlType = '' }) {
+/**
+ * Detailed safety classification with verb semantics, HTTP-method conflict detection
+ * (fail-closed on GET + mutating verb), and transparent safetyEvidence.
+ */
+export function classifySafetyDetailed({
+  method,
+  pathTemplate,
+  symbolName = '',
+  operationName = '',
+  graphqlType = '',
+  evidence = []
+}) {
   const m = String(method || 'GET').toUpperCase();
-  const words = splitIdentifierWords(`${pathTemplate} ${symbolName} ${operationName}`);
-  const isDangerous = words.some((w) => DANGEROUS_WRITE_WORDS.has(w));
+  const pathWords = splitIdentifierWords(pathTemplate);
+  const symbolWords = splitIdentifierWords(`${symbolName} ${operationName}`);
+  const words = [...pathWords, ...symbolWords];
+  const staticOnly = !evidence.includes('runtime') && !evidence.includes('openapi');
 
-  if (graphqlType === 'query') return 'READ';
-  if (graphqlType === 'mutation') return isDangerous ? 'DANGEROUS_WRITE' : 'WRITE';
-  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return 'READ';
-  if (m === 'DELETE') return 'DANGEROUS_WRITE';
-  if (m === 'PUT' || m === 'PATCH') return isDangerous ? 'DANGEROUS_WRITE' : 'WRITE';
+  const unique = (arr) => [...new Set(arr)];
+  const readVerbs = unique(words.filter((w) => READ_VERBS.has(w)));
+  const readNouns = unique(words.filter((w) => READ_NOUNS.has(w)));
+  const dangerousVerbs = unique(words.filter((w) => DANGEROUS_VERBS.has(w)));
+  const writeVerbs = unique(words.filter((w) => WRITE_VERBS.has(w)));
+  const getConflictWriteVerbs = unique(words.filter((w) => GET_CONFLICT_WRITE_VERBS.has(w)));
+  const sensitiveNouns = unique(words.filter((w) => SENSITIVE_NOUNS.has(w)));
+  const tokenNouns = unique(words.filter((w) => TOKEN_NOUNS.has(w)));
 
-  // POST: classify intelligently using path + symbol + GraphQL operation name
-  if (isDangerous) return 'DANGEROUS_WRITE';
-  if (words.some((w) => WRITE_WORDS.has(w))) return 'WRITE';
-  if (words.some((w) => READ_POST_WORDS.has(w))) return 'READ_POST';
-  return 'WRITE'; // Safe by default
+  const source =
+    symbolWords.length > 0 && pathWords.length > 0
+      ? 'path+symbol'
+      : symbolWords.length > 0
+        ? 'symbol'
+        : 'path';
+
+  const makeResult = (safety, rule, matchedTokens, summary, { conflict = false, needsReview = false } = {}) => ({
+    safety,
+    safetyConflict: conflict,
+    safetyNeedsReview: needsReview || conflict,
+    safetyEvidence: {
+      rule,
+      method: m,
+      matchedTokens,
+      source,
+      staticOnly,
+      summary
+    }
+  });
+
+  if (graphqlType === 'query') {
+    return makeResult('READ', 'graphql_query', ['query'], 'GraphQL query operation');
+  }
+  if (graphqlType === 'mutation') {
+    const isDanger = dangerousVerbs.length > 0 || sensitiveNouns.length > 0;
+    return makeResult(
+      isDanger ? 'DANGEROUS_WRITE' : 'WRITE',
+      isDanger ? 'graphql_dangerous_mutation' : 'graphql_mutation',
+      isDanger ? unique([...dangerousVerbs, ...sensitiveNouns]) : ['mutation'],
+      isDanger ? `GraphQL mutation matched sensitive/destructive token(s)` : 'GraphQL mutation operation'
+    );
+  }
+
+  // GET / HEAD / OPTIONS: check for mutating verb conflict (e.g. GET /.../callingSetAgentInfo)
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') {
+    const isTokenFetchPath =
+      tokenNouns.length > 0 &&
+      dangerousVerbs.length === 0 &&
+      pathWords.length > 0 &&
+      TOKEN_NOUNS.has(pathWords[pathWords.length - 1]);
+
+    if (getConflictWriteVerbs.length > 0 && !isTokenFetchPath) {
+      // Check if an explicit read verb precedes the write token in the same identifier stream (e.g. getUpdateLogs, listSendHistory)
+      const isReadPrefixed = (tokenList) => {
+        const firstReadIdx = tokenList.findIndex((w) => READ_VERBS.has(w));
+        const firstWriteIdx = tokenList.findIndex((w) => GET_CONFLICT_WRITE_VERBS.has(w));
+        return firstReadIdx !== -1 && firstWriteIdx !== -1 && firstReadIdx < firstWriteIdx;
+      };
+      const conflictInPath = pathWords.some((w) => GET_CONFLICT_WRITE_VERBS.has(w)) && !isReadPrefixed(pathWords);
+      const conflictInSymbol = symbolWords.some((w) => GET_CONFLICT_WRITE_VERBS.has(w)) && !isReadPrefixed(symbolWords);
+
+      if (conflictInPath || conflictInSymbol) {
+        const isDanger =
+          dangerousVerbs.length > 0 || (getConflictWriteVerbs.length > 0 && (sensitiveNouns.length > 0 || tokenNouns.length > 0));
+        const escalated = isDanger ? 'DANGEROUS_WRITE' : 'WRITE';
+        const matched = unique([...dangerousVerbs, ...getConflictWriteVerbs, ...sensitiveNouns]);
+        return makeResult(
+          escalated,
+          'http_method_verb_conflict',
+          matched,
+          `${m} endpoint contains mutating verb(s) [${getConflictWriteVerbs.join(', ')}]; escalated to ${escalated} (fail-closed) pending human review`,
+          { conflict: true, needsReview: true }
+        );
+      }
+    }
+    return makeResult(
+      'READ',
+      readVerbs.length > 0 || readNouns.length > 0 ? 'http_get_read_verb' : 'http_get_method',
+      unique([...readVerbs, ...readNouns]),
+      `${m} endpoint with read semantics`
+    );
+  }
+
+  if (m === 'DELETE') {
+    const hasOnlyReadVerb = readVerbs.length > 0 && dangerousVerbs.length === 0 && writeVerbs.length === 0;
+    return makeResult(
+      'DANGEROUS_WRITE',
+      hasOnlyReadVerb ? 'http_delete_read_conflict' : 'http_delete_method',
+      hasOnlyReadVerb ? readVerbs : unique(['delete', ...dangerousVerbs]),
+      hasOnlyReadVerb
+        ? `DELETE endpoint matched read verb(s) [${readVerbs.join(', ')}]; kept DANGEROUS_WRITE (fail-closed)`
+        : 'HTTP DELETE treated as DANGEROUS_WRITE',
+      { conflict: hasOnlyReadVerb, needsReview: hasOnlyReadVerb }
+    );
+  }
+
+  if (m === 'PUT' || m === 'PATCH') {
+    const isDanger = dangerousVerbs.length > 0 || sensitiveNouns.length > 0 || tokenNouns.length > 0;
+    const hasOnlyReadVerb = readVerbs.length > 0 && writeVerbs.length === 0 && dangerousVerbs.length === 0;
+    return makeResult(
+      isDanger ? 'DANGEROUS_WRITE' : 'WRITE',
+      hasOnlyReadVerb
+        ? 'http_write_read_conflict'
+        : isDanger
+          ? 'http_write_sensitive_resource'
+          : 'http_write_method',
+      isDanger ? unique([...dangerousVerbs, ...sensitiveNouns, ...tokenNouns]) : writeVerbs.length ? writeVerbs : [m.toLowerCase()],
+      hasOnlyReadVerb
+        ? `${m} endpoint matched read verb(s) [${readVerbs.join(', ')}]; kept ${isDanger ? 'DANGEROUS_WRITE' : 'WRITE'} (fail-closed)`
+        : isDanger
+          ? `${m} targets destructive or sensitive resource`
+          : `HTTP ${m} mutating operation`,
+      { conflict: hasOnlyReadVerb, needsReview: hasOnlyReadVerb }
+    );
+  }
+
+  // POST: verb-first classification (sensitive nouns alone do NOT override read/token-fetch endpoints!)
+  if (dangerousVerbs.length > 0) {
+    return makeResult(
+      'DANGEROUS_WRITE',
+      'post_dangerous_verb',
+      unique([...dangerousVerbs, ...sensitiveNouns, ...tokenNouns]),
+      `POST matched destructive verb(s) [${dangerousVerbs.join(', ')}]`
+    );
+  }
+  if (writeVerbs.length > 0 && (sensitiveNouns.length > 0 || tokenNouns.length > 0)) {
+    const matched = unique([...writeVerbs, ...sensitiveNouns, ...tokenNouns]);
+    return makeResult(
+      'DANGEROUS_WRITE',
+      'post_mutating_sensitive_resource',
+      matched,
+      `POST mutating verb(s) [${writeVerbs.join(', ')}] combined with sensitive resource [${unique([...sensitiveNouns, ...tokenNouns]).join(', ')}]`
+    );
+  }
+  if (writeVerbs.length > 0) {
+    return makeResult(
+      'WRITE',
+      'post_write_verb',
+      writeVerbs,
+      `POST matched write verb(s) [${writeVerbs.join(', ')}]`
+    );
+  }
+  if (readVerbs.length > 0 || readNouns.length > 0) {
+    const matched = unique([...readVerbs, ...readNouns]);
+    return makeResult(
+      'READ_POST',
+      'post_read_semantics',
+      matched,
+      `POST matched read token(s) [${matched.join(', ')}]`
+    );
+  }
+  if (tokenNouns.length > 0) {
+    return makeResult(
+      'READ_POST',
+      'post_token_acquisition',
+      tokenNouns,
+      `POST token acquisition endpoint [${tokenNouns.join(', ')}] without destructive verb; classified as READ_POST (advisory in cold scan)`
+    );
+  }
+
+  // Fail-closed default for unknown POST endpoints
+  return makeResult(
+    'WRITE',
+    'unknown_post_default_write',
+    [],
+    'Unknown POST semantics; defaulting to WRITE (fail-closed) pending confirmation',
+    { needsReview: true }
+  );
+}
+
+export function classifySafety(input) {
+  return classifySafetyDetailed(input).safety;
 }
 
 export function isMutatingSafety(safety) {
@@ -176,40 +423,447 @@ function mergeParamMaps(target = {}, incoming = {}) {
   return out;
 }
 
-export function computeConfidence(evidenceSet) {
-  const hasOpenApi = evidenceSet.has('openapi');
-  const hasRepo = evidenceSet.has('repo');
-  const hasRuntime = evidenceSet.has('runtime');
-  const hasBundle = evidenceSet.has('bundle');
-  if ((hasRepo || hasOpenApi) && hasRuntime) return 0.99;
-  if (hasOpenApi && hasBundle) return 0.97;
-  if (hasRepo && hasBundle) return 0.95;
-  if (hasOpenApi) return 0.94;
-  if (hasBundle && hasRuntime) return 0.92;
-  if (hasRepo) return 0.88;
-  if (hasRuntime) return 0.82;
-  if (hasBundle) return 0.72;
-  return 0.5;
+function pickStrongerExtractionKind(a, b) {
+  if (!a) return b || 'wrapper-call';
+  if (!b) return a;
+  return (EXTRACTION_RANK[b] || 0) > (EXTRACTION_RANK[a] || 0) ? b : a;
 }
 
 /**
- * Merge raw capability candidates from bundle AST, source repo, and runtime capture
- * into a unified, deduplicated Capability Graph IR.
+ * Differentiated confidence scoring with transparent evidence factors:
+ * - Multi-source fusion retains 0.92..0.99 high-trust tiers
+ * - Cold bundle-only differentiates: direct-call > wrapper-call > object-literal > string-constant
+ */
+export function computeConfidenceDetailed(evidenceSet, ctx = {}) {
+  const ev = evidenceSet instanceof Set ? evidenceSet : new Set(evidenceSet || []);
+  const hasOpenApi = ev.has('openapi');
+  const hasRepo = ev.has('repo');
+  const hasRuntime = ev.has('runtime');
+  const hasBundle = ev.has('bundle');
+  const sources = [...ev];
+
+  if ((hasRepo || hasOpenApi) && hasRuntime) {
+    return {
+      confidence: 0.99,
+      confidenceEvidence: {
+        tier: 'multi-source-verified',
+        evidenceSources: sources,
+        factors: ['source-or-openapi+runtime(0.99)']
+      }
+    };
+  }
+  if (hasOpenApi && hasBundle) {
+    return {
+      confidence: 0.97,
+      confidenceEvidence: {
+        tier: 'openapi+bundle',
+        evidenceSources: sources,
+        factors: ['openapi+bundle(0.97)']
+      }
+    };
+  }
+  if (hasRepo && hasBundle) {
+    return {
+      confidence: 0.95,
+      confidenceEvidence: {
+        tier: 'repo+bundle',
+        evidenceSources: sources,
+        factors: ['repo+bundle(0.95)']
+      }
+    };
+  }
+  if (hasOpenApi) {
+    return {
+      confidence: 0.94,
+      confidenceEvidence: {
+        tier: 'openapi',
+        evidenceSources: sources,
+        factors: ['openapi(0.94)']
+      }
+    };
+  }
+  if (hasBundle && hasRuntime) {
+    return {
+      confidence: 0.92,
+      confidenceEvidence: {
+        tier: 'bundle+runtime',
+        evidenceSources: sources,
+        factors: ['bundle+runtime(0.92)']
+      }
+    };
+  }
+  if (hasRepo) {
+    return {
+      confidence: 0.88,
+      confidenceEvidence: {
+        tier: 'repo',
+        evidenceSources: sources,
+        factors: ['repo(0.88)']
+      }
+    };
+  }
+  if (hasRuntime) {
+    return {
+      confidence: 0.82,
+      confidenceEvidence: {
+        tier: 'runtime',
+        evidenceSources: sources,
+        factors: ['runtime(0.82)']
+      }
+    };
+  }
+  if (hasBundle) {
+    const kind = ctx.extractionKind || 'wrapper-call';
+    const baseByKind = {
+      'graphql-tag': 0.84,
+      'trpc-call': 0.84,
+      'direct-call': 0.8,
+      'wrapper-call': 0.74,
+      'object-literal': 0.6,
+      'string-constant': 0.48
+    };
+    let score = baseByKind[kind] ?? 0.72;
+    const factors = [`extraction:${kind}(${score.toFixed(2)})`];
+    if (ctx.methodExplicit) {
+      score += 0.04;
+      factors.push('explicit-method(+0.04)');
+    }
+    if (ctx.hasParams) {
+      score += 0.03;
+      factors.push('params-extracted(+0.03)');
+    }
+    if (ctx.safetyConflict) {
+      score -= 0.04;
+      factors.push('safety-conflict(-0.04)');
+    }
+    if (ctx.unresolvedPrefix) {
+      score -= 0.1;
+      factors.push('unresolved-prefix(-0.10)');
+    }
+    const clamped = Math.round(Math.min(0.88, Math.max(0.35, score)) * 100) / 100;
+    return {
+      confidence: clamped,
+      confidenceEvidence: {
+        tier: kind,
+        evidenceSources: sources,
+        factors
+      }
+    };
+  }
+
+  return {
+    confidence: 0.5,
+    confidenceEvidence: {
+      tier: 'unknown',
+      evidenceSources: sources,
+      factors: ['fallback(0.50)']
+    }
+  };
+}
+
+export function computeConfidence(evidenceSet, ctx = {}) {
+  return computeConfidenceDetailed(evidenceSet, ctx).confidence;
+}
+
+export function computeSchemaCompleteness(cap) {
+  const pathCount = Object.keys(cap.pathParams || {}).length;
+  const queryCount = Object.keys(cap.queryParams || {}).length;
+  const bodyCount = Object.keys(cap.bodyParams || {}).length;
+  const sources = [...new Set(cap.schemaSources || [])];
+  const evidence = new Set(cap.evidence || []);
+  const expectsBody = ['POST', 'PUT', 'PATCH'].includes(String(cap.method || '').toUpperCase()) || cap.protocol === 'graphql';
+  const hasAuthoritative = sources.includes('openapi') || sources.includes('repo-ts') || sources.includes('graphql');
+
+  if (sources.includes('openapi')) {
+    return { schemaCompleteness: 'full', schemaSources: sources };
+  }
+  if (hasAuthoritative) {
+    if (!expectsBody || bodyCount > 0) {
+      return { schemaCompleteness: 'full', schemaSources: sources };
+    }
+    return { schemaCompleteness: pathCount > 0 || queryCount > 0 ? 'partial' : 'none', schemaSources: sources };
+  }
+
+  if (expectsBody) {
+    if (bodyCount > 0) {
+      if (evidence.has('runtime') && sources.includes('bundle-callsite')) {
+        return { schemaCompleteness: 'full', schemaSources: sources };
+      }
+      return { schemaCompleteness: 'partial', schemaSources: sources };
+    }
+    return { schemaCompleteness: pathCount > 0 || queryCount > 0 ? 'partial' : 'none', schemaSources: sources };
+  }
+
+  if (pathCount > 0 || queryCount > 0) {
+    if (evidence.has('runtime') && (sources.includes('bundle-callsite') || sources.includes('repo-ts'))) {
+      return { schemaCompleteness: 'full', schemaSources: sources };
+    }
+    return { schemaCompleteness: 'partial', schemaSources: sources };
+  }
+  if (evidence.has('runtime')) {
+    return { schemaCompleteness: 'full', schemaSources: sources };
+  }
+  return { schemaCompleteness: 'none', schemaSources: sources };
+}
+
+/**
+ * Build explicit non-secret authHints for the IR so cold extraction clearly explains
+ * why auth wasn't captured and what to do next instead of emitting an ambiguous "{}".
+ */
+export function buildAuthHints({ session = null, staticAuthHints = null, explicitAuthHints = null, reason = '' } = {}) {
+  if (explicitAuthHints && typeof explicitAuthHints === 'object' && typeof explicitAuthHints.authCaptured === 'boolean') {
+    return explicitAuthHints;
+  }
+
+  const detectedHeaders = [...new Set(staticAuthHints?.detectedHeaders || [])];
+  const detectedTokenKeys = [...new Set(staticAuthHints?.detectedTokenKeys || [])];
+  const usesCredentials = Boolean(staticAuthHints?.usesCredentials);
+  const detectedStaticSchemes = [
+    ...(usesCredentials ? ['cookie'] : []),
+    ...detectedHeaders
+  ];
+
+  const hasCapturedSession = Boolean(
+    session &&
+      ((Array.isArray(session.cookies) && session.cookies.length > 0) ||
+        session.bearerToken ||
+        session.csrfToken ||
+        (session.extraHeaders && Object.keys(session.extraHeaders).length > 0))
+  );
+
+  if (hasCapturedSession) {
+    const schemes = [];
+    if (session.cookies?.length) schemes.push('cookie');
+    if (session.bearerToken) schemes.push('bearer');
+    if (session.csrfToken) schemes.push('csrf');
+    if (session.extraHeaders) {
+      for (const h of Object.keys(session.extraHeaders)) schemes.push(h.toLowerCase());
+    }
+    return {
+      authCaptured: true,
+      schemes: [...new Set(schemes)],
+      cookieNames: (session.cookies || []).map((c) => c.name),
+      headerNames: [
+        ...(session.csrfHeaderName ? [session.csrfHeaderName] : []),
+        ...Object.keys(session.extraHeaders || {})
+      ],
+      hasBearerToken: Boolean(session.bearerToken),
+      hasCsrfToken: Boolean(session.csrfToken),
+      detectedStaticSchemes
+    };
+  }
+
+  return {
+    authCaptured: false,
+    reason:
+      reason ||
+      'No authenticated browser session was captured (cold static extraction only). This does NOT imply the target requires no authentication.',
+    detectedStaticSchemes,
+    detectedTokenKeys: detectedTokenKeys.length > 0 ? detectedTokenKeys : undefined,
+    usesCredentials,
+    nextSteps: [
+      'Capture a live session interactively: webgraft connect <url> --headed --verify',
+      'Or attach to an already logged-in Chrome (port 9222): webgraft connect <url> --attach 9222 --verify',
+      'Run webgraft verify after login to probe READ endpoints and map role-scoped RBAC boundaries'
+    ]
+  };
+}
+
+function aggregateApiBaseUrls(explicitBaseUrls = [], capabilities = [], unresolved = [], prefixHints = []) {
+  const out = [];
+  const seen = new Set();
+  const add = (val) => {
+    if (!val || typeof val !== 'string') return;
+    const clean = val.trim().replace(/\/+$/, '');
+    if (!clean || clean === '/' || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+
+  // 1. Explicit origins & baseURLs first (preserves http(s):// origins for resolveApiOrigin)
+  for (const b of explicitBaseUrls || []) add(b);
+  for (const ph of prefixHints || []) {
+    if (!ph.dynamic && ph.prefix) add(ph.prefix);
+  }
+
+  // 2. Infer multi-gateway / API path prefixes from extracted capability paths
+  const prefixPatterns = [
+    /^(\/(?:api|rest|rpc|trpc|open-?api)(?:\/v\d+)?)(?=\/)/i,
+    /^(\/[a-zA-Z0-9_-]+\/gateway(?:\/v\d+)?)(?=\/)/i,
+    /^(\/gateway(?:\/v\d+)?)(?=\/)/i,
+    /^(\/[a-zA-Z0-9_-]+\/api(?:\/v\d+)?)(?=\/)/i,
+    /^(\/v\d+)(?=\/)/i
+  ];
+
+  const allPaths = [
+    ...(capabilities || []).map((c) => c.pathTemplate),
+    ...(unresolved || []).map((u) => u.rawPath)
+  ].filter(Boolean);
+
+  for (const p of allPaths) {
+    for (const re of prefixPatterns) {
+      const m = p.match(re);
+      if (m) {
+        add(m[1]);
+        break;
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Merge raw capability candidates from bundle AST, source repo, OpenAPI, and runtime capture
+ * into a unified, deduplicated Capability Graph IR (including unresolved dynamic-prefix queue).
  */
 export function mergeCapabilities(candidates, meta = {}) {
   const byKey = new Map();
+  const unresolvedByKey = new Map();
 
-  for (const cand of candidates) {
+  const prefixHints = Array.isArray(meta.prefixHints) ? meta.prefixHints : [];
+  const dynamicPrefixHints = prefixHints.filter((h) => h.dynamic);
+  const staticPathWrappers = prefixHints.filter((h) => !h.dynamic && h.paramKey === 'path');
+  const dynamicPathWrappers = dynamicPrefixHints.filter((h) => h.paramKey === 'path');
+  const explicitBaseUrls = Array.isArray(meta.apiBaseUrls) ? meta.apiBaseUrls : [];
+
+  function pushUnresolved(item) {
+    const method = normalizeMethod(item.method) || 'GET';
+    const rawWithQs = String(item.rawPath || item.url || item.pathTemplate || '').trim();
+    if (!rawWithQs) return;
+
+    // Extract inline query params if present
+    let cleanRawPath = rawWithQs;
+    const inlineQueryParams = {};
+    const qIdx = rawWithQs.indexOf('?');
+    if (qIdx !== -1) {
+      const qs = rawWithQs.slice(qIdx + 1);
+      for (const pair of qs.split('&')) {
+        const eqIdx = pair.indexOf('=');
+        const k = (eqIdx === -1 ? pair : pair.slice(0, eqIdx)).trim();
+        const v = eqIdx === -1 ? '' : pair.slice(eqIdx + 1).trim();
+        if (k && !k.includes('${') && !k.includes(':')) {
+          inlineQueryParams[k] = { type: 'string', required: false, example: v || undefined };
+        }
+      }
+      cleanRawPath = rawWithQs.slice(0, qIdx);
+    }
+
+    const templateNoQs = String(item.pathTemplate || cleanRawPath).split('?')[0];
+    const dedupeKey = `${method} ${templateNoQs} ${item.prefixTemplate || ''}`;
+    const queryParams = mergeParamMaps(inlineQueryParams, item.queryParams || {});
+    const bodyParams = { ...(item.bodyParams || {}) };
+    const evidence = new Set(item.evidence || ['bundle']);
+    const schemaSources = [...new Set(item.schemaSources || [])];
+    const safetyInfo = classifySafetyDetailed({
+      method,
+      pathTemplate: cleanRawPath,
+      symbolName: item.symbolName || '',
+      operationName: item.operationName || '',
+      evidence: [...evidence]
+    });
+    const confInfo = computeConfidenceDetailed(evidence, {
+      extractionKind: item.extractionKind || 'object-literal',
+      methodExplicit: Boolean(item.methodExplicit),
+      hasParams: Object.keys(queryParams).length > 0 || Object.keys(bodyParams).length > 0,
+      safetyConflict: safetyInfo.safetyConflict,
+      unresolvedPrefix: true
+    });
+    const candidatePrefixes = [
+      ...new Set([
+        ...(item.prefixTemplate ? [item.prefixTemplate] : []),
+        ...dynamicPrefixHints.map((h) => h.prefix),
+        ...explicitBaseUrls
+      ])
+    ];
+
+    const existing = unresolvedByKey.get(dedupeKey);
+    if (!existing) {
+      const entry = {
+        method,
+        rawPath: cleanRawPath,
+        pathTemplate: templateNoQs,
+        prefixTemplate: item.prefixTemplate || undefined,
+        unresolvedPrefix: true,
+        reason: item.reason || 'Request prefix could not be statically resolved',
+        candidatePrefixes,
+        symbolName: item.symbolName || undefined,
+        safety: safetyInfo.safety,
+        safetyConflict: safetyInfo.safetyConflict,
+        safetyNeedsReview: safetyInfo.safetyNeedsReview,
+        safetyEvidence: safetyInfo.safetyEvidence,
+        queryParams,
+        bodyParams,
+        evidence: [...evidence],
+        extractionKind: item.extractionKind || 'object-literal',
+        sources: item.sourceFile ? [item.sourceFile] : [],
+        confidence: confInfo.confidence,
+        confidenceEvidence: confInfo.confidenceEvidence,
+        schemaSources
+      };
+      entry.schemaCompleteness = computeSchemaCompleteness(entry).schemaCompleteness;
+      unresolvedByKey.set(dedupeKey, entry);
+    } else {
+      existing.queryParams = mergeParamMaps(existing.queryParams, queryParams);
+      existing.bodyParams = mergeParamMaps(existing.bodyParams, bodyParams);
+      if (item.sourceFile && !existing.sources.includes(item.sourceFile)) {
+        existing.sources.push(item.sourceFile);
+      }
+      existing.candidatePrefixes = [...new Set([...existing.candidatePrefixes, ...candidatePrefixes])];
+    }
+  }
+
+  for (const u of meta.unresolved || []) {
+    pushUnresolved(u);
+  }
+
+  for (const cand of candidates || []) {
+    if (cand.unresolvedPrefix) {
+      pushUnresolved(cand);
+      continue;
+    }
+
     const method = normalizeMethod(cand.method);
     if (!method) continue;
-    const norm = normalizeUrlTemplate(cand.pathTemplate || cand.url, cand.baseUrl || '');
+
+    // Cross-chunk prefix resolution for relative object-literal { path: '/resource-ql' } candidates
+    let effectiveBaseUrl = cand.baseUrl || '';
+    const rawCandidateUrl = cand.pathTemplate || cand.url || '';
+    if (cand.urlKey === 'path' && !effectiveBaseUrl && !KNOWN_API_PREFIX_RE.test(rawCandidateUrl)) {
+      if (dynamicPathWrappers.length > 0) {
+        const dyn = dynamicPathWrappers[0];
+        const cleanTail = rawCandidateUrl.startsWith('/') ? rawCandidateUrl : `/${rawCandidateUrl}`;
+        pushUnresolved({
+          ...cand,
+          rawPath: cleanTail,
+          pathTemplate: `${dyn.prefix.replace(/\/+$/, '')}${cleanTail}`,
+          prefixTemplate: dyn.prefix,
+          unresolvedPrefix: true,
+          reason: `Relative object-literal path matched cross-chunk dynamic wrapper prefix "${dyn.prefix}"`
+        });
+        continue;
+      }
+      if (staticPathWrappers.length === 1 && dynamicPrefixHints.length === 0) {
+        effectiveBaseUrl = staticPathWrappers[0].prefix;
+      } else if (dynamicPrefixHints.length > 0 || explicitBaseUrls.length > 1) {
+        pushUnresolved({
+          ...cand,
+          rawPath: rawCandidateUrl,
+          pathTemplate: rawCandidateUrl,
+          unresolvedPrefix: true,
+          reason: 'Relative object-literal path prefix is ambiguous across multiple/dynamic base URLs'
+        });
+        continue;
+      }
+    }
+
+    const norm = normalizeUrlTemplate(rawCandidateUrl, effectiveBaseUrl);
     if (!norm) continue;
 
     const operationName = cand.operationName || '';
     const key = canonicalEndpointKey(method, norm.pathTemplate, operationName);
     const existing = byKey.get(key);
 
-    // Prefer descriptive path template (e.g. :id over :param0 or literal runtime IDs)
     const chooseBetterPath = (a, b) => {
       const score = (p) => {
         const named = (p.match(/:(?!param\d+)[a-zA-Z_][a-zA-Z0-9_]*/g) || []).length * 10;
@@ -219,27 +873,44 @@ export function mergeCapabilities(candidates, meta = {}) {
       return score(b) > score(a) ? b : a;
     };
 
-    const queryParams = { ...(cand.queryParams || {}) };
-    for (const k of norm.inlineQueryKeys) {
-      if (!queryParams[k]) queryParams[k] = { type: 'string', required: false };
-    }
-
+    const queryParams = mergeParamMaps(norm.inlineQueryParams, cand.queryParams || {});
     const pathParams = {};
     for (const p of norm.pathParams) {
       pathParams[p] = { type: 'string', required: true, ...(cand.pathParams?.[p] || {}) };
     }
 
+    const incomingSchemaSources = new Set(cand.schemaSources || []);
+    if ((cand.evidence || []).includes('openapi')) incomingSchemaSources.add('openapi');
+    if ((cand.evidence || []).includes('runtime') && (Object.keys(cand.bodyParams || {}).length > 0 || Object.keys(cand.queryParams || {}).length > 0)) {
+      incomingSchemaSources.add('runtime');
+    }
+
     if (!existing) {
       const evidence = new Set(cand.evidence || []);
       const symbolName = cand.symbolName || '';
-      const safety = classifySafety({
+      const safetyInfo = classifySafetyDetailed({
         method,
         pathTemplate: norm.pathTemplate,
         symbolName,
         operationName,
-        graphqlType: cand.graphqlType || ''
+        graphqlType: cand.graphqlType || '',
+        evidence: [...evidence]
       });
-      byKey.set(key, {
+      const extractionKind =
+        cand.extractionKind ||
+        (evidence.has('openapi') ? 'openapi' : evidence.has('runtime') ? 'runtime' : 'wrapper-call');
+      const methodExplicit = cand.methodExplicit !== undefined ? Boolean(cand.methodExplicit) : true;
+      const bodyParams = cand.bodyParams ? { ...cand.bodyParams } : {};
+      const hasParams =
+        Object.keys(pathParams).length > 0 || Object.keys(queryParams).length > 0 || Object.keys(bodyParams).length > 0;
+      const confInfo = computeConfidenceDetailed(evidence, {
+        extractionKind,
+        methodExplicit,
+        hasParams,
+        safetyConflict: safetyInfo.safetyConflict
+      });
+
+      const capObj = {
         id: generateCapabilityId({
           method,
           pathTemplate: norm.pathTemplate,
@@ -253,25 +924,33 @@ export function mergeCapabilities(candidates, meta = {}) {
         operationName: operationName || undefined,
         graphqlType: cand.graphqlType || undefined,
         graphqlQuery: cand.graphqlQuery || undefined,
-        safety,
+        safety: safetyInfo.safety,
+        safetyConflict: safetyInfo.safetyConflict,
+        safetyNeedsReview: safetyInfo.safetyNeedsReview,
+        safetyEvidence: safetyInfo.safetyEvidence,
         mode: cand.mode || 'pure-http',
         symbolName: symbolName || undefined,
         description: cand.description || '',
         requiresCsrf: Boolean(cand.requiresCsrf),
         pathParams,
         queryParams,
-        bodyParams: cand.bodyParams ? { ...cand.bodyParams } : {},
+        bodyParams,
         headers: cand.headers ? { ...cand.headers } : {},
         evidence: [...evidence],
+        extractionKind,
+        methodExplicit,
         sources: cand.sourceFile ? [cand.sourceFile] : [],
-        confidence: computeConfidence(evidence),
+        confidence: confInfo.confidence,
+        confidenceEvidence: confInfo.confidenceEvidence,
+        schemaSources: [...incomingSchemaSources],
         sampleResponse: cand.sampleResponse || undefined
-      });
+      };
+      capObj.schemaCompleteness = computeSchemaCompleteness(capObj).schemaCompleteness;
+      byKey.set(key, capObj);
     } else {
       const evidence = new Set([...existing.evidence, ...(cand.evidence || [])]);
       existing.pathTemplate = chooseBetterPath(existing.pathTemplate, norm.pathTemplate);
 
-      // Re-align pathParams keys to winning pathTemplate
       const activeNames = [...existing.pathTemplate.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)].map((m) => m[1]);
       const mergedPathParams = {};
       for (const name of activeNames) {
@@ -306,14 +985,36 @@ export function mergeCapabilities(candidates, meta = {}) {
         existing.sources.push(cand.sourceFile);
       }
       existing.evidence = [...evidence];
-      existing.safety = classifySafety({
+      existing.extractionKind = pickStrongerExtractionKind(existing.extractionKind, cand.extractionKind);
+      existing.methodExplicit = Boolean(existing.methodExplicit || cand.methodExplicit);
+      existing.schemaSources = [...new Set([...(existing.schemaSources || []), ...incomingSchemaSources])];
+
+      const safetyInfo = classifySafetyDetailed({
         method: existing.method,
         pathTemplate: existing.pathTemplate,
         symbolName: existing.symbolName || '',
         operationName: existing.operationName || '',
-        graphqlType: existing.graphqlType || ''
+        graphqlType: existing.graphqlType || '',
+        evidence: existing.evidence
       });
-      existing.confidence = computeConfidence(evidence);
+      existing.safety = safetyInfo.safety;
+      existing.safetyConflict = safetyInfo.safetyConflict;
+      existing.safetyNeedsReview = safetyInfo.safetyNeedsReview;
+      existing.safetyEvidence = safetyInfo.safetyEvidence;
+
+      const hasParams =
+        Object.keys(existing.pathParams).length > 0 ||
+        Object.keys(existing.queryParams).length > 0 ||
+        Object.keys(existing.bodyParams).length > 0;
+      const confInfo = computeConfidenceDetailed(evidence, {
+        extractionKind: existing.extractionKind,
+        methodExplicit: existing.methodExplicit,
+        hasParams,
+        safetyConflict: existing.safetyConflict
+      });
+      existing.confidence = confInfo.confidence;
+      existing.confidenceEvidence = confInfo.confidenceEvidence;
+      existing.schemaCompleteness = computeSchemaCompleteness(existing).schemaCompleteness;
     }
   }
 
@@ -333,16 +1034,32 @@ export function mergeCapabilities(candidates, meta = {}) {
     if (n > 0) cap.id = `${cap.id}_${n + 1}`;
   }
 
+  const unresolved = [...unresolvedByKey.values()].sort((a, b) => a.rawPath.localeCompare(b.rawPath));
+  const aggregatedBaseUrls = aggregateApiBaseUrls(explicitBaseUrls, capabilities, unresolved, prefixHints);
+  const authHints = buildAuthHints({
+    session: meta.session || null,
+    staticAuthHints: meta.staticAuthHints || null,
+    explicitAuthHints: meta.authHints || null,
+    reason: meta.authReason || ''
+  });
+
+  const schemaCompletenessCounts = {
+    full: capabilities.filter((c) => c.schemaCompleteness === 'full').length,
+    partial: capabilities.filter((c) => c.schemaCompleteness === 'partial').length,
+    none: capabilities.filter((c) => c.schemaCompleteness === 'none').length
+  };
+
   return {
-    schemaVersion: '0.1.0',
+    schemaVersion: '0.2.0',
     generatedAt: new Date().toISOString(),
     target: {
       baseUrl: meta.baseUrl || '',
-      apiBaseUrls: meta.apiBaseUrls || [],
+      apiBaseUrls: aggregatedBaseUrls,
+      dynamicPrefixHints: dynamicPrefixHints.map((h) => h.prefix),
       bundleHash: meta.bundleHash || '',
       chunkCount: meta.chunkCount || 0,
       repoPath: meta.repoPath || undefined,
-      authHints: meta.authHints || {}
+      authHints
     },
     envelope: meta.envelope || {
       successCodes: [0, 200],
@@ -351,14 +1068,18 @@ export function mergeCapabilities(candidates, meta = {}) {
     },
     stats: {
       total: capabilities.length,
+      unresolved: unresolved.length,
       read: capabilities.filter((c) => c.safety === 'READ' || c.safety === 'READ_POST').length,
       write: capabilities.filter((c) => c.safety === 'WRITE' || c.safety === 'DANGEROUS_WRITE').length,
       dangerousWrite: capabilities.filter((c) => c.safety === 'DANGEROUS_WRITE').length,
+      safetyConflicts: capabilities.filter((c) => c.safetyConflict).length,
       graphql: capabilities.filter((c) => c.protocol === 'graphql').length,
       withRepoEvidence: capabilities.filter((c) => c.evidence.includes('repo')).length,
-      withRuntimeEvidence: capabilities.filter((c) => c.evidence.includes('runtime')).length
+      withRuntimeEvidence: capabilities.filter((c) => c.evidence.includes('runtime')).length,
+      schemaCompleteness: schemaCompletenessCounts
     },
-    capabilities
+    capabilities,
+    unresolved
   };
 }
 

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isMutatingSafety } from '../ir/schema.mjs';
+import { computeSchemaCompleteness, isMutatingSafety } from '../ir/schema.mjs';
 import { buildAuthHeaders } from './session-store.mjs';
 import { healCapabilityFromBundleDiff } from './self-heal.mjs';
 import {
@@ -18,6 +18,7 @@ import {
   humanizeCapability,
   mergePrincipals
 } from './capability-graph.mjs';
+import { resolveLocale } from './locale.mjs';
 
 export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
   const authCodes = new Set(envelopeCfg.authErrorCodes || [401, 40001, 10001]);
@@ -141,9 +142,36 @@ export function validatePreFlight(cap, rawArgs = {}) {
     }
   }
 
+  const schemaCompleteness = cap.schemaCompleteness || computeSchemaCompleteness(cap).schemaCompleteness;
+  const warnings = [];
+  const expectsBody = ['POST', 'PUT', 'PATCH'].includes(String(cap.method || '').toUpperCase());
+  const hasOpenApi = (cap.schemaSources || []).includes('openapi') || (cap.evidence || []).includes('openapi');
+  const bodyParamCount = Object.keys(cap.bodyParams || {}).length;
+
+  if (isMutatingSafety(cap.safety) && (schemaCompleteness === 'none' || (expectsBody && bodyParamCount === 0 && !hasOpenApi))) {
+    warnings.push({
+      code: 'MISSING_BODY_SCHEMA',
+      severity: 'warning',
+      schemaCompleteness,
+      message: `Write capability "${cap.id}" has no extracted body parameter schema (schemaCompleteness=${schemaCompleteness}); Gate 1 could not pre-validate request body fields.`
+    });
+  }
+
+  if (cap.safetyConflict) {
+    warnings.push({
+      code: 'SAFETY_METHOD_CONFLICT',
+      severity: 'warning',
+      message:
+        cap.safetyEvidence?.summary ||
+        `HTTP method ${cap.method} conflicts with endpoint verb semantics; escalated to ${cap.safety} (fail-closed).`
+    });
+  }
+
   return {
     passed: violations.length === 0,
-    violations
+    schemaCompleteness,
+    violations,
+    warnings
   };
 }
 
@@ -292,8 +320,15 @@ function diffShallowObjects(beforeObj, afterObj) {
   return changes;
 }
 
-function formatApprovalChannelLabel(approvedBy) {
+function formatApprovalChannelLabel(approvedBy, lang = 'zh') {
   const raw = approvedBy?.decidedBy || approvedBy?.channel || '';
+  if (lang === 'en') {
+    if (raw === 'human-os-dialog') return 'Native OS approval dialog';
+    if (raw === 'human-web-ui') return 'Local approval console';
+    if (raw === 'human-cli' || raw === 'human-ask-tty') return 'Terminal confirmation';
+    if (raw === 'agent-harness-native') return 'Host prompt confirmation';
+    return raw || 'Confirmed';
+  }
   if (raw === 'human-os-dialog') return '桌面原生弹窗本人确认';
   if (raw === 'human-web-ui') return '本地审批控制台本人确认';
   if (raw === 'human-cli' || raw === 'human-ask-tty') return '终端本人确认';
@@ -319,30 +354,75 @@ const RECEIPT_VALUE_LABELS = {
   growth: '成长版 (growth)'
 };
 
-function formatReceiptVal(val) {
+function formatReceiptVal(val, lang = 'zh') {
   if (val === null || val === undefined || val === '') return '—';
   const s = String(val);
+  if (lang === 'en') return s;
   return RECEIPT_VALUE_LABELS[s.toLowerCase()] || s;
 }
 
-function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy, data, beforeSnapshot, postWriteVerification, healed, latencyMs }) {
+function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy, data, beforeSnapshot, postWriteVerification, healed, latencyMs, locale = '' }) {
+  const lang = resolveLocale({ locale, text: impactSummary || '' });
   const portalUrl = ir.target?.baseUrl || '';
   const displayApp = appName || portalUrl || 'portal';
-  const businessTitle = cap.businessTitle || humanizeCapability(cap).title;
+  const businessTitle = lang === 'zh' ? (cap.businessTitle || humanizeCapability(cap).title) : (cap.description || cap.id);
   const changes = postWriteVerification?.changes || [];
   const changeDesc =
     changes.length > 0
       ? changes
-          .map((ch) => `${RECEIPT_FIELD_LABELS[ch.field] || ch.field}：${formatReceiptVal(ch.before)} → ${formatReceiptVal(ch.after)}`)
-          .join('；')
+          .map((ch) =>
+            lang === 'zh'
+              ? `${RECEIPT_FIELD_LABELS[ch.field] || ch.field}：${formatReceiptVal(ch.before, 'zh')} → ${formatReceiptVal(ch.after, 'zh')}`
+              : `${ch.field}: ${formatReceiptVal(ch.before, 'en')} → ${formatReceiptVal(ch.after, 'en')}`
+          )
+          .join(lang === 'zh' ? '；' : '; ')
       : null;
 
   if (isMutatingSafety(cap.safety)) {
     const whatWasDone = impactSummary || businessTitle;
+    const approvalLabel = formatApprovalChannelLabel(approvedBy, lang);
+
+    if (lang === 'en') {
+      const verifiedLine = postWriteVerification?.verified
+        ? `Verified persisted${changeDesc ? ` (${changeDesc})` : ''}`
+        : 'Submitted to target system';
+      const mdLines = [
+        `### ✅ Completed (${displayApp})`,
+        `- **Action**: ${whatWasDone}`,
+        `- **Verified Effect**: ${verifiedLine}`,
+        `- **Approved Via**: ${approvalLabel}`
+      ];
+      if (changes.length > 0) {
+        mdLines.push('', '| Field | Before | After |', '| --- | --- | --- |');
+        for (const ch of changes) {
+          mdLines.push(`| ${ch.field} | ${formatReceiptVal(ch.before, 'en')} | **${formatReceiptVal(ch.after, 'en')}** |`);
+        }
+      }
+      if (portalUrl) {
+        mdLines.push('', `- **Verify In Portal**: ${portalUrl}`);
+      }
+      return {
+        kind: 'WRITE_COMPLETED',
+        locale: 'en',
+        appName: displayApp,
+        portalUrl,
+        whatWasDone,
+        verifiedEffect: verifiedLine,
+        changes,
+        before: beforeSnapshot || undefined,
+        after: postWriteVerification?.snapshot || data?.item || undefined,
+        humanApproval: approvedBy?.decidedBy || approvedBy?.channel || 'confirmed',
+        humanApprovalLabel: approvalLabel,
+        healed: healed?.diff ? `${healed.diff.oldPath} → ${healed.diff.newPath}` : undefined,
+        latencyMs,
+        whereToSee: portalUrl ? `Open ${portalUrl} to verify the updated record` : undefined,
+        summaryMarkdown: mdLines.join('\n')
+      };
+    }
+
     const verifiedLine = postWriteVerification?.verified
       ? `已核验生效${changeDesc ? `（${changeDesc}）` : ''}`
       : '已提交至目标系统';
-    const approvalLabel = formatApprovalChannelLabel(approvedBy);
     const mdLines = [
       `### ✅ 已办成（${displayApp}）`,
       `- **完成事项**：${whatWasDone}`,
@@ -353,7 +433,7 @@ function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy
       mdLines.push('', '| 项目 | 变更前 | 变更后 |', '| --- | --- | --- |');
       for (const ch of changes) {
         const label = RECEIPT_FIELD_LABELS[ch.field] || ch.field;
-        mdLines.push(`| ${label} | ${formatReceiptVal(ch.before)} | **${formatReceiptVal(ch.after)}** |`);
+        mdLines.push(`| ${label} | ${formatReceiptVal(ch.before, 'zh')} | **${formatReceiptVal(ch.after, 'zh')}** |`);
       }
     }
     if (portalUrl) {
@@ -361,6 +441,7 @@ function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy
     }
     return {
       kind: 'WRITE_COMPLETED',
+      locale: 'zh',
       appName: displayApp,
       portalUrl,
       whatWasDone,
@@ -385,6 +466,29 @@ function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy
         ? data.length
         : null;
   const whatWasDone = businessTitle;
+
+  if (lang === 'en') {
+    const verifiedEffect = itemCount !== null ? `Fetched ${itemCount} live record(s)` : 'Fetched live data';
+    const mdLines = [
+      `### 📊 Query Result (${displayApp})`,
+      `- **Query**: ${whatWasDone}`,
+      `- **Summary**: ${verifiedEffect}`
+    ];
+    if (portalUrl) mdLines.push(`- **Source**: ${portalUrl}`);
+    return {
+      kind: 'READ_COMPLETED',
+      locale: 'en',
+      appName: displayApp,
+      portalUrl,
+      whatWasDone,
+      verifiedEffect,
+      healed: healed?.diff ? `Auto-healed portal upgrade: ${healed.diff.oldPath} → ${healed.diff.newPath}` : undefined,
+      latencyMs,
+      whereToSee: portalUrl ? `Live data fetched from ${portalUrl}` : undefined,
+      summaryMarkdown: mdLines.join('\n')
+    };
+  }
+
   const verifiedEffect =
     itemCount !== null
       ? `已查回 ${itemCount} 条最新记录`
@@ -399,6 +503,7 @@ function buildOutcomeReceipt({ ir, appName, cap, args, impactSummary, approvedBy
   }
   return {
     kind: 'READ_COMPLETED',
+    locale: 'zh',
     appName: displayApp,
     portalUrl,
     whatWasDone,
@@ -424,6 +529,7 @@ export async function executeCapability({
   nativeApprovalHandler = null, // optional test hook for os-dialog mode
   reason = '',
   impactSummary = '',
+  locale = '',
   verifyAfterWrite = true,
   autoHeal = true,
   onPersistIr = null,
@@ -644,7 +750,10 @@ export async function executeCapability({
           impactSummary: impactSummary || reason,
           preview,
           args,
-          beforeSnapshot
+          beforeSnapshot,
+          preFlightWarnings: preFlight.warnings,
+          schemaCompleteness: preFlight.schemaCompleteness,
+          locale
         });
         approvalWaitMs = Math.round((performance.now() - dialogStart) * 10) / 10;
         if (decision.approved) {
@@ -660,27 +769,49 @@ export async function executeCapability({
         } else {
           const isTimeout = decision.code === 'APPROVAL_TIMEOUT';
           const displayApp = appName || ir.target?.baseUrl || 'portal';
-          const whatWasDone = `已拦截敏感写操作：${impactSummary || cap.description || cap.id}`;
-          const verifiedEffect = isTimeout
-            ? '人工审批弹窗超时未确认（默认安全拒绝），目标系统数据未发生任何变更。'
-            : '你已在弹窗中拒绝本次授权，目标系统数据未发生任何变更。';
+          const cancelLang = resolveLocale({ locale, text: impactSummary || reason });
+          const whatWasDone =
+            cancelLang === 'zh'
+              ? `已拦截敏感写操作：${impactSummary || cap.description || cap.id}`
+              : `Blocked write action: ${impactSummary || cap.description || cap.id}`;
+          const verifiedEffect =
+            cancelLang === 'zh'
+              ? isTimeout
+                ? '人工审批弹窗超时未确认（默认安全拒绝），目标系统数据未发生任何变更。'
+                : '你已在弹窗中拒绝本次授权，目标系统数据未发生任何变更。'
+              : isTimeout
+                ? 'Approval dialog timed out (fail-closed). Zero changes were made.'
+                : 'You cancelled this action in the approval dialog. Zero changes were made.';
           const deniedRes = {
             ok: false,
             outcomeReceipt: {
               kind: 'WRITE_CANCELLED_BY_HUMAN',
+              locale: cancelLang,
               appName: displayApp,
               portalUrl: ir.target?.baseUrl || '',
               whatWasDone,
               verifiedEffect,
               changes: [],
               before: beforeSnapshot || undefined,
-              whereToSee: ir.target?.baseUrl ? `${ir.target.baseUrl}（状态保持原样）` : undefined,
-              summaryMarkdown: [
-                `### ⛔ 操作已取消（${displayApp}）`,
-                `- **拦截动作**：${impactSummary || cap.description || cap.id}`,
-                `- **结果确认**：${verifiedEffect}`,
-                ...(ir.target?.baseUrl ? [`- **查看核对**：${ir.target.baseUrl}`] : [])
-              ].join('\n')
+              whereToSee: ir.target?.baseUrl
+                ? cancelLang === 'zh'
+                  ? `${ir.target.baseUrl}（状态保持原样）`
+                  : `${ir.target.baseUrl} (unchanged)`
+                : undefined,
+              summaryMarkdown:
+                cancelLang === 'zh'
+                  ? [
+                      `### ⛔ 操作已取消（${displayApp}）`,
+                      `- **拦截动作**：${impactSummary || cap.description || cap.id}`,
+                      `- **结果确认**：${verifiedEffect}`,
+                      ...(ir.target?.baseUrl ? [`- **查看核对**：${ir.target.baseUrl}`] : [])
+                    ].join('\n')
+                  : [
+                      `### ⛔ Action Cancelled (${displayApp})`,
+                      `- **Blocked Action**: ${impactSummary || cap.description || cap.id}`,
+                      `- **Confirmation**: ${verifiedEffect}`,
+                      ...(ir.target?.baseUrl ? [`- **Verify In Portal**: ${ir.target.baseUrl}`] : [])
+                    ].join('\n')
             },
             blockedBySafetyGate: true,
             deniedByHuman: true,
@@ -725,7 +856,9 @@ export async function executeCapability({
           capability: cap,
           args,
           preview,
-          reason
+          reason,
+          warnings: preFlight.warnings,
+          schemaCompleteness: preFlight.schemaCompleteness
         });
         const gateRes = {
           ok: false,
@@ -735,10 +868,14 @@ export async function executeCapability({
           ticketId: ticket.ticketId,
           capabilityId: cap.id,
           safety: cap.safety,
+          safetyConflict: Boolean(cap.safetyConflict),
+          schemaCompleteness: preFlight.schemaCompleteness,
+          warnings: preFlight.warnings.length > 0 ? preFlight.warnings : undefined,
           expiresAt: ticket.expiresAt,
           preview,
           message:
             `Human authorization required for ${cap.safety} capability "${cap.id}". ` +
+            (preFlight.warnings.length > 0 ? `[Warning: ${preFlight.warnings.map((w) => w.message).join(' ')}] ` : '') +
             `AI agents cannot self-approve. Ask the user to approve ticket "${ticket.ticketId}" via:\n` +
             `  webgraft approve ${ticket.ticketId}\n` +
             `or in the local approval UI (webgraft approve-ui), then retry with approvalTicketId="${ticket.ticketId}".`,
@@ -798,7 +935,16 @@ export async function executeCapability({
         blockedBySafetyGate: true,
         capabilityId: cap.id,
         safety: cap.safety,
-        message: `${cap.safety} capability "${cap.id}" blocked in safe dry-run mode. Pass --confirm after reviewing the preview to execute.`,
+        safetyConflict: Boolean(cap.safetyConflict),
+        schemaCompleteness: preFlight.schemaCompleteness,
+        warnings: preFlight.warnings.length > 0 ? preFlight.warnings : undefined,
+        qualityGate: {
+          preFlight
+        },
+        message:
+          `${cap.safety} capability "${cap.id}" blocked in safe dry-run mode. ` +
+          (preFlight.warnings.length > 0 ? `[Warning: ${preFlight.warnings.map((w) => w.message).join(' ')}] ` : '') +
+          `Pass --confirm after reviewing the preview to execute.`,
         preview,
         latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
       };
@@ -928,7 +1074,8 @@ export async function executeCapability({
         beforeSnapshot,
         postWriteVerification,
         healed: healReport,
-        latencyMs: execLatencyMs
+        latencyMs: execLatencyMs,
+        locale
       })
     : undefined;
 
@@ -941,7 +1088,7 @@ export async function executeCapability({
     httpStatus: attempt.status,
     approvedBy: approvedTicketMeta || undefined,
     qualityGate: {
-      preFlight: { passed: true },
+      preFlight,
       postWriteVerification
     },
     anomaly: anomaly || undefined,

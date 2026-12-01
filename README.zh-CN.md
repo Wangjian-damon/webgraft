@@ -5,7 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#快速开始)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#实测基准与真实生产站盲测)
-[![Tests](https://img.shields.io/badge/Tests-8%2F8%20passing-22c55e.svg)](#快速开始)
+[![Tests](https://img.shields.io/badge/Tests-11%2F11%20passing-22c55e.svg)](#快速开始)
+[![CI](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-1%20(oxc--parser)-38bdf8.svg)](#快速开始)
 
 > **把你有权访问的企业内网后台与老旧 ERP，自动编译成隐形寄生在 AI Agent 里的「权限感知个人能力图谱」—— 100×–350× 纯 HTTP 极速执行、不可伪造的人工确认门禁、遇阻自动给破局方案，零新后台界面。**
@@ -60,12 +61,14 @@
 
 ### 2. 真实公开生产级 Web 应用冷盲测（`npm run blind-test`，零源码、零点击）
 
-| 真实公开目标 | 打包器 / 技术栈 | 冷提取真实 API 数 | 误报数 | 耗时 |
+| 真实公开目标 | 打包器 / 技术栈 | 冷提取真实 API 数 | 端点误报数 | 耗时 |
 |---|---|---|---|---|
 | `preview.pro.ant.design` | Webpack 5 + Umi + React | **25 个**（扫 36 分包，自动跳过 38 个三方包） | **0** | 7.8s |
 | `panjiachen.github.io/vue-element-admin` | Webpack 4 + Vue CLI（内联清单） | **14 个**（自动解析内联表拉取 76 个懒分包） | **0** | 5.8s |
 | `www.vben.pro` | Vite 6 + Rolldown + Vue 3 | **41 个完整 CRUD**（12 并发扫 100 分包） | **0** | 2.2s |
 | `app.cal.com/auth/login` | Next.js App Router | **6 个**（自动过滤 `.md`/`/_head`） | **0** | 3.1s |
+
+> **「误报 0」口径说明与冷提取安全边界**：上述 `0` 误报**仅指端点识别层**（区分真实业务 API 与三方库/静态资源噪音）。在未登录的纯静态冷提取阶段（`webgraft analyze`），`safety` 分级（`READ` / `READ_POST` / `WRITE` / `DANGEROUS_WRITE`）**仅供参考，不可单独作为无人值守写操作门禁依据**。WebGraft 会显式输出 `safetyConflict`（如 `GET` + 写动词冲突默认 fail-closed 拦截）、`safetyEvidence`、`schemaCompleteness`、`unresolved`（未解动态前缀队列）及 `authHints`（未登录时明确标注 `authCaptured: false` 与下一步指引）。
 
 ---
 

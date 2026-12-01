@@ -75,6 +75,7 @@ export function extractFromOpenApiSpec(spec, sourceFile = 'openapi.json') {
 
       capabilities.push({
         method,
+        methodExplicit: true,
         url: pathTemplate,
         baseUrl: defaultPrefix && !pathTemplate.startsWith(defaultPrefix) ? defaultPrefix : '',
         symbolName: op.operationId || '',
@@ -83,6 +84,8 @@ export function extractFromOpenApiSpec(spec, sourceFile = 'openapi.json') {
         queryParams,
         bodyParams,
         evidence: ['openapi'],
+        extractionKind: 'openapi',
+        schemaSources: ['openapi'],
         sourceFile
       });
     }

@@ -68,8 +68,13 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
   files.sort();
 
   const capabilities = [];
+  const unresolved = [];
   const routes = new Set();
   const baseUrls = new Set();
+  const prefixHints = [];
+  const detectedHeaders = new Set();
+  const detectedTokenKeys = new Set();
+  let usesCredentials = false;
   const hashParts = [];
   let analyzedFiles = 0;
   let skippedLarge = 0;
@@ -85,15 +90,27 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
     hashParts.push(`${rel}:${sha256(code)}`);
     const res = extractFromCode(code, rel, { evidenceTag });
     capabilities.push(...res.capabilities);
+    unresolved.push(...(res.unresolved || []));
     for (const r of res.routes) routes.add(r);
     for (const b of res.baseUrls) baseUrls.add(b);
+    for (const ph of res.prefixHints || []) prefixHints.push({ ...ph, sourceFile: rel });
+    for (const h of res.authHints?.detectedHeaders || []) detectedHeaders.add(h);
+    for (const tk of res.authHints?.detectedTokenKeys || []) detectedTokenKeys.add(tk);
+    if (res.authHints?.usesCredentials) usesCredentials = true;
     analyzedFiles += 1;
   }
 
   return {
     capabilities,
+    unresolved,
     routes: [...routes],
     baseUrls: [...baseUrls],
+    prefixHints,
+    staticAuthHints: {
+      detectedHeaders: [...detectedHeaders],
+      usesCredentials,
+      detectedTokenKeys: [...detectedTokenKeys]
+    },
     bundleHash: sha256(hashParts.join('\n')),
     chunkCount: analyzedFiles,
     skippedLarge
@@ -164,8 +181,13 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const queue = extractScriptUrlsFromHtml(html, finalPageUrl);
   const visited = new Set();
   const capabilities = [];
+  const unresolved = [];
   const routes = new Set();
   const baseUrls = new Set();
+  const prefixHints = [];
+  const detectedHeaders = new Set();
+  const detectedTokenKeys = new Set();
+  let usesCredentials = false;
   const hashParts = [];
   const analyzedUrls = [];
   let skippedVendor = 0;
@@ -175,8 +197,13 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   for (let i = 0; i < inlineScripts.length; i++) {
     const extracted = extractFromCode(inlineScripts[i], `inline-script-${i}.js`, { evidenceTag: 'bundle' });
     capabilities.push(...extracted.capabilities);
+    unresolved.push(...(extracted.unresolved || []));
     for (const r of extracted.routes) routes.add(r);
     for (const b of extracted.baseUrls) baseUrls.add(b);
+    for (const ph of extracted.prefixHints || []) prefixHints.push({ ...ph, sourceFile: `inline-script-${i}.js` });
+    for (const h of extracted.authHints?.detectedHeaders || []) detectedHeaders.add(h);
+    for (const tk of extracted.authHints?.detectedTokenKeys || []) detectedTokenKeys.add(tk);
+    if (extracted.authHints?.usesCredentials) usesCredentials = true;
     for (const relChunk of extracted.chunkImports) {
       try {
         const nextUrl = new URL(relChunk, finalPageUrl).toString();
@@ -217,8 +244,13 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
 
     const extracted = extractFromCode(code, shortName, { evidenceTag: 'bundle' });
     capabilities.push(...extracted.capabilities);
+    unresolved.push(...(extracted.unresolved || []));
     for (const r of extracted.routes) routes.add(r);
     for (const b of extracted.baseUrls) baseUrls.add(b);
+    for (const ph of extracted.prefixHints || []) prefixHints.push({ ...ph, sourceFile: shortName });
+    for (const h of extracted.authHints?.detectedHeaders || []) detectedHeaders.add(h);
+    for (const tk of extracted.authHints?.detectedTokenKeys || []) detectedTokenKeys.add(tk);
+    if (extracted.authHints?.usesCredentials) usesCredentials = true;
 
     for (const relChunk of extracted.chunkImports) {
       try {
@@ -262,8 +294,15 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     baseUrl: pageOrigin,
     finalPageUrl,
     capabilities,
+    unresolved,
     routes: [...routes],
     baseUrls: [...baseUrls],
+    prefixHints,
+    staticAuthHints: {
+      detectedHeaders: [...detectedHeaders],
+      usesCredentials,
+      detectedTokenKeys: [...detectedTokenKeys]
+    },
     bundleHash: sha256(hashParts.join('\n')),
     chunkCount: analyzedUrls.length,
     analyzedUrls,

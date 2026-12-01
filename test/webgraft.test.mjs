@@ -4,9 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startEnterpriseErpFixture } from '../fixtures/enterprise-erp/server.mjs';
 import { analyzeLiveUrl, analyzeLocalDirectory } from '../src/extract/bundle-loader.mjs';
-import { mergeCapabilities } from '../src/ir/schema.mjs';
+import { buildAuthHints, classifySafetyDetailed, mergeCapabilities } from '../src/ir/schema.mjs';
 import { captureSessionViaCdp } from '../src/cdp/browser.mjs';
-import { executeCapability, findCompanionReadDetailCap, verifyReadCapabilities } from '../src/runtime/executor.mjs';
+import { executeCapability, findCompanionReadDetailCap, validatePreFlight, verifyReadCapabilities } from '../src/runtime/executor.mjs';
 import { createMcpHandler } from '../src/mcp/server.mjs';
 import { extractFromCode } from '../src/extract/ast-extractor.mjs';
 import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
@@ -15,11 +15,15 @@ import { runInitSetup } from '../src/init/setup.mjs';
 import { matchUserIntent } from '../src/runtime/intent-router.mjs';
 import { startApprovalConsoleServer } from '../src/runtime/approval-server.mjs';
 import { renderCapabilitiesPlaybook } from '../src/runtime/playbook.mjs';
+import { formatApprovalDialogText } from '../src/runtime/approval.mjs';
+import { resolveLocale } from '../src/runtime/locale.mjs';
+import { reconcileIrAgainstGroundTruth } from '../src/eval/reconcile.mjs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_SRC_DIR = path.resolve(__dirname, '../fixtures/enterprise-erp/repo-src');
+const INTRANET_PORTAL_DIR = path.resolve(__dirname, '../fixtures/intranet-portal');
 
 test('End-to-end PoC: Triple-source extraction, CDP RBAC capture, pure-HTTP execution, safety gates, MCP & Bundle-Diff self-heal', async () => {
   const erp = await startEnterpriseErpFixture({ version: 'v1' });
@@ -781,7 +785,8 @@ test('Zero-UI Global Multi-App Bridge: in-chat connect_app auto-auth, cross-app 
     assert.equal(writeRes.outcomeReceipt.kind, 'WRITE_COMPLETED');
     assert.match(writeRes.outcomeReceipt.verifiedEffect, /pending.*approved/);
     assert.match(writeRes.outcomeReceipt.whereToSee, new RegExp(erp.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    assert.match(writeRes.outcomeReceipt.summaryMarkdown, /变更前.*变更后/);
+    assert.equal(writeRes.outcomeReceipt.locale, 'en');
+    assert.match(writeRes.outcomeReceipt.summaryMarkdown, /Before.*After/);
   } finally {
     await erp.close();
     await fs.rm(homeDir, { recursive: true, force: true }).catch(() => {});
@@ -974,6 +979,249 @@ test('Personal Capability Graph: role-scoped boundaries (operator vs admin), opt
     await fs.rm(homeDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('v0.2 Ground-Truth Manual Adapter Reconciliation: dynamic prefixes/unresolved, safety conflict fail-closed, confidence tiers, Gate 1 schema warnings, explicit authHints & multi-gateway apiBaseUrls', async () => {
+  const distDir = path.join(INTRANET_PORTAL_DIR, 'dist');
+  const groundTruth = JSON.parse(await fs.readFile(path.join(INTRANET_PORTAL_DIR, 'ground-truth.json'), 'utf8'));
+
+  const bundleRes = await analyzeLocalDirectory(distDir, { evidenceTag: 'bundle' });
+  const ir = mergeCapabilities(bundleRes.capabilities, {
+    baseUrl: 'http://internal-portal.example',
+    apiBaseUrls: bundleRes.baseUrls,
+    unresolved: bundleRes.unresolved,
+    prefixHints: bundleRes.prefixHints,
+    staticAuthHints: bundleRes.staticAuthHints,
+    bundleHash: bundleRes.bundleHash,
+    chunkCount: bundleRes.chunkCount
+  });
+
+  // 1. Objective reconciliation against manual adapter ground truth (recall, precision, safety accuracy, conflicts, baseUrls)
+  const report = reconcileIrAgainstGroundTruth(ir, groundTruth);
+  assert.equal(
+    report.passed,
+    true,
+    `Ground-truth reconciliation failed: ${JSON.stringify(report, null, 2)}`
+  );
+  assert.equal(report.metrics.recall, 1);
+  assert.equal(report.metrics.precision, 1);
+  assert.equal(report.metrics.safetyAccuracy, 1);
+  assert.equal(report.metrics.falsePositiveCount, 0);
+
+  // 2. P0-1: Static baseURL join + unresolved dynamic-prefix queue (never silently dropped!)
+  const healthCap = ir.capabilities.find((c) => c.pathTemplate === '/api/v1/system/health');
+  assert.ok(healthCap, 'axios.create({ baseURL: "/api/v1" }) + "/system/health" must join to /api/v1/system/health');
+
+  const resourceQl = ir.unresolved.find((u) => u.rawPath === '/resource-ql');
+  assert.ok(resourceQl, 'Dynamic-prefix object literal { path: `/resource-ql?name=i18n_${locale}`, data } must land in ir.unresolved');
+  assert.equal(resourceQl.unresolvedPrefix, true);
+  assert.match(resourceQl.pathTemplate, /\/resource-ql$/);
+  assert.ok('name' in resourceQl.queryParams);
+  assert.ok('actions' in resourceQl.bodyParams);
+  assert.equal(ir.stats.unresolved, 2);
+
+  // 3. P0-2: Safety evidence & fail-closed GET + write-verb conflict enforcement
+  const jwtCap = ir.capabilities.find((c) => c.pathTemplate === '/aiCall/jwtToken');
+  assert.equal(jwtCap.safety, 'READ_POST');
+  assert.equal(jwtCap.safetyConflict, false);
+  assert.equal(jwtCap.safetyEvidence.rule, 'post_token_acquisition');
+
+  const conflictCap = ir.capabilities.find((c) => c.pathTemplate === '/gateway/callingSetAgentInfo');
+  assert.equal(conflictCap.method, 'GET', 'Must preserve original HTTP method');
+  assert.equal(conflictCap.safety, 'WRITE', 'GET + Set verb must escalate fail-closed to WRITE');
+  assert.equal(conflictCap.safetyConflict, true);
+  assert.equal(conflictCap.safetyEvidence.rule, 'http_method_verb_conflict');
+  assert.ok(conflictCap.safetyEvidence.matchedTokens.includes('set'));
+
+  // Hard code-level block: run_read MUST refuse callingSetAgentInfo!
+  const readBlocked = await executeCapability({
+    ir,
+    capabilityId: conflictCap.id,
+    args: { agentId: 'A1', status: 'ready' },
+    allowedSafety: 'read'
+  });
+  assert.equal(readBlocked.ok, false);
+  assert.equal(readBlocked.error, 'READ_ONLY_TOOL_VIOLATION');
+  assert.equal(readBlocked.blockedBySafetyGate, true);
+
+  // 4. P1-1: Differentiated confidence scores with transparent evidence (NOT constant 0.72!)
+  const distinctConfidences = new Set([...ir.capabilities.map((c) => c.confidence), ...ir.unresolved.map((u) => u.confidence)]);
+  assert.ok(distinctConfidences.size >= 4, `Expected >=4 distinct confidence levels, got ${[...distinctConfidences]}`);
+  const directCallCap = ir.capabilities.find((c) => c.pathTemplate === '/schedule/gateway/tasks/start');
+  const wrapperCallCap = ir.capabilities.find((c) => c.pathTemplate === '/common/initial-data');
+  const constCap = ir.capabilities.find((c) => c.pathTemplate === '/api/v1/audit/summary');
+  assert.ok(directCallCap.confidence > wrapperCallCap.confidence, 'direct-call with params must outrank wrapper-call without params');
+  assert.ok(wrapperCallCap.confidence > resourceQl.confidence, 'resolved wrapper-call must outrank unresolved object-literal');
+  assert.ok(wrapperCallCap.confidence > constCap.confidence, 'wrapper-call must outrank unused string-constant');
+  assert.ok(Array.isArray(directCallCap.confidenceEvidence.factors) && directCallCap.confidenceEvidence.factors.length > 0);
+
+  // 5. P1-2: Schema completeness + Gate 1 warning + Gate 2 human approval notice for body-less write
+  const opaqueCap = ir.capabilities.find((c) => c.pathTemplate === '/api/v1/custom/opaqueAction');
+  assert.equal(opaqueCap.safetyEvidence.rule, 'unknown_post_default_write');
+  assert.equal(opaqueCap.safetyNeedsReview, true);
+  assert.equal(opaqueCap.schemaCompleteness, 'none');
+  const pf = validatePreFlight(opaqueCap, { rawPayload: 1 });
+  assert.equal(pf.passed, true, 'Gate 1 passes with explicit warning per design');
+  assert.equal(pf.schemaCompleteness, 'none');
+  assert.ok(pf.warnings.some((w) => w.code === 'MISSING_BODY_SCHEMA'));
+
+  // Gate 2 dry-run and OS dialog both surface the MISSING_BODY_SCHEMA warning
+  const dryWrite = await executeCapability({
+    ir,
+    capabilityId: opaqueCap.id,
+    args: { rawPayload: 1 },
+    confirm: false
+  });
+  assert.equal(dryWrite.dryRun, true);
+  assert.equal(dryWrite.schemaCompleteness, 'none');
+  assert.ok(dryWrite.warnings.some((w) => w.code === 'MISSING_BODY_SCHEMA'));
+
+  let dialogWarnings = null;
+  const dialogDenied = await executeCapability({
+    ir,
+    capabilityId: opaqueCap.id,
+    args: { rawPayload: 1 },
+    approvalMode: 'os-dialog',
+    nativeApprovalHandler: async (payload) => {
+      dialogWarnings = payload.preFlightWarnings;
+      return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN' };
+    }
+  });
+  assert.equal(dialogDenied.deniedByHuman, true);
+  assert.ok(dialogWarnings.some((w) => w.code === 'MISSING_BODY_SCHEMA'));
+
+  // 6. P1-3: Explicit non-empty authHints explaining uncaptured cold scan + static hints + nextSteps
+  assert.equal(ir.target.authHints.authCaptured, false);
+  assert.ok(ir.target.authHints.reason.length > 10);
+  assert.ok(ir.target.authHints.detectedStaticSchemes.includes('cookie'));
+  assert.ok(ir.target.authHints.detectedStaticSchemes.includes('x-access-token'));
+  assert.ok(ir.target.authHints.detectedTokenKeys.includes('portal_access_token'));
+  assert.ok(ir.target.authHints.nextSteps.some((s) => s.includes('--headed')));
+  assert.ok(ir.target.authHints.nextSteps.some((s) => s.includes('--attach 9222')));
+
+  // 7. P1-4: Multi-gateway apiBaseUrls aggregation
+  assert.ok(ir.target.apiBaseUrls.includes('/api/v1'));
+  assert.ok(ir.target.apiBaseUrls.includes('/schedule/gateway'));
+  assert.ok(ir.target.apiBaseUrls.includes('/gateway'));
+
+  // 8. Playbook surfaces cold-extraction notice, safetyConflict badge, and unresolved table
+  const playbook = renderCapabilitiesPlaybook(ir, { portalName: 'intranet-portal' });
+  assert.match(playbook, /Cold Static Extraction Notice/);
+  assert.match(playbook, /CONFLICT/);
+  assert.match(playbook, /Unresolved Dynamic-Prefix Paths/);
+  assert.match(playbook, /\/resource-ql/);
+});
+
+test('v0.2 Prefix resolution & authHints edge cases: static wrapper concat, cross-chunk dynamic prefix, and captured authHints secret isolation', () => {
+  // Static wrapper prefix resolves { path: `/resource-ql?name=i18n_${locale}`, data } directly into capabilities!
+  const staticWrapperCode = `
+    function gatewayPost(cfg) {
+      return axios({ url: '/portal/api/v1' + cfg.path, method: cfg.method || 'POST', data: cfg.data });
+    }
+    export function loadI18n(locale) {
+      return gatewayPost({ path: \`/resource-ql?name=i18n_\${locale}\`, data: { actions: ['read'] } });
+    }
+  `;
+  const res1 = extractFromCode(staticWrapperCode, 'static-wrapper.js', { evidenceTag: 'bundle' });
+  const ir1 = mergeCapabilities(res1.capabilities, {
+    apiBaseUrls: res1.baseUrls,
+    unresolved: res1.unresolved,
+    prefixHints: res1.prefixHints
+  });
+  const resolvedQl = ir1.capabilities.find((c) => c.pathTemplate === '/portal/api/v1/resource-ql');
+  assert.ok(resolvedQl, 'Static wrapper prefix must be prepended to object-literal path');
+  assert.equal(resolvedQl.method, 'POST');
+  assert.ok('name' in resolvedQl.queryParams);
+  assert.ok('actions' in resolvedQl.bodyParams);
+  assert.equal(ir1.unresolved.length, 0);
+
+  // Cross-chunk dynamic prefix: chunk A defines wrapper, chunk B only has { path, data }
+  const chunkA = `export function callApi(cfg) { return axios({ url: \`/\${window.__PROXY__}/api/v1\${cfg.path}\`, method: 'POST', data: cfg.data }); }`;
+  const chunkB = `import { callApi } from './a.js'; export const fetchQl = (loc) => callApi({ path: \`/resource-ql?name=i18n_\${loc}\`, data: { actions: ['x'] } });`;
+  const extA = extractFromCode(chunkA, 'a.js', { evidenceTag: 'bundle' });
+  const extB = extractFromCode(chunkB, 'b.js', { evidenceTag: 'bundle' });
+  const irCross = mergeCapabilities([...extA.capabilities, ...extB.capabilities], {
+    apiBaseUrls: [...extA.baseUrls, ...extB.baseUrls],
+    unresolved: [...extA.unresolved, ...extB.unresolved],
+    prefixHints: [...extA.prefixHints, ...extB.prefixHints]
+  });
+  assert.equal(irCross.unresolved.length, 1);
+  assert.equal(irCross.unresolved[0].rawPath, '/resource-ql');
+  assert.equal(irCross.unresolved[0].unresolvedPrefix, true);
+  assert.match(irCross.unresolved[0].pathTemplate, /\/api\/v1\/resource-ql$/);
+
+  // Captured authHints exposes schemes & names only, NEVER secret values
+  const authHints = buildAuthHints({
+    session: {
+      cookies: [{ name: 'sid', value: 'SUPER_SECRET_COOKIE_VALUE' }],
+      bearerToken: 'SUPER_SECRET_JWT_TOKEN',
+      csrfToken: 'SUPER_SECRET_CSRF',
+      csrfHeaderName: 'x-csrf-token',
+      extraHeaders: { 'x-access-token': 'SUPER_SECRET_HEADER_VALUE' }
+    }
+  });
+  assert.equal(authHints.authCaptured, true);
+  assert.ok(authHints.schemes.includes('cookie'));
+  assert.ok(authHints.schemes.includes('bearer'));
+  assert.ok(authHints.schemes.includes('x-access-token'));
+  const serialized = JSON.stringify(authHints);
+  assert.ok(!serialized.includes('SUPER_SECRET'));
+
+  // Safety classifier edge cases (incl. RESTful CRUD nouns & upload-token GET)
+  assert.equal(classifySafetyDetailed({ method: 'POST', pathTemplate: '/auth/revokeToken' }).safety, 'DANGEROUS_WRITE');
+  assert.equal(classifySafetyDetailed({ method: 'POST', pathTemplate: '/users/assignRoles' }).safety, 'DANGEROUS_WRITE');
+  assert.equal(classifySafetyDetailed({ method: 'POST', pathTemplate: '/users/roles/query' }).safety, 'READ_POST');
+  assert.equal(classifySafetyDetailed({ method: 'POST', pathTemplate: '/system/menu' }).safety, 'WRITE');
+  assert.equal(classifySafetyDetailed({ method: 'POST', pathTemplate: '/system/dict/data' }).safety, 'WRITE');
+  const uploadTok = classifySafetyDetailed({ method: 'GET', pathTemplate: '/qiniu/upload/token' });
+  assert.equal(uploadTok.safety, 'READ');
+  assert.equal(uploadTok.safetyConflict, false);
+  const getDel = classifySafetyDetailed({ method: 'GET', pathTemplate: '/orders/deleteById' });
+  assert.equal(getDel.safety, 'DANGEROUS_WRITE');
+  assert.equal(getDel.safetyConflict, true);
+});
+
+test('v0.2 EN/ZH auto-locale for native approval dialogs and outcome receipts', () => {
+  assert.equal(resolveLocale({ text: 'Approve pending order ORD-1001' }), 'en');
+  assert.equal(resolveLocale({ text: '批准待审批订单 ORD-1001' }), 'zh');
+  assert.equal(resolveLocale({ locale: 'en', text: '批准订单' }), 'en');
+  assert.equal(resolveLocale({ locale: 'zh', text: 'Approve order' }), 'zh');
+
+  const cap = {
+    id: 'orders.approveOrder',
+    method: 'POST',
+    pathTemplate: '/api/v1/orders/:id/approve',
+    safety: 'WRITE',
+    description: 'Approve pending order'
+  };
+
+  const enDialog = formatApprovalDialogText({
+    appName: 'acme-erp',
+    capability: cap,
+    impactSummary: 'Approve order ORD-1001 for Acme Corp',
+    beforeSnapshot: { id: 'ORD-1001', status: 'pending', amount: 12400 },
+    args: { id: 'ORD-1001', note: 'Verified' },
+    preFlightWarnings: [{ code: 'MISSING_BODY_SCHEMA', message: 'Missing schema' }]
+  });
+  assert.equal(enDialog.locale, 'en');
+  assert.equal(enDialog.cancelLabel, 'Cancel');
+  assert.equal(enDialog.approveLabel, 'Approve');
+  assert.match(enDialog.body, /Action: Approve order ORD-1001/);
+  assert.match(enDialog.body, /Schema Notice:/);
+
+  const zhDialog = formatApprovalDialogText({
+    appName: 'acme-erp',
+    capability: cap,
+    impactSummary: '审批通过订单 ORD-1001',
+    beforeSnapshot: { id: 'ORD-1001', status: 'pending', amount: 12400 },
+    args: { id: 'ORD-1001', note: '已核对' }
+  });
+  assert.equal(zhDialog.locale, 'zh');
+  assert.equal(zhDialog.cancelLabel, '取消');
+  assert.equal(zhDialog.approveLabel, '确认办理');
+  assert.match(zhDialog.body, /准备办理：审批通过订单 ORD-1001/);
+  assert.match(zhDialog.body, /待审批/);
+});
+
 
 
 

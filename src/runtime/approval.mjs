@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { humanizeCapability } from './capability-graph.mjs';
+import { resolveLocale } from './locale.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,6 +22,20 @@ const FIELD_LABELS_ZH = {
   reason: '原因'
 };
 
+const FIELD_LABELS_EN = {
+  id: 'ID',
+  orderId: 'Order ID',
+  customer: 'Customer',
+  name: 'Name',
+  amount: 'Amount',
+  total: 'Total',
+  status: 'Status',
+  tier: 'Tier',
+  warehouse: 'Warehouse',
+  note: 'Note',
+  reason: 'Reason'
+};
+
 const VALUE_LABELS_ZH = {
   pending: '待审批',
   approved: '已通过',
@@ -31,17 +46,23 @@ const VALUE_LABELS_ZH = {
   growth: '成长版'
 };
 
-function formatHumanValue(key, val) {
+function formatHumanValue(key, val, lang = 'en') {
   if (val === null || val === undefined || val === '') return '';
   if (typeof val === 'number' && /amount|total|price|arr/i.test(key)) {
     return val.toLocaleString('en-US');
   }
   const str = String(val);
-  const mapped = VALUE_LABELS_ZH[str.toLowerCase()];
-  return mapped || str;
+  if (lang === 'zh') {
+    const mapped = VALUE_LABELS_ZH[str.toLowerCase()];
+    return mapped || str;
+  }
+  return str;
 }
 
-function summarizeBusinessContext(beforeSnapshot, args = {}) {
+function summarizeBusinessContext(beforeSnapshot, args = {}, lang = 'en') {
+  const labels = lang === 'zh' ? FIELD_LABELS_ZH : FIELD_LABELS_EN;
+  const sep = lang === 'zh' ? ' ｜ ' : ' | ';
+  const kvSep = lang === 'zh' ? '：' : ': ';
   const parts = [];
   const usedKeys = new Set();
 
@@ -53,8 +74,8 @@ function summarizeBusinessContext(beforeSnapshot, args = {}) {
     ].slice(0, 4);
 
     for (const k of orderedKeys) {
-      const label = FIELD_LABELS_ZH[k] || k;
-      const v = formatHumanValue(k, beforeSnapshot[k]);
+      const label = labels[k] || k;
+      const v = formatHumanValue(k, beforeSnapshot[k], lang);
       if (v) {
         parts.push(`${label} ${v}`);
         usedKeys.add(k);
@@ -65,19 +86,19 @@ function summarizeBusinessContext(beforeSnapshot, args = {}) {
   const extraParams = [];
   for (const [k, raw] of Object.entries(args || {})) {
     if (raw === undefined || raw === null || raw === '') continue;
-    const label = FIELD_LABELS_ZH[k] || k;
-    const v = formatHumanValue(k, raw);
+    const label = labels[k] || k;
+    const v = formatHumanValue(k, raw, lang);
     if (!usedKeys.has(k) && parts.length < 4 && /^(id|orderId|customer|name|warehouse)$/i.test(k)) {
       parts.push(`${label} ${v}`);
       usedKeys.add(k);
     } else if (!usedKeys.has(k) && extraParams.length < 3) {
-      extraParams.push(`${label}：${v}`);
+      extraParams.push(`${label}${kvSep}${v}`);
     }
   }
 
   return {
-    subjectLine: parts.join(' ｜ '),
-    extraLine: extraParams.join(' ｜ ')
+    subjectLine: parts.join(sep),
+    extraLine: extraParams.join(sep)
   };
 }
 
@@ -85,6 +106,7 @@ export function canUseNativeOsDialog() {
   if (process.env.WEBGRAFT_HEADLESS === '1' || process.env.CI === 'true') return false;
   if (process.platform === 'darwin') return true;
   if (process.platform === 'win32') return true;
+  if (process.platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) return true;
   return false;
 }
 
@@ -95,9 +117,77 @@ function escapeAppleScriptString(str) {
     .replace(/\r?\n/g, '\\n');
 }
 
+export function formatApprovalDialogText({
+  appName = 'portal',
+  capability,
+  impactSummary = '',
+  args = {},
+  beforeSnapshot = null,
+  preFlightWarnings = [],
+  schemaCompleteness = '',
+  locale = ''
+}) {
+  const lang = resolveLocale({ locale, text: impactSummary });
+  const isDanger = capability.safety === 'DANGEROUS_WRITE';
+  const { subjectLine, extraLine } = summarizeBusinessContext(beforeSnapshot, args, lang);
+  const hasMissingSchema = preFlightWarnings.some((w) => w.code === 'MISSING_BODY_SCHEMA') || schemaCompleteness === 'none';
+  const hasConflict = Boolean(capability.safetyConflict) || preFlightWarnings.some((w) => w.code === 'SAFETY_METHOD_CONFLICT');
+
+  if (lang === 'zh') {
+    const riskHeader = isDanger ? '高危操作确认' : '请确认办理';
+    const businessTitle = capability.businessTitle || humanizeCapability(capability).title;
+    const headline = impactSummary ? String(impactSummary).trim() : businessTitle;
+    const lines = [`准备办理：${headline}`];
+    if (subjectLine) lines.push(`涉及对象：${subjectLine}`);
+    if (extraLine) lines.push(`办理内容：${extraLine}`);
+    lines.push(`所属系统：${appName}`);
+    if (isDanger) {
+      lines.push('风险提示：此操作涉及资金或不可逆变更，请核对后再确认。');
+    }
+    if (hasMissingSchema) {
+      lines.push('参数预检提示：该写接口未提取到 body schema，Gate 1 无法校验请求体字段，请仔细核对内容。');
+    }
+    if (hasConflict) {
+      lines.push(`安全冲突提示：接口使用 ${capability.method} 但包含写动词，已按写操作拦截，请核对后确认。`);
+    }
+    lines.push('', '点「取消」不会修改任何数据。是否确认办理？');
+    return {
+      locale: 'zh',
+      title: `WebGraft · ${riskHeader}`,
+      body: lines.join('\n'),
+      cancelLabel: '取消',
+      approveLabel: '确认办理'
+    };
+  }
+
+  const riskHeader = isDanger ? 'High-Risk Action Confirmation' : 'Confirm Action';
+  const headline = impactSummary ? String(impactSummary).trim() : capability.description || capability.id;
+  const lines = [`Action: ${headline}`];
+  if (subjectLine) lines.push(`Target: ${subjectLine}`);
+  if (extraLine) lines.push(`Details: ${extraLine}`);
+  lines.push(`System: ${appName}`);
+  if (isDanger) {
+    lines.push('Warning: This action involves financial or irreversible changes. Please verify before approving.');
+  }
+  if (hasMissingSchema) {
+    lines.push('Schema Notice: No body schema was extracted for this write endpoint; Gate 1 could not pre-validate body fields.');
+  }
+  if (hasConflict) {
+    lines.push(`Safety Conflict Notice: Endpoint uses ${capability.method} with a mutating verb and was escalated to ${capability.safety} (fail-closed).`);
+  }
+  lines.push('', 'Click "Cancel" to make zero changes. Proceed?');
+  return {
+    locale: 'en',
+    title: `WebGraft - ${riskHeader}`,
+    body: lines.join('\n'),
+    cancelLabel: 'Cancel',
+    approveLabel: 'Approve'
+  };
+}
+
 /**
- * Unforgeable local desktop Human Approval Dialog (macOS osascript / Windows MessageBox).
- * Fail-closed: default button is ALWAYS "Deny", timeout or dismissal ALWAYS denies.
+ * Unforgeable local desktop Human Approval Dialog (macOS osascript / Windows MessageBox / Linux zenity|kdialog).
+ * Fail-closed: default button is ALWAYS "Cancel", timeout or dismissal ALWAYS denies.
  * Zero extra web dashboard or terminal commands required — pops directly over DSH / Claude / Cursor!
  */
 export async function requestNativeOsApproval({
@@ -107,31 +197,30 @@ export async function requestNativeOsApproval({
   preview = {},
   args = {},
   beforeSnapshot = null,
+  preFlightWarnings = [],
+  schemaCompleteness = '',
+  locale = '',
   timeoutSec = 55
 }) {
   const isDanger = capability.safety === 'DANGEROUS_WRITE';
-  const riskHeader = isDanger ? '高危操作确认' : '请确认办理';
-  const businessTitle = capability.businessTitle || humanizeCapability(capability).title;
-  const headline = impactSummary ? String(impactSummary).trim() : businessTitle;
-  const { subjectLine, extraLine } = summarizeBusinessContext(beforeSnapshot, args);
-
-  const lines = [`准备办理：${headline}`];
-  if (subjectLine) lines.push(`涉及对象：${subjectLine}`);
-  if (extraLine) lines.push(`办理内容：${extraLine}`);
-  lines.push(`所属系统：${appName}`);
-  if (isDanger) {
-    lines.push('风险提示：此操作涉及资金或不可逆变更，请核对后再确认。');
-  }
-  lines.push('', '点「取消」不会修改任何数据。是否确认办理？');
-  const messageBody = lines.join('\n');
+  const dialog = formatApprovalDialogText({
+    appName,
+    capability,
+    impactSummary,
+    args,
+    beforeSnapshot,
+    preFlightWarnings,
+    schemaCompleteness,
+    locale
+  });
   const clampedTimeout = Math.max(15, Number(timeoutSec) || 55);
 
   if (process.platform === 'darwin') {
     const script =
       `tell me to activate\n` +
-      `set dlgText to "${escapeAppleScriptString(messageBody)}"\n` +
-      `set dlgTitle to "WebGraft · ${escapeAppleScriptString(riskHeader)}"\n` +
-      `set res to display dialog dlgText with title dlgTitle buttons {"取消", "确认办理"} default button "取消" cancel button "取消" with icon ${isDanger ? 'stop' : 'caution'} giving up after ${clampedTimeout}\n` +
+      `set dlgText to "${escapeAppleScriptString(dialog.body)}"\n` +
+      `set dlgTitle to "${escapeAppleScriptString(dialog.title)}"\n` +
+      `set res to display dialog dlgText with title dlgTitle buttons {"${escapeAppleScriptString(dialog.cancelLabel)}", "${escapeAppleScriptString(dialog.approveLabel)}"} default button "${escapeAppleScriptString(dialog.cancelLabel)}" cancel button "${escapeAppleScriptString(dialog.cancelLabel)}" with icon ${isDanger ? 'stop' : 'caution'} giving up after ${clampedTimeout}\n` +
       `if gave up of res then\n` +
       `  return "TIMEOUT"\n` +
       `else\n` +
@@ -142,15 +231,15 @@ export async function requestNativeOsApproval({
         timeout: (clampedTimeout + 10) * 1000
       });
       const choice = String(stdout || '').trim();
-      if (choice === '确认办理') {
-        return { approved: true, decidedBy: 'human-os-dialog', platform: 'darwin' };
+      if (choice === dialog.approveLabel) {
+        return { approved: true, decidedBy: 'human-os-dialog', platform: 'darwin', locale: dialog.locale };
       }
       if (choice === 'TIMEOUT') {
         return { approved: false, code: 'APPROVAL_TIMEOUT', message: 'Human approval dialog timed out (fail-closed).' };
       }
       return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
     } catch (err) {
-      // Clicking cancel button ("取消") or pressing Esc causes osascript exit code 1 ("User canceled. (-128)")
+      // Clicking cancel button or pressing Esc causes osascript exit code 1 ("User canceled. (-128)")
       const msg = String(err?.stderr || err?.message || '');
       if (/User canceled|-128/i.test(msg)) {
         return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
@@ -160,8 +249,8 @@ export async function requestNativeOsApproval({
   }
 
   if (process.platform === 'win32') {
-    const psMsg = messageBody.replace(/'/g, "''");
-    const psTitle = `WebGraft - ${riskHeader}`.replace(/'/g, "''");
+    const psMsg = dialog.body.replace(/'/g, "''");
+    const psTitle = dialog.title.replace(/'/g, "''");
     const psCmd =
       `Add-Type -AssemblyName PresentationFramework; ` +
       `$r = [System.Windows.MessageBox]::Show('${psMsg}', '${psTitle}', 'YesNo', '${isDanger ? 'Error' : 'Warning'}', 'No'); ` +
@@ -171,11 +260,41 @@ export async function requestNativeOsApproval({
         timeout: (clampedTimeout + 10) * 1000
       });
       if (String(stdout || '').trim() === 'Yes') {
-        return { approved: true, decidedBy: 'human-os-dialog', platform: 'win32' };
+        return { approved: true, decidedBy: 'human-os-dialog', platform: 'win32', locale: dialog.locale };
       }
       return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
     } catch (err) {
       return { approved: false, unavailable: true, code: 'OS_DIALOG_UNAVAILABLE', message: err.message };
+    }
+  }
+
+  if (process.platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+    try {
+      await execFileAsync(
+        'zenity',
+        [
+          '--question',
+          `--title=${dialog.title}`,
+          `--text=${dialog.body}`,
+          `--ok-label=${dialog.approveLabel}`,
+          `--cancel-label=${dialog.cancelLabel}`,
+          '--default-cancel',
+          `--timeout=${clampedTimeout}`
+        ],
+        { timeout: (clampedTimeout + 10) * 1000 }
+      );
+      return { approved: true, decidedBy: 'human-os-dialog', platform: 'linux-zenity', locale: dialog.locale };
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return { approved: false, unavailable: true, code: 'OS_DIALOG_UNAVAILABLE', message: 'zenity not installed on Linux desktop; falling back to ticket.' };
+      }
+      if (err?.code === 5) {
+        return { approved: false, code: 'APPROVAL_TIMEOUT', message: 'Human approval dialog timed out (fail-closed).' };
+      }
+      if (err?.code === 1) {
+        return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
+      }
+      return { approved: false, unavailable: true, code: 'OS_DIALOG_UNAVAILABLE', message: err?.message || 'Linux dialog unavailable' };
     }
   }
 
@@ -220,6 +339,8 @@ export async function createApprovalTicket({
   args = {},
   preview = {},
   reason = '',
+  warnings = [],
+  schemaCompleteness = '',
   ttlMs = 5 * 60 * 1000
 }) {
   await fs.mkdir(storeDir, { recursive: true, mode: 0o700 });
@@ -239,6 +360,9 @@ export async function createApprovalTicket({
     method: capability.method,
     pathTemplate: capability.pathTemplate,
     safety: capability.safety,
+    safetyConflict: Boolean(capability.safetyConflict),
+    schemaCompleteness: schemaCompleteness || capability.schemaCompleteness || undefined,
+    warnings: warnings.length > 0 ? warnings : undefined,
     description: capability.description || '',
     reason: reason || '',
     args: canonicalizeValue(args),

@@ -52,7 +52,7 @@ function askYesNo(promptText) {
 }
 
 function usage() {
-  console.log(`webgraft (v0.1.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
+  console.log(`webgraft (v0.2.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
 
 Usage:
   webgraft mcp [--strict-tickets] [--trust-host-prompt] [--home ~/.webgraft] [--ir capabilities.json]
@@ -83,14 +83,24 @@ async function runAnalyzePipeline(target, flags) {
     : await analyzeLocalDirectory(target, { evidenceTag: 'bundle' });
 
   const allCandidates = [...bundleRes.capabilities];
+  const allUnresolved = [...(bundleRes.unresolved || [])];
+  const allPrefixHints = [...(bundleRes.prefixHints || [])];
   const apiBaseUrls = new Set(bundleRes.baseUrls || []);
+  const staticAuthHeaders = new Set(bundleRes.staticAuthHints?.detectedHeaders || []);
+  const staticTokenKeys = new Set(bundleRes.staticAuthHints?.detectedTokenKeys || []);
+  let usesCredentials = Boolean(bundleRes.staticAuthHints?.usesCredentials);
   let repoPath;
 
   if (flags.repo) {
     repoPath = path.resolve(String(flags.repo));
     const repoRes = await analyzeLocalDirectory(repoPath, { evidenceTag: 'repo' });
     allCandidates.push(...repoRes.capabilities);
+    allUnresolved.push(...(repoRes.unresolved || []));
+    allPrefixHints.push(...(repoRes.prefixHints || []));
     for (const b of repoRes.baseUrls || []) apiBaseUrls.add(b);
+    for (const h of repoRes.staticAuthHints?.detectedHeaders || []) staticAuthHeaders.add(h);
+    for (const k of repoRes.staticAuthHints?.detectedTokenKeys || []) staticTokenKeys.add(k);
+    if (repoRes.staticAuthHints?.usesCredentials) usesCredentials = true;
     const autoOpenApi = await findOpenApiInRepo(repoPath);
     allCandidates.push(...autoOpenApi.capabilities);
     for (const b of autoOpenApi.baseUrls || []) apiBaseUrls.add(b);
@@ -109,6 +119,13 @@ async function runAnalyzePipeline(target, flags) {
     meta: {
       baseUrl: isUrl ? bundleRes.baseUrl : String(flags['base-url'] || ''),
       apiBaseUrls: [...apiBaseUrls],
+      unresolved: allUnresolved,
+      prefixHints: allPrefixHints,
+      staticAuthHints: {
+        detectedHeaders: [...staticAuthHeaders],
+        usesCredentials,
+        detectedTokenKeys: [...staticTokenKeys]
+      },
       bundleHash: bundleRes.bundleHash,
       chunkCount: bundleRes.chunkCount,
       repoPath
@@ -167,7 +184,7 @@ async function main() {
       session = captured.session;
       analyzed.allCandidates.push(...captured.runtimeCandidates);
     }
-    const ir = mergeCapabilities(analyzed.allCandidates, analyzed.meta);
+    const ir = mergeCapabilities(analyzed.allCandidates, { ...analyzed.meta, session });
     let verifyReport = null;
     if (flags.verify !== false && analyzed.isUrl) {
       verifyReport = await verifyReadCapabilities({ ir, session });
@@ -226,7 +243,7 @@ async function main() {
       };
     }
 
-    const ir = mergeCapabilities(analyzed.allCandidates, analyzed.meta);
+    const ir = mergeCapabilities(analyzed.allCandidates, { ...analyzed.meta, session });
     let verifyReport = null;
     if (flags.verify && analyzed.isUrl) {
       verifyReport = await verifyReadCapabilities({
@@ -255,7 +272,9 @@ async function main() {
             elapsedMs,
             chunksAnalyzed: analyzed.bundleRes.chunkCount,
             apiBaseUrls: ir.target.apiBaseUrls,
+            authHints: ir.target.authHints,
             stats: ir.stats,
+            unresolved: ir.unresolved,
             capture: capturedSummary || undefined,
             verify: verifyReport || undefined
           },
@@ -389,7 +408,12 @@ async function main() {
     if (!target) throw new Error('analyze requires <url-or-dist-dir>');
     const t0 = performance.now();
     const analyzed = await runAnalyzePipeline(target, flags);
-    const ir = mergeCapabilities(analyzed.allCandidates, analyzed.meta);
+    const ir = mergeCapabilities(analyzed.allCandidates, {
+      ...analyzed.meta,
+      session: null,
+      authReason:
+        'Cold static analysis (`webgraft analyze`) does not capture browser authentication. This does NOT imply the target has no auth.'
+    });
 
     const outPath = path.resolve(String(flags.out || 'capabilities.json'));
     const playbookPath = path.resolve(path.dirname(outPath), String(flags.playbook || 'CAPABILITIES.md'));
@@ -405,6 +429,7 @@ async function main() {
           elapsedMs: ms,
           chunksAnalyzed: analyzed.bundleRes.chunkCount,
           apiBaseUrls: ir.target.apiBaseUrls,
+          authHints: ir.target.authHints,
           stats: ir.stats,
           capabilities: ir.capabilities.map((c) => ({
             id: c.id,
@@ -412,9 +437,14 @@ async function main() {
             path: c.pathTemplate,
             operation: c.operationName,
             safety: c.safety,
+            safetyConflict: c.safetyConflict || undefined,
+            safetyEvidence: c.safetyEvidence,
             confidence: c.confidence,
+            confidenceEvidence: c.confidenceEvidence,
+            schemaCompleteness: c.schemaCompleteness,
             evidence: c.evidence
-          }))
+          })),
+          unresolved: ir.unresolved
         },
         null,
         2
@@ -447,7 +477,10 @@ async function main() {
       // fresh IR
     }
 
-    const merged = mergeCapabilities([...existingCandidates, ...captured.runtimeCandidates], meta);
+    const merged = mergeCapabilities([...existingCandidates, ...captured.runtimeCandidates], {
+      ...meta,
+      session: captured.session
+    });
     await fs.writeFile(irPath, JSON.stringify(merged, null, 2), 'utf8');
     console.log(
       JSON.stringify(
