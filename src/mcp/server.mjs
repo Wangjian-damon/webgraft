@@ -35,6 +35,8 @@ const BRIDGE_TOOLS = [
         openApiPath: { type: 'string' },
         login: { type: 'string', enum: ['none', 'auto', 'headed', 'attach'] },
         attachPort: { type: 'number' },
+        waitMs: { type: 'number', description: 'Capture window in ms when harvesting business-page traffic via attach/headed' },
+        mergeExisting: { type: 'boolean', description: 'Preserve and merge previously captured runtime endpoints (default true)' },
         verify: { type: 'boolean' }
       }
     }
@@ -183,6 +185,7 @@ export function createMcpHandler({
     const isUrl = /^https?:\/\//i.test(target);
     const appId = slugifyAppId(args.name || target);
     const paths = getAppPaths(effectiveHome, appId);
+    const existingApp = args.mergeExisting === false ? null : await loadRegisteredApp({ homeDir: effectiveHome, appId });
     const t0 = performance.now();
 
     const bundleRes = isUrl
@@ -193,6 +196,21 @@ export function createMcpHandler({
     const allUnresolved = [...(bundleRes.unresolved || [])];
     const allPrefixHints = [...(bundleRes.prefixHints || [])];
     const apiBaseUrls = new Set(bundleRes.baseUrls || []);
+    const existingResolvedPrefixes = existingApp?.ir?.target?.resolvedPrefixes
+      ? { ...existingApp.ir.target.resolvedPrefixes }
+      : undefined;
+
+    if (existingApp?.ir?.capabilities?.length) {
+      for (const prevCap of existingApp.ir.capabilities) {
+        if ((prevCap.evidence || []).includes('runtime') || prevCap.resolvedFromUnresolved) {
+          allCandidates.push({ ...prevCap, url: prevCap.pathTemplate });
+        }
+      }
+      if (existingApp.ir.unresolved?.length) {
+        allUnresolved.push(...existingApp.ir.unresolved);
+      }
+      for (const b of existingApp.ir.target?.apiBaseUrls || []) apiBaseUrls.add(b);
+    }
     const staticAuthHeaders = new Set(bundleRes.staticAuthHints?.detectedHeaders || []);
     const staticTokenKeys = new Set(bundleRes.staticAuthHints?.detectedTokenKeys || []);
     let usesCredentials = Boolean(bundleRes.staticAuthHints?.usesCredentials);
@@ -244,7 +262,8 @@ export function createMcpHandler({
       await runCapture({
         headed: loginMode === 'headed',
         autoDetectAuth: loginMode === 'headed',
-        attachPort: loginMode === 'attach' ? Number(args.attachPort || 9222) : undefined
+        attachPort: loginMode === 'attach' ? Number(args.attachPort || 9222) : undefined,
+        waitMs: args.waitMs ? Number(args.waitMs) : undefined
       });
     }
 
@@ -253,6 +272,7 @@ export function createMcpHandler({
       apiBaseUrls: [...apiBaseUrls],
       unresolved: allUnresolved,
       prefixHints: allPrefixHints,
+      resolvedPrefixes: existingResolvedPrefixes,
       staticAuthHints,
       session: capturedSession,
       bundleHash: bundleRes.bundleHash,
@@ -325,7 +345,7 @@ export function createMcpHandler({
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {}, resources: {}, prompts: {} },
-          serverInfo: { name: 'webgraft', version: '0.3.0' }
+          serverInfo: { name: 'webgraft', version: '0.4.0' }
         }
       };
     }
@@ -471,6 +491,9 @@ export function createMcpHandler({
               pathTemplate: cap.pathTemplate,
               origin: cap.origin || undefined,
               contentType: cap.contentType || undefined,
+              responseContentType: cap.responseContentType || undefined,
+              signingHeaders: cap.signingHeaders || undefined,
+              requiresBrowserContext: cap.requiresBrowserContext || undefined,
               protocol: cap.protocol,
               operationName: cap.operationName,
               resolvedFromUnresolved: cap.resolvedFromUnresolved || undefined,

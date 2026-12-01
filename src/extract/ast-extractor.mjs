@@ -1949,6 +1949,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       } else if (BASE_URL_PROP_KEYS.has(k)) {
         baseUrlNode = prop.value;
         hasStrongRequestKey = true;
+      } else if (k === 'headers' || k === 'responseType' || k === 'withCredentials' || k === 'actions') {
+        hasStrongRequestKey = true;
       }
     }
 
@@ -2008,19 +2010,23 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     visitedConfigObjects.add(node);
   });
 
-  // Pass 2c: Unused explicit API-prefixed string constants in API enum/object maps (lowest confidence tier)
+  // Pass 2c: Unused explicit API-prefixed string constants in API enum/object maps (incl. minified 1-2 char map names!)
   const seenResolvedUrls = new Set(capabilities.map((c) => c.url));
+  const STRICT_VERSIONED_API_RE = /^\/(?:api\/v\d+|gateway|rest|rpc|trpc)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.:/-]+$/i;
   for (const [objName, propMap] of objectConsts.entries()) {
-    if (!/(?:api|url|endpoint|service|path)/i.test(objName)) continue;
+    const namedApiMap = /(?:api|url|endpoint|service|path)/i.test(objName);
     for (const [propKey, val] of propMap.entries()) {
       if (usedObjectConstKeys.has(`${objName}.${propKey}`)) continue;
       if (seenResolvedUrls.has(val)) continue;
       if (!KNOWN_API_PREFIX_RE.test(val) || !looksLikeApiUrl(val)) continue;
+      if (!namedApiMap && !STRICT_VERSIONED_API_RE.test(val.split('?')[0])) continue;
       // Avoid emitting bare base prefixes (e.g. "/api/v1") as endpoints
       const segs = val.split('?')[0].split('/').filter(Boolean);
       if (segs.length < 3) continue;
       capabilities.push({
-        method: /(create|add|update|edit|save|delete|del|remove|submit|approve|reject|set|post|start|stop|send)/i.test(propKey)
+        method: /(create|add|update|edit|save|delete|del|remove|submit|approve|reject|set|post|start|stop|send|login|logout|reset)/i.test(
+          `${propKey} ${val}`
+        )
           ? 'POST'
           : 'GET',
         methodExplicit: false,

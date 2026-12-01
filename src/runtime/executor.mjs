@@ -1269,6 +1269,7 @@ export async function executeCapability({
     mode: cap.mode || 'pure-http',
     safety: cap.safety,
     httpStatus: attempt.status,
+    contentType: attempt.contentType ? String(attempt.contentType).split(';')[0].trim().toLowerCase() : undefined,
     approvedBy: approvedTicketMeta || undefined,
     qualityGate: {
       preFlight,
@@ -1336,6 +1337,7 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
     });
     cap.verified = res.ok;
     cap.lastLatencyMs = res.latencyMs;
+    if (res.contentType) cap.responseContentType = res.contentType;
     if (res.ok) {
       cap.readiness = 'VERIFIED_READY';
       const maybePrincipal = extractPrincipalFromPayload(cap.pathTemplate, res.data);

@@ -140,6 +140,8 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
   const allCandidates = [];
   const concepts = new Set();
   const qLower = String(query || '').toLowerCase();
+  let writeIntentDetected = false;
+  let fallbackFeasibility = null;
 
   for (const app of apps) {
     const principal = app.session?.principal || app.ir?.personalProfile || app.meta?.principal || null;
@@ -149,6 +151,10 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
       appId: app.meta.appId,
       appName: app.meta.name
     });
+    if (res.writeIntentDetected) writeIntentDetected = true;
+    if (!fallbackFeasibility && res.feasibility && !res.recommended) {
+      fallbackFeasibility = res.feasibility;
+    }
     for (const c of res.detectedConcepts || []) concepts.add(c);
     // Boost if the user explicitly named this app (e.g. "in crm" / "在 ERP 里")
     const nameTokens = `${app.meta.appId} ${app.meta.name}`.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
@@ -167,22 +173,26 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
 
   allCandidates.sort((a, b) => b.score - a.score);
   const top = allCandidates.slice(0, limit);
-  const best = top[0] || null;
+  const bestCand = top[0] || null;
+  const best = bestCand && !bestCand.ambiguous ? bestCand : null;
   const feasibility = best
     ? best.feasibility
-    : buildTaskFeasibilityAdvisory({ cap: null, apps });
-  const compactIndex = !best || best.score < 32 ? buildCompactCapabilityIndex(apps) : undefined;
+    : fallbackFeasibility || buildTaskFeasibilityAdvisory({ cap: null, apps });
+  const compactIndex = !best || best.score < 36 || best.bm25Score === 0 ? buildCompactCapabilityIndex(apps) : undefined;
 
   return {
     query,
     connectedApps: apps.length,
+    writeIntentDetected: writeIntentDetected || undefined,
     detectedConcepts: [...concepts],
     feasibility,
     recommended: best,
     candidates: top,
     compactIndex,
     guidance: !best
-      ? '未命中确定性快捷路由。请先检查 compactIndex 是否有语义匹配的业务能力（如有，直接调用 describe_capability 确认参数后执行）；若确无直接能力，请基于 feasibility.unblockOptions 告诉用户为什么目前做不了以及可以提供哪些替代帮助。'
+      ? writeIntentDetected
+        ? '检测到写操作意图但未命中高置信度写能力（安全策略禁止降级路由到只读接口）。请先对照 compactIndex 中的写能力向用户确认，切勿调用 run_read 替代写操作。'
+        : '未命中高置信度确定性快捷路由。请先检查 compactIndex 是否有语义匹配的业务能力（如有，直接调用 describe_capability 确认参数后执行）；若确无直接能力，请基于 feasibility.unblockOptions 告诉用户为什么目前做不了以及可以提供哪些替代帮助。'
       : best.outOfScope
         ? `任务卡在权限边界：当前账号在 ${best.appName} 中无权办理「${best.businessTitle}」（${best.outOfScopeReason || '权限不足'}）。切勿弹出审批！优先调用 feasibility.unblockOptions.prepAction 查清目标记录事实，再直接向用户说明卡点 + 给出「接下来可以怎么办」的实用出路（如现成的管理员转交摘要、切号路径或权限内替代操作）。`
         : best.resolutionPlan

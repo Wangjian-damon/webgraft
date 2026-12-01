@@ -749,6 +749,18 @@ function extractMatchingPrefixFromPath(prefixTemplate, concretePath) {
   return m ? m[1] : '';
 }
 
+function extractAnchoredPrefixAnchor(rawPath = '') {
+  const clean = String(rawPath || '').split('?')[0];
+  const m =
+    clean.match(/^(\/(?:api|gateway|rest|rpc|trpc|open-?api)(?:\/v\d+)?)(?=\/)/i) ||
+    clean.match(/^(\/v\d+)(?=\/)/i);
+  return m ? m[1] : '';
+}
+
+function isBareSingleWildcardPrefix(prefixTemplate = '') {
+  return /^\/?:[a-zA-Z_][a-zA-Z0-9_]*$/.test(String(prefixTemplate || '').trim());
+}
+
 function normalizeContentType(raw) {
   if (!raw || typeof raw !== 'string') return '';
   const lower = raw.toLowerCase().split(';')[0].trim();
@@ -972,6 +984,9 @@ export function mergeCapabilities(candidates, meta = {}) {
         pathTemplate: norm.pathTemplate,
         origin: norm.origin || (typeof cand.origin === 'string' && /^https?:\/\//i.test(cand.origin) ? cand.origin : undefined),
         contentType: normalizeContentType(cand.contentType) || undefined,
+        responseContentType: normalizeContentType(cand.responseContentType) || (typeof cand.responseContentType === 'string' && cand.responseContentType ? cand.responseContentType.split(';')[0].trim().toLowerCase() : undefined),
+        signingHeaders: Array.isArray(cand.signingHeaders) && cand.signingHeaders.length > 0 ? [...new Set(cand.signingHeaders)] : undefined,
+        requiresBrowserContext: Boolean(cand.requiresBrowserContext) || undefined,
         protocol: operationName ? 'graphql' : 'http',
         operationName: operationName || undefined,
         graphqlType: cand.graphqlType || undefined,
@@ -1009,6 +1024,20 @@ export function mergeCapabilities(candidates, meta = {}) {
       const incomingCt = normalizeContentType(cand.contentType);
       if (incomingCt && (!existing.contentType || (cand.evidence || []).includes('runtime') || incomingCt !== 'application/json')) {
         existing.contentType = incomingCt;
+      }
+      const incomingRespCt =
+        normalizeContentType(cand.responseContentType) ||
+        (typeof cand.responseContentType === 'string' && cand.responseContentType
+          ? cand.responseContentType.split(';')[0].trim().toLowerCase()
+          : '');
+      if (incomingRespCt && (!existing.responseContentType || (cand.evidence || []).includes('runtime'))) {
+        existing.responseContentType = incomingRespCt;
+      }
+      if (Array.isArray(cand.signingHeaders) && cand.signingHeaders.length > 0) {
+        existing.signingHeaders = [...new Set([...(existing.signingHeaders || []), ...cand.signingHeaders])];
+      }
+      if (cand.requiresBrowserContext) {
+        existing.requiresBrowserContext = true;
       }
 
       const activeNames = [...existing.pathTemplate.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)].map((m) => m[1]);
@@ -1159,12 +1188,38 @@ export function mergeCapabilities(candidates, meta = {}) {
     }
   }
 
-  // Pass 1b: Learn dynamic prefixTemplate -> concretePrefix from ANY runtime capability path (e.g. GET /prod-gw/api/v1/health)
+  // Pass 1b: Learn dynamic prefixTemplate -> concretePrefix from ANY runtime capability path
+  // Supports BOTH multi-segment templates (e.g. /:gw/api/v1) AND bare single-wildcard templates
+  // anchored by rawPath (e.g. /:param0 + /api/v1/account/token anchored on /:param0/api/v1 -> /sys-proxy)!
+  const anchoredPrefixMap = new Map(); // `${prefixTemplate}|${anchor}` -> concretePrefix
   if (unresolvedByKey.size > 0 && runtimeCaps.length > 0) {
-    const templates = new Set(
-      [...unresolvedByKey.values()].map((u) => u.prefixTemplate).filter(Boolean)
-    );
-    for (const tpl of templates) {
+    for (const uEntry of unresolvedByKey.values()) {
+      const tpl = uEntry.prefixTemplate;
+      if (!tpl) continue;
+
+      if (isBareSingleWildcardPrefix(tpl)) {
+        const anchor = extractAnchoredPrefixAnchor(uEntry.rawPath);
+        if (!anchor) continue;
+        const mapKey = `${tpl}|${anchor}`;
+        if (anchoredPrefixMap.has(mapKey)) continue;
+        const normTpl = tpl.startsWith('/') ? tpl : `/${tpl}`;
+        const anchoredTpl = `${normTpl}${anchor}`;
+        const observed = new Set();
+        for (const rc of runtimeCaps) {
+          const hit = extractMatchingPrefixFromPath(anchoredTpl, rc.pathTemplate);
+          if (hit && hit.endsWith(anchor) && hit.length > anchor.length) {
+            const concreteSeg = hit.slice(0, hit.length - anchor.length);
+            if (concreteSeg && concreteSeg !== '/') observed.add(concreteSeg);
+          }
+        }
+        if (observed.size === 1) {
+          anchoredPrefixMap.set(mapKey, [...observed][0]);
+        } else if (observed.size > 1) {
+          uEntry.candidatePrefixes = [...new Set([...(uEntry.candidatePrefixes || []), ...observed])];
+        }
+        continue;
+      }
+
       if (learnedPrefixMap.has(tpl)) continue;
       const observedPrefixes = new Set();
       for (const rc of runtimeCaps) {
@@ -1173,16 +1228,26 @@ export function mergeCapabilities(candidates, meta = {}) {
       }
       if (observedPrefixes.size === 1) {
         learnedPrefixMap.set(tpl, [...observedPrefixes][0]);
+      } else if (observedPrefixes.size > 1) {
+        uEntry.candidatePrefixes = [...new Set([...(uEntry.candidatePrefixes || []), ...observedPrefixes])];
       }
     }
   }
 
   // Pass 2: Cascade learned concrete prefixes across remaining sibling unresolved entries
   for (const [uKey, uEntry] of [...unresolvedByKey.entries()]) {
+    const anchor = isBareSingleWildcardPrefix(uEntry.prefixTemplate)
+      ? extractAnchoredPrefixAnchor(uEntry.rawPath)
+      : '';
+    const anchoredHit = anchor ? anchoredPrefixMap.get(`${uEntry.prefixTemplate}|${anchor}`) : '';
     const learnedPrefix =
       (uEntry.prefixTemplate && learnedPrefixMap.get(uEntry.prefixTemplate)) ||
+      anchoredHit ||
       (learnedPrefixMap.get('*') || '');
     if (!learnedPrefix) continue;
+    if (anchoredHit && uEntry.prefixTemplate && !learnedPrefixMap.has(`${uEntry.prefixTemplate}${anchor}`)) {
+      learnedPrefixMap.set(`${uEntry.prefixTemplate}${anchor}`, `${anchoredHit}${anchor}`);
+    }
 
     const cleanRaw = uEntry.rawPath.startsWith('/') ? uEntry.rawPath : `/${uEntry.rawPath}`;
     const concreteUrl = `${learnedPrefix.replace(/\/+$/, '')}${cleanRaw}`;
@@ -1309,7 +1374,7 @@ export function mergeCapabilities(candidates, meta = {}) {
   };
 
   return {
-    schemaVersion: '0.3.0',
+    schemaVersion: '0.4.0',
     generatedAt: new Date().toISOString(),
     target: {
       baseUrl: meta.baseUrl || '',

@@ -144,13 +144,24 @@ export async function attachCdpBrowser({ port = 9222, targetUrlMatch = '' } = {}
   }
 
   const cdp = await connectWebSocket(chosen.webSocketDebuggerUrl);
+  const attachedSessions = new Set();
+  cdp.on('Target.attachedToTarget', (params) => {
+    const childSid = params?.sessionId;
+    if (!childSid) return;
+    attachedSessions.add(childSid);
+    cdp.send('Network.enable', {}, childSid).catch(() => {});
+  });
   await cdp.send('Page.enable');
   await cdp.send('Network.enable');
   await cdp.send('Runtime.enable');
+  await cdp
+    .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })
+    .catch(() => {});
 
   return {
     cdp,
     sessionId: undefined,
+    attachedSessions,
     attached: true,
     pageUrl: chosen.url,
     async navigate(url) {
@@ -219,14 +230,25 @@ export async function launchCdpBrowser(options = {}) {
   const cdp = await connectWebSocket(wsUrl);
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const attachedSessions = new Set([sessionId]);
+  cdp.on('Target.attachedToTarget', (params) => {
+    const childSid = params?.sessionId;
+    if (!childSid) return;
+    attachedSessions.add(childSid);
+    cdp.send('Network.enable', {}, childSid).catch(() => {});
+  });
 
   await cdp.send('Page.enable', {}, sessionId);
   await cdp.send('Network.enable', {}, sessionId);
   await cdp.send('Runtime.enable', {}, sessionId);
+  await cdp
+    .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId)
+    .catch(() => {});
 
   return {
     cdp,
     sessionId,
+    attachedSessions,
     targetId,
     proc,
     executablePath,
@@ -778,15 +800,25 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     ? await attachCdpBrowser({ port: Number(options.attachPort), targetUrlMatch: origin })
     : await launchCdpBrowser({ headed: Boolean(options.headed), executablePath: options.executablePath });
 
+const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timestamp|x-encrypt|x-sm4|x-hmac)$/i;
+
   const requests = new Map();
   const pendingBodyFetches = [];
 
+  const isTrackedSession = (sid) => {
+    if (!browser.sessionId) return true; // attached tab + its auto-attached iframes
+    if (!sid || sid === browser.sessionId) return true;
+    return Boolean(browser.attachedSessions?.has(sid));
+  };
+
   browser.cdp.on('Network.requestWillBeSent', (params, sid) => {
-    if (browser.sessionId && sid !== browser.sessionId) return;
+    if (!isTrackedSession(sid)) return;
     if (params.type !== 'Fetch' && params.type !== 'XHR') return;
     const req = params.request || {};
-    requests.set(params.requestId, {
+    const key = `${sid || 'root'}:${params.requestId}`;
+    requests.set(key, {
       requestId: params.requestId,
+      sid: sid || browser.sessionId,
       url: req.url,
       method: (req.method || 'GET').toUpperCase(),
       headers: req.headers || {},
@@ -795,19 +827,21 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
   });
 
   browser.cdp.on('Network.responseReceived', (params, sid) => {
-    if (browser.sessionId && sid !== browser.sessionId) return;
-    const rec = requests.get(params.requestId);
+    if (!isTrackedSession(sid)) return;
+    const key = `${sid || 'root'}:${params.requestId}`;
+    const rec = requests.get(key);
     if (!rec) return;
     rec.status = params.response?.status;
     rec.responseHeaders = params.response?.headers || {};
   });
 
   browser.cdp.on('Network.loadingFinished', (params, sid) => {
-    if (browser.sessionId && sid !== browser.sessionId) return;
-    const rec = requests.get(params.requestId);
+    if (!isTrackedSession(sid)) return;
+    const key = `${sid || 'root'}:${params.requestId}`;
+    const rec = requests.get(key);
     if (!rec) return;
     const p = browser.cdp
-      .send('Network.getResponseBody', { requestId: params.requestId }, browser.sessionId)
+      .send('Network.getResponseBody', { requestId: params.requestId }, rec.sid)
       .then((bodyRes) => {
         rec.responseBody = bodyRes.base64Encoded
           ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
@@ -909,9 +943,11 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       }
 
       let rawContentType = '';
+      const signingHeaders = [];
       for (const [hk, hv] of Object.entries(item.headers || {})) {
         const lower = hk.toLowerCase();
         if (lower === 'content-type' && hv) rawContentType = String(hv);
+        if (SIGNING_HEADER_RE.test(lower) && hv) signingHeaders.push(lower);
         if ((lower === 'x-csrf-token' || lower === 'x-xsrf-token') && hv) {
           csrfHeaderName = lower;
           csrfToken = String(hv);
@@ -924,6 +960,14 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
           }
         } else if (EXTRA_AUTH_HEADER_RE.test(lower) && hv) {
           extraHeaders[lower] = String(hv);
+        }
+      }
+
+      let rawRespContentType = '';
+      for (const [rhk, rhv] of Object.entries(item.responseHeaders || {})) {
+        if (rhk.toLowerCase() === 'content-type' && rhv) {
+          rawRespContentType = String(rhv).split(';')[0].trim().toLowerCase();
+          break;
         }
       }
 
@@ -950,6 +994,9 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       }
 
       const parsedBody = parseRuntimePostBody(item.postData, rawContentType);
+      const effectiveContentType =
+        parsedBody.contentType ||
+        (rawContentType ? rawContentType.split(';')[0].trim().toLowerCase() : '');
 
       const hasCsrfHeader = Object.keys(item.headers || {}).some((h) =>
         /^(x-csrf-token|x-xsrf-token)$/i.test(h)
@@ -959,7 +1006,10 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         method: item.method,
         url: parsedUrl.pathname,
         origin: parsedUrl.origin !== origin ? parsedUrl.origin : undefined,
-        contentType: parsedBody.contentType || undefined,
+        contentType: effectiveContentType || undefined,
+        responseContentType: rawRespContentType || undefined,
+        signingHeaders: signingHeaders.length > 0 ? [...new Set(signingHeaders)] : undefined,
+        requiresBrowserContext: signingHeaders.length > 0 ? true : undefined,
         operationName: parsedBody.operationName,
         graphqlType: parsedBody.graphqlType,
         graphqlQuery: parsedBody.graphqlQuery,

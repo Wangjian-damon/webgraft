@@ -14,6 +14,7 @@ import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
 import { diffCapabilityGraphs } from '../src/runtime/diff.mjs';
 import { runInitSetup } from '../src/init/setup.mjs';
 import { buildCompactCapabilityIndex, matchUserIntent } from '../src/runtime/intent-router.mjs';
+import { applyPersonalScopeToIr, extractPrincipalFromPayload } from '../src/runtime/capability-graph.mjs';
 import { startApprovalConsoleServer } from '../src/runtime/approval-server.mjs';
 import { renderCapabilitiesPlaybook } from '../src/runtime/playbook.mjs';
 import { formatApprovalDialogText } from '../src/runtime/approval.mjs';
@@ -1469,6 +1470,147 @@ test('v0.3 End-to-End Heterogeneous Enterprise Portal: multi-hop SSO+MFA, localS
     await portal.close();
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+test('v0.4 Portal-A Intranet Field Regressions: P0 write-intent isolation, BM25=0 ambiguity guard, ACF /home principal, anchored unresolved cascade, safe BLOCKED_PERMISSION alternatives & runtime protocol metadata', () => {
+  // 1. Build an IR modeling Portal-A (lowcode shell + account.envs + common.auth_support-envs + merchants.get + home.get + svcX capabilities)
+  const portalAIr = mergeCapabilities(
+    [
+      { method: 'GET', url: '/api/v1/account/envs', evidence: ['bundle'] },
+      { method: 'GET', url: '/api/v1/common/auth/support-envs', evidence: ['bundle'] },
+      { method: 'GET', url: '/api/v1/home', evidence: ['bundle', 'runtime'], responseContentType: 'application/json' },
+      { method: 'GET', url: '/api/v1/merchants', evidence: ['bundle'] },
+      { method: 'GET', url: '/svcx/task', evidence: ['bundle'] },
+      { method: 'GET', url: '/svcx/task/detail/:id', evidence: ['bundle'] },
+      { method: 'DELETE', url: '/svcx/call/:id', evidence: ['bundle'] },
+      { method: 'POST', url: '/svcx/task/pause', evidence: ['bundle'] },
+      {
+        method: 'POST',
+        url: '/api/v1/svcz/sign',
+        contentType: 'application/json',
+        requiresCsrf: true,
+        signingHeaders: ['x-sign', 'x-nonce'],
+        requiresBrowserContext: true,
+        evidence: ['bundle', 'runtime']
+      },
+      {
+        method: 'POST',
+        rawPath: '/api/v1/account/token',
+        pathTemplate: '/:param0/api/v1/account/token',
+        prefixTemplate: '/:param0',
+        unresolvedPrefix: true,
+        evidence: ['bundle']
+      }
+    ],
+    { baseUrl: 'https://portal-a.internal' }
+  );
+
+  // Mark svcx.task.get as FORBIDDEN (mirroring Portal-A verify output)
+  const svcXTask = portalAIr.capabilities.find((c) => c.pathTemplate === '/svcx/task');
+  svcXTask.readiness = 'FORBIDDEN';
+
+  // P1-3: ACF GET /api/v1/home principal extraction (data.user + data.system + authorized_menu)
+  const principal = extractPrincipalFromPayload('/api/v1/home', {
+    code: 0,
+    data: {
+      user: {
+        userName: 'ops_user_a',
+        merchantCode: 'M001',
+        isSuper: false,
+        permissionLevel: 2
+      },
+      system: [
+        { code: 'svcx', name: '智能外呼任务中心' },
+        { code: 'crm', name: '客户管理后台' }
+      ],
+      authorized_menu: ['商户机构树', '环境配置', '智能外呼']
+    }
+  });
+  assert.equal(principal.username, 'ops_user_a');
+  assert.equal(principal.merchantCode, 'M001');
+  assert.equal(principal.permissionLevel, 2);
+  assert.equal(principal.systems.length, 2);
+  assert.ok(principal.menus.includes('商户机构树'));
+  applyPersonalScopeToIr(portalAIr, principal);
+  assert.equal(portalAIr.personalProfile.username, 'ops_user_a');
+  assert.ok(portalAIr.businessGlossary.includes('智能外呼任务中心'));
+
+  // P0 CRITICAL: "重置用户密码" when NO password write endpoint exists MUST NEVER route to READ (account.envs) or return CAN_COMPLETE_NOW!
+  const resetPwd = matchUserIntent(portalAIr, '重置用户密码');
+  assert.equal(resetPwd.writeIntentDetected, true);
+  assert.equal(resetPwd.recommended, null, 'Write intent with no matching write capability must NEVER fall back to READ');
+  assert.equal(resetPwd.feasibility.verdict, 'AMBIGUOUS_WRITE_INTENT');
+  assert.equal(resetPwd.feasibility.canComplete, false);
+  assert.ok(Array.isArray(resetPwd.compactIndex) && resetPwd.compactIndex.length === 1);
+
+  // P0b: When common.pwd (WRITE) DOES exist, "修改 common 密码" and "重置用户密码" MUST route to WRITE with NEEDS_CONFIRMATION!
+  const withPwdIr = mergeCapabilities(
+    [...portalAIr.capabilities.map((c) => ({ ...c, url: c.pathTemplate })), { method: 'POST', url: '/api/v1/common/pwd', evidence: ['bundle'] }],
+    { baseUrl: 'https://portal-a.internal' }
+  );
+  const modPwd = matchUserIntent(withPwdIr, '修改 common 密码');
+  assert.equal(modPwd.recommended?.pathTemplate, '/api/v1/common/pwd');
+  assert.equal(modPwd.feasibility.verdict, 'NEEDS_CONFIRMATION');
+  const resetPwdWithCap = matchUserIntent(withPwdIr, '重置用户密码');
+  assert.equal(resetPwdWithCap.recommended?.pathTemplate, '/api/v1/common/pwd');
+  assert.equal(resetPwdWithCap.feasibility.verdict, 'NEEDS_CONFIRMATION');
+
+  // P1-1: Business vocabulary routing accuracy on Portal-A queries
+  const envsMatch = matchUserIntent(portalAIr, '查一下测试和预发布环境');
+  assert.equal(envsMatch.recommended?.pathTemplate, '/api/v1/common/auth/support-envs', 'Must hit support-envs, not account.envs');
+
+  const orgTreeMatch = matchUserIntent(portalAIr, '查询机构树');
+  assert.equal(orgTreeMatch.recommended?.pathTemplate, '/api/v1/merchants', 'Must hit merchants, not home.get');
+
+  const portalsMatch = matchUserIntent(portalAIr, '看一下当前账号能进哪些后台');
+  assert.equal(portalsMatch.recommended?.pathTemplate, '/api/v1/home', 'Must hit home.get for accessible portals');
+
+  // P1-2: Zero-specificity / BM25=0 unknown query MUST NOT award +16 READ bonus to random GET endpoints!
+  const unknownQuery = matchUserIntent(portalAIr, '查一下量子纠缠系数');
+  assert.equal(unknownQuery.recommended, null, 'BM25=0 generic query must never return a random GET as CAN_COMPLETE_NOW');
+  assert.notEqual(unknownQuery.feasibility.verdict, 'CAN_COMPLETE_NOW');
+  assert.ok(Array.isArray(unknownQuery.compactIndex));
+
+  // P2-5: BLOCKED_PERMISSION unblockOptions.nextMoves MUST NEVER suggest DANGEROUS_WRITE (delete) as "可以直接办理"!
+  const blockedSvcX = matchUserIntent(portalAIr, '把 svcx 的任务列表拉出来');
+  assert.equal(blockedSvcX.feasibility.verdict, 'BLOCKED_PERMISSION');
+  const movesText = (blockedSvcX.feasibility.unblockOptions?.nextMoves || []).join('\n');
+  assert.ok(!/直接办理.*删除/.test(movesText), `BLOCKED_PERMISSION must never tell user to "直接办理 删除": ${movesText}`);
+  assert.ok(
+    !(blockedSvcX.feasibility.unblockOptions?.alternativesInScope || []).some((a) => /delete/i.test(a.capabilityId)),
+    'DANGEROUS_WRITE must be excluded from alternativesInScope'
+  );
+
+  // P1-4: Anchored unresolved cascade: POST /:param0/api/v1/account/token resolves cleanly once runtime observes /sys-a-proxy/api/v1/acf/public/config!
+  assert.equal(portalAIr.unresolved.length, 1);
+  const cascaded = resolveUnresolvedWithRuntimeTraffic(portalAIr, [
+    { method: 'GET', url: '/sys-a-proxy/api/v1/acf/public/config', evidence: ['runtime'] },
+    { method: 'GET', url: '/api/v1/home', evidence: ['runtime'] },
+    { method: 'GET', url: '/schedule/gateway/gw-svc/api/v1/b/three/areacode', evidence: ['runtime'] }
+  ]);
+  assert.equal(cascaded.unresolved.length, 0, 'Anchored /:param0/api/v1 template must resolve unambiguously from /sys-a-proxy/api/v1/...');
+  const resolvedAccTok = cascaded.capabilities.find((c) => c.pathTemplate === '/sys-a-proxy/api/v1/account/token');
+  assert.ok(resolvedAccTok, 'Must promote POST /sys-a-proxy/api/v1/account/token');
+  assert.equal(resolvedAccTok.resolvedFromUnresolved.source, 'runtime-prefix-cascade');
+
+  // P2-6: Protocol metadata preserved cleanly in IR (contentType, responseContentType, requiresCsrf, signingHeaders, requiresBrowserContext)
+  const signCap = portalAIr.capabilities.find((c) => c.pathTemplate === '/api/v1/svcz/sign');
+  assert.equal(signCap.contentType, 'application/json');
+  assert.equal(signCap.requiresCsrf, true);
+  assert.deepEqual(signCap.signingHeaders, ['x-sign', 'x-nonce']);
+  assert.equal(signCap.requiresBrowserContext, true);
+
+  // Static AST recall polish: minified 1-char API constant map + object literal with headers/actions
+  const minifiedLowcode = `
+    const e = { login: '/api/v1/user/login', health: '/api/v1/system/ping' };
+    export function loadI18n() { return n({ path: '/resource-ql?name=i18n_zh', actions: ['read'], headers: { 'x-app': '1' } }); }
+  `;
+  const astRes = extractFromCode(minifiedLowcode, 'lowcode-chunk.js', { evidenceTag: 'bundle' });
+  assert.ok(astRes.capabilities.some((c) => c.url === '/api/v1/user/login'), 'Minified 1-char API map must extract /api/v1/user/login');
+  assert.ok(
+    astRes.capabilities.some((c) => c.url.startsWith('/resource-ql')) || astRes.unresolved.some((u) => u.rawPath.startsWith('/resource-ql')),
+    'Lowcode { path: "/resource-ql?...", actions, headers } must not be dropped'
+  );
 });
 
 

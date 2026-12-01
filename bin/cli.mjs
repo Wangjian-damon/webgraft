@@ -16,7 +16,13 @@ import { formatTerminalGuide, renderCapabilitiesPlaybook } from '../src/runtime/
 import { diffCapabilityGraphs } from '../src/runtime/diff.mjs';
 import { startStdioMcpServer } from '../src/mcp/server.mjs';
 import { runInitSetup } from '../src/init/setup.mjs';
-import { listRegisteredApps, resolveWebGraftHome, saveRegisteredApp, slugifyAppId } from '../src/runtime/registry.mjs';
+import {
+  listRegisteredApps,
+  loadRegisteredApp,
+  resolveWebGraftHome,
+  saveRegisteredApp,
+  slugifyAppId
+} from '../src/runtime/registry.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -52,7 +58,7 @@ function askYesNo(promptText) {
 }
 
 function usage() {
-  console.log(`webgraft (v0.3.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
+  console.log(`webgraft (v0.4.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
 
 Usage:
   webgraft mcp [--strict-tickets] [--trust-host-prompt] [--home ~/.webgraft] [--ir capabilities.json]
@@ -171,8 +177,22 @@ async function main() {
     if (!target) throw new Error('connect requires <url-or-dist-dir>');
     const t0 = performance.now();
     const appId = slugifyAppId(flags.name ? String(flags.name) : target);
+    const existingApp = flags.fresh ? null : await loadRegisteredApp({ homeDir, appId });
     const analyzed = await runAnalyzePipeline(target, flags);
-    let session = null;
+    if (existingApp?.ir?.capabilities?.length) {
+      for (const prevCap of existingApp.ir.capabilities) {
+        if ((prevCap.evidence || []).includes('runtime') || prevCap.resolvedFromUnresolved) {
+          analyzed.allCandidates.push({ ...prevCap, url: prevCap.pathTemplate });
+        }
+      }
+      if (existingApp.ir.unresolved?.length) {
+        analyzed.meta.unresolved = [...(analyzed.meta.unresolved || []), ...existingApp.ir.unresolved];
+      }
+      if (existingApp.ir.target?.resolvedPrefixes) {
+        analyzed.meta.resolvedPrefixes = { ...existingApp.ir.target.resolvedPrefixes };
+      }
+    }
+    let session = existingApp?.session || null;
     if (analyzed.isUrl && (flags.headed || flags.attach)) {
       const captured = await captureSessionViaCdp(target, {
         headed: Boolean(flags.headed),
@@ -188,6 +208,9 @@ async function main() {
       analyzed.allCandidates.push(...captured.runtimeCandidates);
     }
     const ir = mergeCapabilities(analyzed.allCandidates, { ...analyzed.meta, session });
+    if (existingApp?.ir?.personalProfile && !ir.personalProfile) {
+      ir.personalProfile = existingApp.ir.personalProfile;
+    }
     let verifyReport = null;
     if (flags.verify !== false && analyzed.isUrl) {
       verifyReport = await verifyReadCapabilities({ ir, session });
@@ -297,8 +320,9 @@ async function main() {
     const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
     const match = matchUserIntent(ir, query, { limit: 5 });
 
-    if (!flags.execute || !match.recommended) {
+    if (!flags.execute || !match.recommended || match.feasibility?.verdict === 'AMBIGUOUS_WRITE_INTENT' || match.feasibility?.verdict === 'AMBIGUOUS_INTENT') {
       console.log(JSON.stringify(match, null, 2));
+      if (flags.execute && !match.recommended) process.exitCode = 1;
       return;
     }
 

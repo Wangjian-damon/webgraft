@@ -20,19 +20,27 @@ const CONCEPT_GROUPS = [
   { concept: 'refund', terms: ['refund', 'refunded', 'chargeback', '退款', '退单', '退钱', '冲红'] },
   { concept: 'inventory', terms: ['inventory', 'stock', 'warehouse', 'sku', 'goods', '库存', '仓库', '货品', '备货', '余量'] },
   { concept: 'customer', terms: ['customer', 'customers', 'client', 'clients', 'buyer', 'arr', 'tier', '客户', '买家', '大客户', '会员'] },
-  { concept: 'merchant', terms: ['merchant', 'merchants', 'vendor', 'supplier', 'store', 'shop', '商户', '商家', '供应商', '门店'] },
+  { concept: 'merchant', terms: ['merchant', 'merchants', 'vendor', 'supplier', 'store', 'shop', 'org', 'organization', 'tenant', '商户', '商家', '机构', '机构树', '组织树', '供应商', '门店'] },
   { concept: 'user', terms: ['user', 'users', 'account', 'profile', 'member', 'staff', 'employee', '用户', '账号', '员工', '成员', '个人资料'] },
+  { concept: 'password', terms: ['password', 'passwd', 'pwd', 'secret', 'credential', '密码', '口令'] },
+  { concept: 'env', terms: ['env', 'envs', 'environment', 'environments', 'staging', 'preprod', 'sandbox', 'uat', '环境', '测试环境', '预发布', '生产环境', '灰度'] },
+  { concept: 'support_env', terms: ['support-envs', 'support_envs', 'supportenvs', '测试和预发布', '测试环境', '预发布', '支持的环境', '可选环境'] },
+  { concept: 'portal', terms: ['home', 'portal', 'system', 'systems', 'workspace', '后台', '哪些后台', '系统清单', '首页', '入口', '能进', '可访问'] },
   { concept: 'agent', terms: ['agent', 'agents', 'seat', 'operator', 'rep', '坐席', '客服', '外呼员'] },
   { concept: 'call', terms: ['call', 'calling', 'aicall', 'dial', 'voice', 'callee', 'phone', '外呼', '呼叫', '拨打', '语音', '电话'] },
   { concept: 'dispatch', terms: ['dispatch', 'trigger', 'send', 'notify', 'push', 'broadcast', '派发', '下发', '发送', '触发', '推送', '发起'] },
   { concept: 'task', terms: ['task', 'tasks', 'job', 'jobs', 'schedule', 'scheduler', 'batch', 'cron', '任务', '调度', '计划', '批处理', '作业'] },
-  { concept: 'start', terms: ['start', 'launch', 'run', 'execute', 'resume', 'enable', '启动', '开始', '运行', '开启', '恢复'] },
-  { concept: 'stop', terms: ['stop', 'pause', 'halt', 'disable', 'abort', '停止', '暂停', '关闭', '终止', '禁用'] },
+  { concept: 'start', terms: ['start', 'launch', 'run', 'execute', 'resume', 'enable', 'restart', '启动', '开始', '运行', '开启', '启用', '恢复', '重启'] },
+  { concept: 'stop', terms: ['stop', 'pause', 'halt', 'disable', 'abort', '停用', '停止', '暂停', '关闭', '终止', '禁用'] },
+  { concept: 'reset', terms: ['reset', 'reinit', 'clear', 'clean', 'wipe', '重置', '清空', '清除', '复位'] },
+  { concept: 'bind', terms: ['bind', 'unbind', 'link', 'unlink', 'sync', '绑定', '解绑', '同步'] },
+  { concept: 'lock', terms: ['lock', 'unlock', 'freeze', 'unfreeze', '锁定', '解锁', '冻结', '解冻'] },
+  { concept: 'revoke', terms: ['revoke', 'ban', 'grant', '吊销', '回收', '封禁', '撤回'] },
   { concept: 'upload', terms: ['upload', 'import', 'attach', 'attachment', 'file', '上传', '导入', '附件', '文件'] },
   { concept: 'export', terms: ['export', 'download', 'csv', 'excel', 'xlsx', 'pdf', '导出', '下载', '表格'] },
   { concept: 'expense', terms: ['expense', 'reimburse', 'reimbursement', 'claim', 'budget', '报销', '费用', '预算', '差旅'] },
-  { concept: 'dept', terms: ['dept', 'department', 'org', 'organization', 'team', '部门', '组织', '机构', '团队'] },
-  { concept: 'role', terms: ['role', 'roles', 'permission', 'permissions', 'rbac', 'auth', 'revoke', '角色', '权限', '授权', '吊销', '回收'] },
+  { concept: 'dept', terms: ['dept', 'department', 'team', '部门', '团队'] },
+  { concept: 'role', terms: ['role', 'roles', 'permission', 'permissions', 'rbac', 'auth', '角色', '权限', '授权'] },
   { concept: 'menu', terms: ['menu', 'menus', 'route', 'routes', 'nav', 'sidebar', '菜单', '路由', '导航'] },
   { concept: 'dict', terms: ['dict', 'dictionary', 'enum', 'code', '字典', '码表', '枚举'] },
   { concept: 'article', terms: ['article', 'articles', 'post', 'posts', 'doc', 'content', '文章', '帖子', '内容'] },
@@ -42,7 +50,7 @@ const CONCEPT_GROUPS = [
   { concept: 'health', terms: ['health', 'ping', 'status', 'heartbeat', 'alive', '健康', '状态', '存活', '心跳'] },
   { concept: 'summary', terms: ['summary', 'overview', 'stats', 'stat', 'dashboard', 'report', 'count', '汇总', '概览', '统计', '报表', '看板', '总览'] },
   { concept: 'detail', terms: ['detail', 'details', 'info', 'single', 'inspect', '详情', '明细', '具体', '信息'] },
-  { concept: 'list', terms: ['list', 'all', 'index', 'browse', 'show', 'view', 'page', '列表', '全部', '所有', '看看', '列出', '查看', '分页'] },
+  { concept: 'list', terms: ['list', 'all', 'index', 'browse', 'show', 'view', 'page', '列表', '全部', '所有', '看看', '看一下', '列出', '查看', '分页'] },
   { concept: 'search', terms: ['search', 'query', 'find', 'filter', 'lookup', 'get', 'fetch', '查', '查询', '查一下', '找', '搜', '搜索', '筛选', '过滤'] },
   { concept: 'create', terms: ['create', 'add', 'new', 'insert', 'register', 'submit', '新建', '创建', '新增', '添加', '录入', '提交'] },
   { concept: 'update', terms: ['update', 'edit', 'modify', 'change', 'upgrade', 'set', 'assign', '修改', '编辑', '更新', '改成', '调整', '升级', '设置', '分配'] },
@@ -63,10 +71,15 @@ const WRITE_INTENT_CONCEPTS = new Set([
   'delete',
   'start',
   'stop',
+  'reset',
+  'bind',
+  'lock',
+  'revoke',
   'dispatch',
   'upload'
 ]);
 const READ_INTENT_CONCEPTS = new Set(['list', 'search', 'detail', 'summary', 'export', 'health']);
+const GENERIC_INTENT_CONCEPTS = new Set(['list', 'search', 'detail', 'summary', 'pending', 'approved']);
 
 const BM25_STOPWORDS = new Set([
   'api', 'v1', 'v2', 'v3', 'the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'your',
@@ -311,7 +324,8 @@ export function buildCompactCapabilityIndex(appsOrIr, { maxPerDomain = 8, maxTot
 
 /**
  * Route a plain-language English or Chinese user request to the best matching compiled capabilities,
- * combining bilingual concept alignment + domain-agnostic BM25 scoring + inline argument extraction.
+ * combining bilingual concept alignment + domain-agnostic BM25 scoring + portal business glossary +
+ * hard write-intent safety isolation (a write intent can NEVER silently downgrade to a READ endpoint).
  */
 export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, appId = '', appName = '' } = {}) {
   const queryText = String(userPrompt || '').trim();
@@ -323,16 +337,33 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
   const wantsRead = [...userConcepts].some((c) => READ_INTENT_CONCEPTS.has(c)) && !wantsWrite;
 
   const caps = ir.capabilities || [];
+  const glossarySystems = activePrincipal?.systems || ir.personalProfile?.systems || [];
+  const glossaryMenus = activePrincipal?.menus || ir.personalProfile?.menus || [];
 
   // Build corpus-wide IDF statistics for domain-agnostic BM25 scoring across arbitrary enterprise domains
   const capDocs = caps.map((cap) => {
+    const human = humanizeCapability(cap);
+    const domain = (cap.id.split('.')[0] || '').toLowerCase();
+    const matchedSystemLabels = glossarySystems
+      .filter((s) => s.code && (domain.includes(s.code.toLowerCase()) || (cap.pathTemplate || '').toLowerCase().includes(s.code.toLowerCase())))
+      .map((s) => `${s.code} ${s.name}`);
+    const isPrincipalSourceCap = Boolean(
+      activePrincipal?.detectedFrom && cap.pathTemplate && activePrincipal.detectedFrom === cap.pathTemplate
+    );
+    const matchedMenuLabels = glossaryMenus
+      .filter((m) => m && domain && m.toLowerCase().includes(domain))
+      .slice(0, 6);
+
     const capText = [
       cap.id,
-      cap.businessTitle || '',
+      cap.businessTitle || human.title || '',
       cap.pathTemplate,
       cap.symbolName || '',
       cap.operationName || '',
       cap.description || '',
+      ...(isPrincipalSourceCap ? ['当前账号', '已授权系统', '可访问后台', '系统清单', ...glossarySystems.slice(0, 12).map((s) => `${s.code} ${s.name}`)] : []),
+      ...matchedSystemLabels,
+      ...matchedMenuLabels,
       ...Object.keys(cap.pathParams || {}),
       ...Object.keys(cap.queryParams || {}),
       ...Object.keys(cap.bodyParams || {})
@@ -342,7 +373,7 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
     for (const term of tok.bm25Terms) {
       tf.set(term, (tf.get(term) || 0) + 1);
     }
-    return { cap, capText, tok, tf, docLen: Math.max(1, tok.bm25Terms.length) };
+    return { cap, human, capText, tok, tf, docLen: Math.max(1, tok.bm25Terms.length) };
   });
 
   const df = new Map();
@@ -359,19 +390,26 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
 
   const scored = [];
   for (const doc of capDocs) {
-    const { cap, capText, tok, tf, docLen } = doc;
+    const { cap, human, capText, tok, tf, docLen } = doc;
+    const capIsWrite = isMutatingSafety(cap.safety);
+
+    // P0 SAFETY INVARIANT: A detected write intent must NEVER route to a READ / READ_POST capability!
+    if (wantsWrite && !capIsWrite) continue;
+
     const capTokens = new Set([...tok.latin, ...tok.stemmed]);
     const capConcepts = extractConcepts(capText);
 
     let score = 0;
     const matchedConcepts = [];
+    const specificMatchedConcepts = [];
 
     // 1. Direct concept overlap (weighted higher for domain entities & specific actions)
     for (const c of userConcepts) {
       if (capConcepts.has(c)) {
-        const isGeneric = c === 'list' || c === 'search' || c === 'pending' || c === 'approved';
-        score += isGeneric ? 18 : 35;
+        const isGeneric = GENERIC_INTENT_CONCEPTS.has(c);
+        score += isGeneric ? 14 : 35;
         matchedConcepts.push(c);
+        if (!isGeneric) specificMatchedConcepts.push(c);
       }
     }
 
@@ -391,24 +429,36 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
     }
 
     // 2b. Direct Latin / stemmed token overlap bonus
+    let directLatinHits = 0;
     for (const t of new Set([...userTokens.latin, ...userTokens.stemmed])) {
       if (t.length >= 3 && !BM25_STOPWORDS.has(t) && capTokens.has(t)) {
         score += 10;
+        directLatinHits += 1;
       }
     }
-
-    // 3. Safety alignment bonus / mismatch penalty
-    const capIsWrite = isMutatingSafety(cap.safety);
-    if (wantsWrite && capIsWrite) score += 20;
-    if (wantsWrite && !capIsWrite) score -= 12;
-    if (wantsRead && !capIsWrite) score += 16;
-    if (wantsRead && capIsWrite) score -= 18;
 
     // 4. Inline arg extraction bonus
     const { suggestedArgs, missingRequired } = extractInlineArgHints(queryText, cap);
     const extractedKeys = Object.keys(suggestedArgs);
     if (extractedKeys.length > 0) {
       score += Math.min(24, extractedKeys.length * 9);
+    }
+
+    // Require at least ONE specific domain/entity/term/arg signal before applying generic safety bonuses!
+    // Prevents BM25=0 generic READ queries from awarding +16 to arbitrary GET endpoints.
+    const hasSpecificSignal =
+      bm25Score > 0 || specificMatchedConcepts.length > 0 || directLatinHits > 0 || extractedKeys.length > 0;
+
+    if (!hasSpecificSignal) continue;
+
+    // 3. Safety alignment bonus / mismatch penalty (applied ONLY when specific evidence exists)
+    if (wantsWrite && capIsWrite) score += 20;
+    if (wantsRead && !capIsWrite) score += 16;
+    if (wantsRead && capIsWrite) score -= 18;
+
+    // Penalize unrelated account.* endpoints when user did not ask about accounts/users
+    if (/^account\./i.test(cap.id) && !userConcepts.has('user') && !userTokens.latin.includes('account')) {
+      score -= 10;
     }
 
     // Penalize auth/login noise unless user explicitly asked for login/session
@@ -418,23 +468,32 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
 
     if (score > 10) {
       const access = evaluateCapabilityAccess(cap, activePrincipal);
-      const human = humanizeCapability(cap);
       const resolutionPlan = buildResolutionPlan(ir, cap, missingRequired);
-      const feasibility = buildTaskFeasibilityAdvisory({
-        ir,
-        appId,
-        appName,
-        cap,
-        access,
-        suggestedArgs,
-        missingRequired,
-        resolutionPlan
-      });
+      const lowSpecificity = bm25Score === 0 && specificMatchedConcepts.length === 0 && directLatinHits === 0;
+      const feasibility = lowSpecificity
+        ? {
+            verdict: wantsWrite ? 'AMBIGUOUS_WRITE_INTENT' : 'AMBIGUOUS_INTENT',
+            canComplete: false,
+            summary: `匹配证据偏弱（BM25=0），为避免误调用「${cap.businessTitle || human.title}」，请先结合能力索引核对目标接口或向用户澄清。`,
+            logicalSteps: ['1. 对照 compactIndex 核验语义最匹配的目标接口', '2. 确认无误后再调用 describe_capability / run_read / run_write'],
+            unblockOptions: null
+          }
+        : buildTaskFeasibilityAdvisory({
+            ir,
+            appId,
+            appName,
+            cap,
+            access,
+            suggestedArgs,
+            missingRequired,
+            resolutionPlan
+          });
       scored.push({
         capabilityId: cap.id,
         businessTitle: cap.businessTitle || human.title,
         score,
         bm25Score: Math.round(bm25Score * 100) / 100,
+        ambiguous: lowSpecificity || undefined,
         method: cap.method,
         pathTemplate: cap.pathTemplate,
         operationName: cap.operationName || undefined,
@@ -447,6 +506,7 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
         requiresHumanApproval: capIsWrite,
         description: cap.description || undefined,
         matchedConcepts,
+        specificMatchedConcepts,
         suggestedArgs,
         missingRequired,
         resolutionPlan: resolutionPlan || undefined,
@@ -457,31 +517,59 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
 
   scored.sort((a, b) => b.score - a.score);
   const top = scored.slice(0, limit);
-  const best = top[0] || null;
-  const topFeasibility = best
-    ? best.feasibility
-    : buildTaskFeasibilityAdvisory({
-        ir,
-        appId,
-        appName,
-        cap: null,
-        apps: ir ? [{ meta: { appId: appId || 'portal', name: appName || 'portal' }, ir }] : []
-      });
+  const bestCandidate = top[0] || null;
+  const best = bestCandidate && !bestCandidate.ambiguous ? bestCandidate : null;
 
-  const needsLlmFallbackIndex = !best || best.score < 32;
+  let topFeasibility;
+  if (best) {
+    topFeasibility = best.feasibility;
+  } else if (wantsWrite) {
+    topFeasibility = {
+      verdict: 'AMBIGUOUS_WRITE_INTENT',
+      canComplete: false,
+      writeIntentDetected: true,
+      summary: '检测到写操作意图，但未匹配到高置信度的写能力（已安全拦截，绝不降级路由到只读接口）。请核对 compactIndex 中的写接口或向用户确认目标动作。',
+      logicalSteps: [
+        '1. 对照 compactIndex 中的 WRITE / DANGEROUS_WRITE 能力核实是否存在对应写接口',
+        '2. 若存在，调用 describe_capability 确认参数后走 run_write 弹出人工确认；若不存在，如实告知用户并给出替代方案'
+      ],
+      unblockOptions: {
+        whyBlocked: '检测到写操作意图，但未找到确切的写能力匹配（安全策略禁止将写意图降级为只读查询）',
+        prepAction: null,
+        nextMoves: [
+          '请核对 compactIndex 确认系统是否已暴露对应写接口，或向用户确认具体要执行的业务动作与系统入口。'
+        ]
+      }
+    };
+  } else if (bestCandidate?.ambiguous) {
+    topFeasibility = bestCandidate.feasibility;
+  } else {
+    topFeasibility = buildTaskFeasibilityAdvisory({
+      ir,
+      appId,
+      appName,
+      cap: null,
+      apps: ir ? [{ meta: { appId: appId || 'portal', name: appName || 'portal' }, ir }] : []
+    });
+  }
+
+  const needsLlmFallbackIndex = !best || best.score < 36 || best.bm25Score === 0;
   const compactIndex = needsLlmFallbackIndex
     ? buildCompactCapabilityIndex([{ meta: { appId: appId || 'portal', name: appName || 'portal' }, ir }])
     : undefined;
 
   return {
     query: queryText,
+    writeIntentDetected: wantsWrite || undefined,
     detectedConcepts: [...userConcepts],
     feasibility: topFeasibility,
     recommended: best,
     candidates: top,
     compactIndex,
     guidance: !best
-      ? '已接入系统里未命中确定性快捷路由。请先核对 compactIndex 中是否存在语义匹配的能力（若有，可直接调用 describe_capability 确认参数后执行）；若确实无相关能力，请参考 feasibility.unblockOptions 向用户说明原因并主动提供替代帮助。'
+      ? wantsWrite
+        ? '检测到写操作意图但未命中高置信度写能力（已严禁降级到只读接口）。请先检查 compactIndex 中的写能力并向用户澄清，切勿调用 run_read 替代写操作。'
+        : '已接入系统里未命中高置信度确定性路由。请先核对 compactIndex 中是否存在语义匹配的能力（若有，可直接调用 describe_capability 确认参数后执行）；若确实无相关能力，请参考 feasibility.unblockOptions 向用户说明原因并主动提供替代帮助。'
       : best.outOfScope
         ? `当前任务卡在权限边界：「${best.businessTitle}」（${best.outOfScopeReason || '无权限'}）。请勿弹出审批！优先执行 feasibility.unblockOptions.prepAction 拉取详情，然后直接告诉用户「做不了的原因 + 现在能怎么办（含可直接发给有权限同事的转交摘要 / 切号方案）」。`
         : best.resolutionPlan

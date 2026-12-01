@@ -1,7 +1,8 @@
 import { isMutatingSafety } from '../ir/schema.mjs';
 
 const AUTH_PLUMBING_RE = /\/(login|signin|logout|signout|session|refresh|csrf|token|captcha|oauth|sso)(\/|$)/i;
-const PRINCIPAL_ENDPOINT_RE = /\/(auth\/login|auth\/session|session|me|whoami|profile|user\/info|userinfo|current[-_]?user|account|permissions?|menus?|routes?)(\/|$)/i;
+const PRINCIPAL_ENDPOINT_RE =
+  /\/(auth\/login|auth\/session|session|me|whoami|profile|user\/info|userinfo|current[-_]?user|account|permissions?|menus?|routes?|home|init|initial[-_]?data|bootstrap|context|portal)(\/|$)/i;
 
 const DOMAIN_ZH = {
   orders: '订单',
@@ -11,6 +12,8 @@ const DOMAIN_ZH = {
   warehouse: '仓库',
   customers: '客户',
   customer: '客户',
+  merchants: '机构/商户',
+  merchant: '机构/商户',
   graphql: '业务数据',
   users: '用户',
   user: '用户',
@@ -33,7 +36,9 @@ const DOMAIN_ZH = {
   tasks: '任务',
   task: '任务',
   projects: '项目',
-  project: '项目'
+  project: '项目',
+  home: '门户首页',
+  common: '通用基础'
 };
 
 function normalizeStringArray(val) {
@@ -44,13 +49,50 @@ function normalizeStringArray(val) {
       .map((item) => {
         if (typeof item === 'string') return item.trim();
         if (item && typeof item === 'object') {
-          return String(item.code || item.permission || item.name || item.role || item.path || '').trim();
+          return String(
+            item.name ||
+              item.title ||
+              item.label ||
+              item.code ||
+              item.systemKey ||
+              item.pageCode ||
+              item.permission ||
+              item.role ||
+              item.path ||
+              ''
+          ).trim();
         }
         return '';
       })
       .filter(Boolean);
   }
   return [];
+}
+
+function extractAuthorizedSystems(raw) {
+  if (!raw) return [];
+  const arr = Array.isArray(raw) ? raw : typeof raw === 'object' ? Object.values(raw) : [];
+  const out = [];
+  for (const item of arr) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ code: item.trim(), name: item.trim() });
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const code = String(item.code || item.systemKey || item.key || item.appCode || item.id || '').trim();
+      const name = String(item.name || item.title || item.label || item.systemName || code || '').trim();
+      if (code || name) {
+        out.push({ code: code || name, name: name || code });
+      }
+    }
+  }
+  const seen = new Set();
+  return out
+    .filter((s) => {
+      const k = `${s.code}|${s.name}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .slice(0, 60);
 }
 
 function dedupeLower(arr) {
@@ -62,27 +104,63 @@ function dedupeRaw(arr) {
 }
 
 /**
- * Extract non-secret user identity, roles, permissions, and accessible menus from
- * typical enterprise /session, /me, /login, /user/info, or /menus JSON payloads.
+ * Extract non-secret user identity, roles, permissions, authorized systems, and accessible menus from
+ * typical enterprise /home, /session, /me, /login, /user/info, /init, or /menus JSON payloads
+ * (including ACF/lowcode `data.user` + `data.system` + `data.authorized_menu` envelopes).
  * Strictly ignores tokens, passwords, cookies, and CSRF secrets.
  */
-export function extractPrincipalFromPayload(urlPath = '', payload = null) {
+export function extractPrincipalFromPayload(urlPath = '', payload = null, { extraEndpointPatterns = [] } = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
-  if (urlPath && !PRINCIPAL_ENDPOINT_RE.test(urlPath)) return null;
 
+  const explicitUserObj =
+    (payload.data?.user && typeof payload.data.user === 'object' && !Array.isArray(payload.data.user) ? payload.data.user : null) ||
+    (payload.data?.currentUser && typeof payload.data.currentUser === 'object' && !Array.isArray(payload.data.currentUser)
+      ? payload.data.currentUser
+      : null) ||
+    (payload.user && typeof payload.user === 'object' && !Array.isArray(payload.user) ? payload.user : null) ||
+    (payload.currentUser && typeof payload.currentUser === 'object' && !Array.isArray(payload.currentUser) ? payload.currentUser : null);
+
+  const hasExplicitIdentityKeys = Boolean(
+    explicitUserObj &&
+      (explicitUserObj.userName ||
+        explicitUserObj.username ||
+        explicitUserObj.loginName ||
+        explicitUserObj.isSuper !== undefined ||
+        explicitUserObj.permissionLevel !== undefined ||
+        explicitUserObj.merchantCode ||
+        explicitUserObj.roles ||
+        explicitUserObj.role ||
+        explicitUserObj.permissions)
+  );
+
+  const matchesCustomEndpoint = (extraEndpointPatterns || []).some((p) => {
+    try {
+      return new RegExp(p, 'i').test(urlPath || '');
+    } catch {
+      return false;
+    }
+  });
+
+  if (urlPath && !PRINCIPAL_ENDPOINT_RE.test(urlPath) && !matchesCustomEndpoint && !hasExplicitIdentityKeys) {
+    return null;
+  }
+
+  const dataObj = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : null;
   const container =
-    (payload.user && typeof payload.user === 'object' ? payload.user : null) ||
-    (payload.currentUser && typeof payload.currentUser === 'object' ? payload.currentUser : null) ||
+    explicitUserObj ||
     (payload.account && typeof payload.account === 'object' ? payload.account : null) ||
     (payload.profile && typeof payload.profile === 'object' ? payload.profile : null) ||
-    (payload.data?.user && typeof payload.data.user === 'object' ? payload.data.user : null) ||
-    (payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : null) ||
+    (dataObj?.account && typeof dataObj.account === 'object' ? dataObj.account : null) ||
+    (dataObj?.profile && typeof dataObj.profile === 'object' ? dataObj.profile : null) ||
+    dataObj ||
     payload;
 
   const username = String(
     container.username ||
       container.userName ||
+      container.loginName ||
       container.login ||
+      container.accountName ||
       container.email ||
       container.name ||
       payload.username ||
@@ -93,11 +171,25 @@ export function extractPrincipalFromPayload(urlPath = '', payload = null) {
     container.displayName || container.nickname || container.realName || container.name || username || ''
   ).trim();
 
+  const isSuper = Boolean(
+    container.isSuper === true ||
+      container.isSuper === 1 ||
+      container.isAdmin === true ||
+      container.superAdmin === true ||
+      dataObj?.isSuper === true
+  );
+
   const roles = dedupeLower([
     ...normalizeStringArray(container.role),
     ...normalizeStringArray(container.roles),
+    ...normalizeStringArray(container.roleCode),
+    ...normalizeStringArray(container.roleCodes),
+    ...normalizeStringArray(container.roleName),
+    ...normalizeStringArray(dataObj?.role),
+    ...normalizeStringArray(dataObj?.roles),
     ...normalizeStringArray(payload.role),
-    ...normalizeStringArray(payload.roles)
+    ...normalizeStringArray(payload.roles),
+    ...(isSuper ? ['superadmin', 'admin'] : [])
   ]);
 
   const permissions = dedupeLower([
@@ -105,6 +197,10 @@ export function extractPrincipalFromPayload(urlPath = '', payload = null) {
     ...normalizeStringArray(container.perms),
     ...normalizeStringArray(container.authorities),
     ...normalizeStringArray(container.scopes),
+    ...normalizeStringArray(container.permissionKeys),
+    ...normalizeStringArray(dataObj?.permissions),
+    ...normalizeStringArray(dataObj?.perms),
+    ...normalizeStringArray(dataObj?.permissionKeys),
     ...normalizeStringArray(payload.permissions),
     ...normalizeStringArray(payload.perms),
     ...normalizeStringArray(payload.authorities)
@@ -112,11 +208,37 @@ export function extractPrincipalFromPayload(urlPath = '', payload = null) {
 
   const menus = dedupeRaw([
     ...normalizeStringArray(container.menus),
+    ...normalizeStringArray(container.authorized_menu),
+    ...normalizeStringArray(container.authorizedMenu),
+    ...normalizeStringArray(dataObj?.menus),
+    ...normalizeStringArray(dataObj?.authorized_menu),
+    ...normalizeStringArray(dataObj?.authorizedMenu),
+    ...normalizeStringArray(dataObj?.routes),
     ...normalizeStringArray(payload.menus),
     ...normalizeStringArray(payload.routes)
-  ]).slice(0, 50);
+  ]).slice(0, 80);
 
-  if (!username && roles.length === 0 && permissions.length === 0 && menus.length === 0) {
+  const systems = extractAuthorizedSystems(
+    dataObj?.system || dataObj?.systems || container.system || container.systems || payload.system || payload.systems
+  );
+
+  const merchantCode = String(container.merchantCode || dataObj?.merchantCode || '').trim() || undefined;
+  const permissionLevel =
+    container.permissionLevel !== undefined
+      ? container.permissionLevel
+      : dataObj?.permissionLevel !== undefined
+        ? dataObj.permissionLevel
+        : undefined;
+
+  if (
+    !username &&
+    roles.length === 0 &&
+    permissions.length === 0 &&
+    menus.length === 0 &&
+    systems.length === 0 &&
+    !merchantCode &&
+    permissionLevel === undefined
+  ) {
     return null;
   }
 
@@ -126,6 +248,10 @@ export function extractPrincipalFromPayload(urlPath = '', payload = null) {
     roles,
     permissions,
     menus,
+    systems: systems.length > 0 ? systems : undefined,
+    merchantCode,
+    permissionLevel,
+    isSuper: isSuper || undefined,
     detectedFrom: urlPath || 'runtime',
     updatedAt: new Date().toISOString()
   };
@@ -134,12 +260,17 @@ export function extractPrincipalFromPayload(urlPath = '', payload = null) {
 export function mergePrincipals(prev = null, next = null) {
   if (!prev) return next ? { ...next } : null;
   if (!next) return { ...prev };
+  const mergedSystems = extractAuthorizedSystems([...(prev.systems || []), ...(next.systems || [])]);
   return {
     username: next.username || prev.username,
     displayName: next.displayName || prev.displayName,
     roles: dedupeLower([...(prev.roles || []), ...(next.roles || [])]),
     permissions: dedupeLower([...(prev.permissions || []), ...(next.permissions || [])]),
-    menus: dedupeRaw([...(prev.menus || []), ...(next.menus || [])]).slice(0, 50),
+    menus: dedupeRaw([...(prev.menus || []), ...(next.menus || [])]).slice(0, 80),
+    systems: mergedSystems.length > 0 ? mergedSystems : undefined,
+    merchantCode: next.merchantCode || prev.merchantCode,
+    permissionLevel: next.permissionLevel !== undefined ? next.permissionLevel : prev.permissionLevel,
+    isSuper: Boolean(prev.isSuper || next.isSuper) || undefined,
     detectedFrom: next.detectedFrom || prev.detectedFrom,
     updatedAt: next.updatedAt || new Date().toISOString()
   };
@@ -217,12 +348,16 @@ export function humanizeCapability(cap) {
 
   let title;
   if (!isWrite) {
-    if (/summary|overview|stats|dashboard|report/.test(text)) title = `查看${noun}概览`;
+    if (/support[-_]?envs?/.test(text)) title = '查询支持的环境列表';
+    else if (/\/envs?(\/|$)|\.envs?\b/.test(text)) title = `查看${noun}环境列表`;
+    else if (/\/home(\/|$)|^home\./.test(text)) title = '查看当前账号可访问后台与门户首页';
+    else if (/summary|overview|stats|dashboard|report/.test(text)) title = `查看${noun}概览`;
     else if (/detail|by_id/.test(text) || Object.keys(cap.pathParams || {}).length > 0) title = `查看单个${noun}详情`;
     else if (/search|filter|query/.test(text)) title = `按条件检索${noun}`;
     else title = `查询${noun}列表`;
   } else {
-    if (/refund/.test(text)) title = `办理${noun}退款`;
+    if (/pwd|password|passwd/.test(text)) title = /reset/.test(text) ? '重置密码' : '修改密码';
+    else if (/refund/.test(text)) title = `办理${noun}退款`;
     else if (/approve/.test(text)) title = `审批通过${noun}`;
     else if (/reject/.test(text)) title = `驳回${noun}`;
     else if (/delete|remove|purge/.test(text)) title = `删除${noun}`;
@@ -464,13 +599,18 @@ export function buildTaskFeasibilityAdvisory({
           c.id !== cap.id &&
           !isSystemPlumbingCapability(c) &&
           inferLogicalDomain(c) === domain &&
-          c.access?.status !== 'OUT_OF_SCOPE'
+          c.access?.status !== 'OUT_OF_SCOPE' &&
+          c.readiness !== 'FORBIDDEN' &&
+          c.safety !== 'DANGEROUS_WRITE'
       )
+      .sort((a, b) => Number(isMutatingSafety(a.safety)) - Number(isMutatingSafety(b.safety)))
       .slice(0, 4)
       .map((c) => ({
         capabilityId: c.id,
         title: c.businessTitle || humanizeCapability(c).title,
-        isWrite: isMutatingSafety(c.safety)
+        isWrite: isMutatingSafety(c.safety),
+        requiresApproval: isMutatingSafety(c.safety),
+        readiness: c.readiness || undefined
       }));
 
     const requiredRoles = effectiveAccess.requiredRoles?.length
@@ -481,13 +621,19 @@ export function buildTaskFeasibilityAdvisory({
     if (prepCap) {
       const prepTitle = prepCap.businessTitle || humanizeCapability(prepCap).title;
       nextMoves.push(
-        `我可先用你现有权限执行「${prepTitle}」查出完整详情，帮你自动整理一份可直接发给 ${requiredRoles} 的代办/审批转交单。`
+        `我可先用你现有权限执行只读「${prepTitle}」查出完整详情，帮你自动整理一份可直接发给 ${requiredRoles} 的代办/审批转交单。`
       );
     }
     nextMoves.push(`如果你本人同时拥有 ${requiredRoles} 账号，可在浏览器切换该账号并重新连接系统，我将立即继续为你办完。`);
-    if (alternativesInScope.some((a) => a.isWrite)) {
-      const altTitles = alternativesInScope.filter((a) => a.isWrite).map((a) => `「${a.title}」`).join('、');
-      nextMoves.push(`在当前账号权限内，该业务域你还可以直接办理：${altTitles}。`);
+    const readAlternatives = alternativesInScope.filter((a) => !a.isWrite && a.capabilityId !== prepCap?.id);
+    if (readAlternatives.length > 0) {
+      const altTitles = readAlternatives.map((a) => `「${a.title}」`).join('、');
+      nextMoves.push(`在当前账号只读权限内，该业务域你还可以先查询核对：${altTitles}。`);
+    }
+    const safeWriteAlternatives = alternativesInScope.filter((a) => a.isWrite);
+    if (safeWriteAlternatives.length > 0) {
+      const altTitles = safeWriteAlternatives.map((a) => `「${a.title}」`).join('、');
+      nextMoves.push(`若需发起常规业务变更（须经你确认审批），可考虑：${altTitles}。`);
     }
 
     return {
@@ -596,9 +742,21 @@ export function applyPersonalScopeToIr(ir, principal = null) {
       roles: dedupeLower(effectivePrincipal.roles || []),
       permissions: dedupeLower(effectivePrincipal.permissions || []),
       menus: dedupeRaw(effectivePrincipal.menus || []),
+      systems: effectivePrincipal.systems || undefined,
+      merchantCode: effectivePrincipal.merchantCode || undefined,
+      permissionLevel: effectivePrincipal.permissionLevel !== undefined ? effectivePrincipal.permissionLevel : undefined,
+      isSuper: effectivePrincipal.isSuper || undefined,
       detectedFrom: effectivePrincipal.detectedFrom,
       updatedAt: effectivePrincipal.updatedAt || new Date().toISOString()
     };
+    const glossaryTerms = dedupeRaw([
+      ...(ir.businessGlossary || []),
+      ...(effectivePrincipal.menus || []),
+      ...((effectivePrincipal.systems || []).flatMap((s) => [s.code, s.name]))
+    ]).slice(0, 120);
+    if (glossaryTerms.length > 0) {
+      ir.businessGlossary = glossaryTerms;
+    }
   }
 
   for (const cap of ir.capabilities) {
