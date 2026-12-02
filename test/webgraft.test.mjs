@@ -1613,6 +1613,183 @@ test('v0.4 Portal-A Intranet Field Regressions: P0 write-intent isolation, BM25=
   );
 });
 
+test('v0.5 Zero-race iframe capture, runtime dynamic Script AST harvesting (lowcode-assets), multi-entry extraUrls, anchored cascade closure & verify_pay_pwd vs common.pwd semantic precision', async () => {
+  const http = await import('node:http');
+  const listen = (srv) =>
+    new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${srv.address().port}`)));
+
+  // Separate OSS login origin (models {oss-login} hosting /api/v1/user/login outside portal shell chunks)
+  const ossServer = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><html><head><script src="/oss-login.js"></script></head><body>OSS Login</body></html>');
+      return;
+    }
+    if (req.url === '/oss-login.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(`export function ossLogin(username, password) { return fetch('/api/v1/user/login', { method: 'POST', body: JSON.stringify({ username, password }) }); }`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  // Lowcode shell portal with child iframe firing immediate /space-proxy XHR + lazy lowcode-assets script
+  const shellServer = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><head><script src="/shell.js"></script></head><body>
+        <h1>Lowcode Portal Shell</h1>
+        <iframe id="subapp" src="/subapp/space"></iframe>
+      </body></html>`);
+      return;
+    }
+    if (req.url === '/shell.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(`
+        export function fetchHome() { return fetch('/api/v1/home'); }
+        export function fetchAccountToken(sys) { return fetch('/' + sys + '/api/v1/account/token', { method: 'POST', body: JSON.stringify({ scope: 'default' }) }); }
+      `);
+      return;
+    }
+    if (req.url === '/subapp/space') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <script>
+          // Fire immediately on iframe mount (tests zero-race waitForDebuggerOnStart capture!)
+          fetch('/space-proxy/api/v1/acf/public/config').catch(() => {});
+          // Dynamically inject lowcode sub-app bundle NOT referenced in shell HTML
+          const s = document.createElement('script');
+          s.src = '/lowcode-assets/space-subapp.js';
+          document.body.appendChild(s);
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (req.url === '/lowcode-assets/space-subapp.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(`
+        export function loadSpaceResources(locale) {
+          return fetch('/space-proxy/api/v1/resource-ql?name=i18n_' + locale, { method: 'POST', body: JSON.stringify({ actions: ['read'] }) });
+        }
+        export function saveAreacode(code, region) {
+          return fetch('/space-proxy/api/v1/areacode/save', { method: 'POST', body: JSON.stringify({ code, region }) });
+        }
+      `);
+      return;
+    }
+    if (req.url === '/space-proxy/api/v1/acf/public/config') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, system: 'space', env: 'test' }));
+      return;
+    }
+    if (req.url === '/api/v1/home') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, data: { user: { userName: 'tester_v05', permissionLevel: 3 }, system: [{ code: 'space', name: '空间地址码' }] } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const [ossOrigin, shellOrigin] = await Promise.all([listen(ossServer), listen(shellServer)]);
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-v05-'));
+
+  try {
+    // 1. Cold static scan of shell only sees /api/v1/home + unresolved /:sys/api/v1/account/token (NOT /lowcode-assets/space-subapp.js!)
+    const coldBundle = await analyzeLiveUrl(shellOrigin);
+    assert.ok(!coldBundle.capabilities.some((c) => c.url.includes('areacode/save')), 'Lazy lowcode-assets chunk is invisible to cold shell scan');
+
+    // 2. Live CDP capture catches BOTH immediate iframe XHR (/space-proxy/api/v1/acf/public/config) AND dynamically loaded lowcode-assets/space-subapp.js AST!
+    const cap = await captureSessionViaCdp(shellOrigin, {
+      settleMs: 700,
+      async interact() {
+        await new Promise((r) => setTimeout(r, 700));
+      }
+    });
+    assert.ok(
+      cap.runtimeCandidates.some((c) => c.url === '/space-proxy/api/v1/acf/public/config'),
+      'Zero-race iframe attach must capture immediate /space-proxy XHR from child iframe'
+    );
+    assert.ok(cap.runtimeScriptCount >= 1, `Expected >=1 harvested runtime scripts, got ${cap.runtimeScriptCount}`);
+    assert.ok(
+      cap.runtimeScriptCandidates.some((c) => c.url.includes('/space-proxy/api/v1/resource-ql')),
+      'Runtime Script AST harvesting must recover /resource-ql from lazy lowcode-assets chunk'
+    );
+    assert.ok(
+      cap.runtimeScriptCandidates.some((c) => c.url === '/space-proxy/api/v1/areacode/save'),
+      'Runtime Script AST harvesting must recover unclicked write APIs from lazy lowcode-assets chunk'
+    );
+
+    // 3. Merging runtime + script candidates triggers anchored cascade on /:sys/api/v1/account/token -> /space-proxy/api/v1/account/token!
+    const mergedIr = mergeCapabilities(
+      [...coldBundle.capabilities, ...cap.runtimeCandidates, ...cap.runtimeScriptCandidates],
+      {
+        baseUrl: shellOrigin,
+        apiBaseUrls: [...coldBundle.baseUrls, ...cap.runtimeScriptBaseUrls],
+        unresolved: [...coldBundle.unresolved, ...cap.runtimeScriptUnresolved],
+        prefixHints: [...coldBundle.prefixHints, ...cap.runtimeScriptPrefixHints],
+        session: cap.session
+      }
+    );
+    assert.equal(mergedIr.unresolved.length, 0, 'Iframe /space-proxy/api/v1/... traffic must cascade-resolve account/token');
+    assert.ok(
+      mergedIr.capabilities.some((c) => c.pathTemplate === '/space-proxy/api/v1/account/token'),
+      'Promoted /space-proxy/api/v1/account/token must appear in capabilities'
+    );
+
+    // 4. MCP connect_app with extraUrls scans separate OSS origin (/api/v1/user/login) alongside shell!
+    const mcp = createMcpHandler({ homeDir });
+    const conn = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'connect_app',
+            arguments: { url: shellOrigin, extraUrls: [ossOrigin], name: 'portal-a-v05', login: 'none', verify: false }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(conn.ok, true);
+    const descLogin = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'describe_capability', arguments: { appId: 'portal-a-v05', capabilityId: 'user.ossLogin' } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(descLogin.pathTemplate, '/api/v1/user/login');
+    assert.equal(descLogin.origin, ossOrigin);
+    await mcp.close();
+
+    // 5. Semantic precision: "重置用户密码" MUST rank common.pwd ABOVE gateway.ums_ums_user_verify_pay_pwd, while "校验支付密码" ranks verify_pay_pwd #1!
+    const pwdIr = mergeCapabilities(
+      [
+        { method: 'POST', url: '/gateway/ums/ums/user/verify_pay_pwd', evidence: ['bundle'] },
+        { method: 'POST', url: '/api/v1/common/pwd', evidence: ['bundle'] },
+        { method: 'GET', url: '/api/v1/account/envs', evidence: ['bundle'] }
+      ],
+      { baseUrl: 'https://portal-a.internal' }
+    );
+    const resetMatch = matchUserIntent(pwdIr, '重置用户密码');
+    assert.equal(resetMatch.recommended?.pathTemplate, '/api/v1/common/pwd', 'Reset user password must rank common.pwd #1 above verify_pay_pwd');
+    assert.equal(resetMatch.feasibility.verdict, 'NEEDS_CONFIRMATION');
+
+    const verifyPayMatch = matchUserIntent(pwdIr, '校验支付密码');
+    assert.equal(verifyPayMatch.recommended?.pathTemplate, '/gateway/ums/ums/user/verify_pay_pwd', 'Verify payment password must rank verify_pay_pwd #1');
+  } finally {
+    await Promise.all([
+      new Promise((r) => shellServer.close(r)),
+      new Promise((r) => ossServer.close(r)),
+      fs.rm(homeDir, { recursive: true, force: true }).catch(() => {})
+    ]);
+  }
+});
+
 
 
 

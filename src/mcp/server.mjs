@@ -30,6 +30,7 @@ const BRIDGE_TOOLS = [
       required: ['url'],
       properties: {
         url: { type: 'string', description: 'Portal URL or local dist/ path' },
+        extraUrls: { type: 'array', items: { type: 'string' }, description: 'Optional extra entry URLs (e.g. separate OSS login origin or sub-app)' },
         name: { type: 'string', description: 'Short app ID (e.g. acme-erp)' },
         repoPath: { type: 'string' },
         openApiPath: { type: 'string' },
@@ -215,6 +216,30 @@ export function createMcpHandler({
     const staticTokenKeys = new Set(bundleRes.staticAuthHints?.detectedTokenKeys || []);
     let usesCredentials = Boolean(bundleRes.staticAuthHints?.usesCredentials);
 
+    if (Array.isArray(args.extraUrls)) {
+      for (const extraTarget of args.extraUrls) {
+        const extraStr = String(extraTarget || '').trim();
+        if (!extraStr) continue;
+        const extraIsUrl = /^https?:\/\//i.test(extraStr);
+        const extraRes = extraIsUrl
+          ? await analyzeLiveUrl(extraStr, { maxChunks: 100, allowCrossOrigin: true })
+          : await analyzeLocalDirectory(extraStr, { evidenceTag: 'bundle' });
+        const extraOrigin = extraIsUrl ? extraRes.baseUrl : '';
+        for (const c of extraRes.capabilities || []) {
+          allCandidates.push(
+            extraOrigin && extraOrigin !== bundleRes.baseUrl && !c.origin ? { ...c, origin: extraOrigin } : c
+          );
+        }
+        allUnresolved.push(...(extraRes.unresolved || []));
+        allPrefixHints.push(...(extraRes.prefixHints || []));
+        for (const b of extraRes.baseUrls || []) apiBaseUrls.add(b);
+        if (extraOrigin && extraOrigin !== bundleRes.baseUrl) apiBaseUrls.add(extraOrigin);
+        for (const h of extraRes.staticAuthHints?.detectedHeaders || []) staticAuthHeaders.add(h);
+        for (const k of extraRes.staticAuthHints?.detectedTokenKeys || []) staticTokenKeys.add(k);
+        if (extraRes.staticAuthHints?.usesCredentials) usesCredentials = true;
+      }
+    }
+
     if (args.repoPath) {
       const repoRes = await analyzeLocalDirectory(path.resolve(String(args.repoPath)), { evidenceTag: 'repo' });
       allCandidates.push(...repoRes.capabilities);
@@ -253,8 +278,23 @@ export function createMcpHandler({
       const cap = cdpCaptureHook
         ? await cdpCaptureHook(target, enrichedOpts)
         : await captureSessionViaCdp(target, enrichedOpts);
-      capturedSession = cap.session;
+      // Freshly observed principal replaces old user identity (prevents role bleed on account switch);
+      // preserve previous principal only when an incremental capture didn't hit the user/home endpoint.
+      capturedSession = cap.session
+        ? {
+            ...(capturedSession || {}),
+            ...cap.session,
+            cookies: cap.session.cookies?.length ? cap.session.cookies : capturedSession?.cookies || [],
+            csrfToken: cap.session.csrfToken || capturedSession?.csrfToken || '',
+            bearerToken: cap.session.bearerToken || capturedSession?.bearerToken || '',
+            principal: cap.session.principal || capturedSession?.principal || undefined
+          }
+        : capturedSession;
       allCandidates.push(...(cap.runtimeCandidates || []));
+      allCandidates.push(...(cap.runtimeScriptCandidates || []));
+      allUnresolved.push(...(cap.runtimeScriptUnresolved || []));
+      allPrefixHints.push(...(cap.runtimeScriptPrefixHints || []));
+      for (const b of cap.runtimeScriptBaseUrls || []) apiBaseUrls.add(b);
       return cap;
     }
 
@@ -291,6 +331,7 @@ export function createMcpHandler({
           apiBaseUrls: [...apiBaseUrls],
           unresolved: allUnresolved,
           prefixHints: allPrefixHints,
+          resolvedPrefixes: existingResolvedPrefixes,
           staticAuthHints,
           session: capturedSession,
           bundleHash: bundleRes.bundleHash,
@@ -345,7 +386,7 @@ export function createMcpHandler({
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {}, resources: {}, prompts: {} },
-          serverInfo: { name: 'webgraft', version: '0.4.0' }
+          serverInfo: { name: 'webgraft', version: '0.5.0' }
         }
       };
     }

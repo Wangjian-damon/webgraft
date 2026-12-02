@@ -4,6 +4,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { extractPrincipalFromPayload, mergePrincipals } from '../runtime/capability-graph.mjs';
+import { extractFromCode } from '../extract/ast-extractor.mjs';
+import { isVendorFilename } from '../extract/bundle-loader.mjs';
 
 export async function discoverBrowserExecutable() {
   const candidates = [
@@ -126,36 +128,152 @@ async function connectWebSocket(wsUrl) {
   return new CdpConnection(ws);
 }
 
+async function initChildTargetSession(cdp, childSid, waitingForDebugger = false, targetType = 'iframe') {
+  try {
+    if (targetType === 'page' || targetType === 'iframe') {
+      await cdp.send('Network.enable', {}, childSid).catch(() => {});
+      await cdp
+        .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, childSid)
+        .catch(() => {});
+    }
+  } finally {
+    if (waitingForDebugger) {
+      await cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid).catch(() => {});
+    }
+  }
+}
+
 /**
  * Attach to an already-running Chrome instance launched with --remote-debugging-port=<port>.
+ * Prefers browser-level WebSocket so ALL open portal tabs, newly opened tabs, and nested
+ * micro-frontend iframes are captured with zero Network.enable race window.
  * Never closes or kills the user's browser on close().
  */
 export async function attachCdpBrowser({ port = 9222, targetUrlMatch = '' } = {}) {
-  const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(4000) });
-  if (!res.ok) {
-    throw new Error(`Could not query Chrome debugging endpoint on port ${port} (${res.status})`);
+  const [listRes, verRes] = await Promise.all([
+    fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(4000) }),
+    fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) }).catch(() => null)
+  ]);
+  if (!listRes.ok) {
+    throw new Error(`Could not query Chrome debugging endpoint on port ${port} (${listRes.status})`);
   }
-  const targets = await res.json();
-  const pages = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+  const targets = await listRes.json();
+  const isDebuggableHttpTarget = (t) => {
+    const u = String(t?.url || '');
+    if (/^(devtools|chrome|chrome-extension|edge):\/\//i.test(u)) return false;
+    return t.type === 'page' || t.type === 'iframe';
+  };
+  const pages = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl && isDebuggableHttpTarget(t));
   const chosen =
     (targetUrlMatch ? pages.find((t) => String(t.url || '').includes(targetUrlMatch)) : null) || pages[0];
   if (!chosen) {
     throw new Error(`No debuggable Chrome page tab found on port ${port}`);
   }
 
+  let browserWsUrl = '';
+  if (verRes?.ok) {
+    try {
+      const ver = await verRes.json();
+      browserWsUrl = String(ver?.webSocketDebuggerUrl || '');
+    } catch {
+      // fall back to page-level WS
+    }
+  }
+
+  if (browserWsUrl) {
+    const cdp = await connectWebSocket(browserWsUrl);
+    const attachedSessions = new Set();
+    cdp.on('Target.attachedToTarget', (params) => {
+      const childSid = params?.sessionId;
+      if (!childSid) return;
+      attachedSessions.add(childSid);
+      initChildTargetSession(
+        cdp,
+        childSid,
+        Boolean(params?.waitingForDebugger),
+        String(params?.targetInfo?.type || 'iframe')
+      ).catch(() => {});
+    });
+
+    // Attach primary page target first
+    const { sessionId: primarySid } = await cdp.send('Target.attachToTarget', {
+      targetId: chosen.id,
+      flatten: true
+    });
+    attachedSessions.add(primarySid);
+    await cdp.send('Page.enable', {}, primarySid).catch(() => {});
+    await cdp.send('Network.enable', {}, primarySid).catch(() => {});
+    await cdp.send('Runtime.enable', {}, primarySid).catch(() => {});
+    await cdp
+      .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, primarySid)
+      .catch(() => {});
+
+    // Also attach all other open page/iframe targets (captures sibling portal tabs & existing iframes!)
+    const siblingTargets = targets.filter((t) => t.id !== chosen.id && isDebuggableHttpTarget(t));
+    await Promise.allSettled(
+      siblingTargets.slice(0, 20).map(async (t) => {
+        const attached = await cdp.send('Target.attachToTarget', { targetId: t.id, flatten: true });
+        if (attached?.sessionId) {
+          attachedSessions.add(attached.sessionId);
+          await initChildTargetSession(cdp, attached.sessionId, false);
+        }
+      })
+    );
+
+    // Watch future tabs/iframes at browser level with zero-race waitForDebuggerOnStart
+    await cdp
+      .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
+      .catch(() => {});
+
+    return {
+      cdp,
+      sessionId: primarySid,
+      attachedSessions,
+      attached: true,
+      browserLevel: true,
+      pageUrl: chosen.url,
+      async navigate(url) {
+        await cdp.send('Page.navigate', { url }, primarySid);
+        await new Promise((r) => setTimeout(r, 800));
+      },
+      async evaluate(expression) {
+        const evalRes = await cdp.send(
+          'Runtime.evaluate',
+          { expression, awaitPromise: true, returnByValue: true },
+          primarySid
+        );
+        if (evalRes.exceptionDetails) throw new Error(`Browser eval error: ${evalRes.exceptionDetails.text}`);
+        return evalRes.result?.value;
+      },
+      async getCookies(urls) {
+        const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, primarySid);
+        return cookies || [];
+      },
+      async close() {
+        cdp.close();
+      }
+    };
+  }
+
+  // Fallback: page-level WS (still enables zero-race child iframe auto-attach)
   const cdp = await connectWebSocket(chosen.webSocketDebuggerUrl);
   const attachedSessions = new Set();
   cdp.on('Target.attachedToTarget', (params) => {
     const childSid = params?.sessionId;
     if (!childSid) return;
     attachedSessions.add(childSid);
-    cdp.send('Network.enable', {}, childSid).catch(() => {});
+    initChildTargetSession(
+      cdp,
+      childSid,
+      Boolean(params?.waitingForDebugger),
+      String(params?.targetInfo?.type || 'iframe')
+    ).catch(() => {});
   });
   await cdp.send('Page.enable');
   await cdp.send('Network.enable');
   await cdp.send('Runtime.enable');
   await cdp
-    .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })
+    .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
     .catch(() => {});
 
   return {
@@ -163,6 +281,7 @@ export async function attachCdpBrowser({ port = 9222, targetUrlMatch = '' } = {}
     sessionId: undefined,
     attachedSessions,
     attached: true,
+    browserLevel: false,
     pageUrl: chosen.url,
     async navigate(url) {
       await cdp.send('Page.navigate', { url });
@@ -235,14 +354,22 @@ export async function launchCdpBrowser(options = {}) {
     const childSid = params?.sessionId;
     if (!childSid) return;
     attachedSessions.add(childSid);
-    cdp.send('Network.enable', {}, childSid).catch(() => {});
+    initChildTargetSession(
+      cdp,
+      childSid,
+      Boolean(params?.waitingForDebugger),
+      String(params?.targetInfo?.type || 'iframe')
+    ).catch(() => {});
   });
 
   await cdp.send('Page.enable', {}, sessionId);
   await cdp.send('Network.enable', {}, sessionId);
   await cdp.send('Runtime.enable', {}, sessionId);
   await cdp
-    .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId)
+    .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId)
+    .catch(() => {});
+  await cdp
+    .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
     .catch(() => {});
 
   return {
@@ -800,9 +927,16 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     ? await attachCdpBrowser({ port: Number(options.attachPort), targetUrlMatch: origin })
     : await launchCdpBrowser({ headed: Boolean(options.headed), executablePath: options.executablePath });
 
-const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timestamp|x-encrypt|x-sm4|x-hmac)$/i;
+  const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timestamp|x-encrypt|x-sm4|x-hmac)$/i;
+  const API_LIKE_PATH_RE = /\/(api|gateway|graphql|gql|trpc|rpc|rest|v\d+|[a-z0-9_-]+-proxy)(\/|$)/i;
+  const STATIC_NON_SCRIPT_EXT_RE = /\.(?:css|png|jpg|jpeg|gif|svg|ico|webp|woff2?|ttf|eot|map|mp4|mp3|pdf)(?:\?|$)/i;
+  const harvestRuntimeScripts = options.harvestRuntimeScripts !== false;
+  const maxRuntimeScripts = options.maxRuntimeScripts ?? 40;
+  const onTrafficEvent = typeof options.onTrafficEvent === 'function' ? options.onTrafficEvent : null;
 
   const requests = new Map();
+  const runtimeScripts = new Map();
+  const seenScriptUrls = new Set();
   const pendingBodyFetches = [];
 
   const isTrackedSession = (sid) => {
@@ -813,16 +947,45 @@ const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timesta
 
   browser.cdp.on('Network.requestWillBeSent', (params, sid) => {
     if (!isTrackedSession(sid)) return;
-    if (params.type !== 'Fetch' && params.type !== 'XHR') return;
     const req = params.request || {};
+    const urlStr = String(req.url || '');
+    if (!/^https?:\/\//i.test(urlStr)) return;
     const key = `${sid || 'root'}:${params.requestId}`;
+
+    if (params.type === 'Script' && harvestRuntimeScripts && runtimeScripts.size < maxRuntimeScripts) {
+      if (seenScriptUrls.has(urlStr)) return;
+      try {
+        const u = new URL(urlStr);
+        if (BLOCKED_TELEMETRY_HOSTS.test(u.hostname)) return;
+        if (isVendorFilename(u.pathname)) return;
+        seenScriptUrls.add(urlStr);
+        runtimeScripts.set(key, {
+          requestId: params.requestId,
+          sid: sid || browser.sessionId,
+          url: urlStr,
+          pathname: u.pathname
+        });
+      } catch {
+        // ignore invalid URL
+      }
+      return;
+    }
+
+    const isExplicitApiType = params.type === 'Fetch' || params.type === 'XHR';
+    const isPossibleUntypedApi =
+      (!params.type || params.type === 'Other') &&
+      !STATIC_NON_SCRIPT_EXT_RE.test(urlStr) &&
+      API_LIKE_PATH_RE.test(urlStr);
+    if (!isExplicitApiType && !isPossibleUntypedApi) return;
+
     requests.set(key, {
       requestId: params.requestId,
       sid: sid || browser.sessionId,
-      url: req.url,
+      url: urlStr,
       method: (req.method || 'GET').toUpperCase(),
       headers: req.headers || {},
-      postData: req.postData || ''
+      postData: req.postData || '',
+      untypedCandidate: !isExplicitApiType
     });
   });
 
@@ -830,25 +993,59 @@ const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timesta
     if (!isTrackedSession(sid)) return;
     const key = `${sid || 'root'}:${params.requestId}`;
     const rec = requests.get(key);
-    if (!rec) return;
-    rec.status = params.response?.status;
-    rec.responseHeaders = params.response?.headers || {};
+    if (rec) {
+      rec.status = params.response?.status;
+      rec.responseHeaders = params.response?.headers || {};
+      if (onTrafficEvent) {
+        try {
+          const u = new URL(rec.url);
+          if (isAllowedApiOrigin(u.origin, origin, { allowedApiOrigins, allowCrossOrigin: Boolean(options.allowCrossOrigin) })) {
+            onTrafficEvent({ kind: 'api', method: rec.method, url: rec.url, pathname: u.pathname, status: rec.status });
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    const scriptRec = runtimeScripts.get(key);
+    if (scriptRec) {
+      scriptRec.status = params.response?.status;
+      scriptRec.mimeType = params.response?.mimeType || '';
+    }
   });
 
   browser.cdp.on('Network.loadingFinished', (params, sid) => {
     if (!isTrackedSession(sid)) return;
     const key = `${sid || 'root'}:${params.requestId}`;
     const rec = requests.get(key);
-    if (!rec) return;
-    const p = browser.cdp
-      .send('Network.getResponseBody', { requestId: params.requestId }, rec.sid)
-      .then((bodyRes) => {
-        rec.responseBody = bodyRes.base64Encoded
-          ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
-          : bodyRes.body;
-      })
-      .catch(() => {});
-    pendingBodyFetches.push(p);
+    if (rec) {
+      const p = browser.cdp
+        .send('Network.getResponseBody', { requestId: params.requestId }, rec.sid)
+        .then((bodyRes) => {
+          rec.responseBody = bodyRes.base64Encoded
+            ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
+            : bodyRes.body;
+        })
+        .catch(() => {});
+      pendingBodyFetches.push(p);
+      return;
+    }
+    const scriptRec = runtimeScripts.get(key);
+    if (scriptRec && (!scriptRec.status || scriptRec.status < 400)) {
+      const p = browser.cdp
+        .send('Network.getResponseBody', { requestId: params.requestId }, scriptRec.sid)
+        .then((bodyRes) => {
+          const src = bodyRes.base64Encoded
+            ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
+            : bodyRes.body;
+          if (typeof src === 'string' && src.length > 0 && Buffer.byteLength(src, 'utf8') <= 3 * 1024 * 1024) {
+            scriptRec.body = src;
+          }
+        })
+        .catch(() => {});
+      pendingBodyFetches.push(p);
+    }
   });
 
   try {
@@ -883,6 +1080,12 @@ const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timesta
       } else {
         await options.interact(browser);
       }
+    } else if (options.interactiveWait && !options.waitMs) {
+      if (process.stdin.isTTY) {
+        await waitForEnter('\n[webgraft] Browse business pages in Chrome (all tabs & iframes are monitored), then press ENTER to merge into IR...\n');
+      } else {
+        await new Promise((r) => setTimeout(r, 15000));
+      }
     } else if (options.autoDetectAuth) {
       await waitForAutoAuth({
         browser,
@@ -907,7 +1110,122 @@ const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timesta
     await new Promise((r) => setTimeout(r, options.settleMs ?? 300));
     await Promise.allSettled(pendingBodyFetches);
 
-    const traffic = [...requests.values()];
+    // Harvest dynamically loaded non-vendor JS scripts (catches lazy lowcode-assets & micro-frontend sub-app bundles!)
+    // Also inspect Resource Timing + document.scripts for scripts loaded from memory cache or before attach().
+    if (harvestRuntimeScripts && runtimeScripts.size < maxRuntimeScripts) {
+      const cachedScriptUrls = await browser
+        .evaluate(`(() => {
+          const urls = new Set();
+          try {
+            for (const e of performance.getEntriesByType('resource') || []) {
+              if (e?.name && (e.initiatorType === 'script' || /\\.m?js(\\?|$)/i.test(e.name))) urls.add(e.name);
+            }
+          } catch {}
+          try {
+            for (const s of document.scripts || []) {
+              if (s?.src) urls.add(s.src);
+            }
+          } catch {}
+          return [...urls].slice(0, 80);
+        })()`)
+        .catch(() => []);
+
+      const missingUrls = [];
+      for (const rawUrl of Array.isArray(cachedScriptUrls) ? cachedScriptUrls : []) {
+        if (runtimeScripts.size + missingUrls.length >= maxRuntimeScripts) break;
+        const urlStr = String(rawUrl || '');
+        if (!/^https?:\/\//i.test(urlStr)) continue;
+        // Skip scripts we already captured with a non-empty body
+        let alreadyHasBody = false;
+        for (const existing of runtimeScripts.values()) {
+          if (existing.url === urlStr && existing.body) {
+            alreadyHasBody = true;
+            break;
+          }
+        }
+        if (alreadyHasBody) continue;
+        try {
+          const u = new URL(urlStr);
+          if (BLOCKED_TELEMETRY_HOSTS.test(u.hostname)) continue;
+          if (isVendorFilename(u.pathname)) continue;
+          missingUrls.push({ url: urlStr, pathname: u.pathname });
+        } catch {
+          // ignore
+        }
+      }
+
+      if (missingUrls.length > 0) {
+        const fetchedBodies = await browser
+          .evaluate(`(async () => {
+            const urls = ${JSON.stringify(missingUrls.map((x) => x.url))};
+            const out = [];
+            for (const u of urls) {
+              try {
+                const res = await fetch(u, { credentials: 'include' });
+                if (!res.ok) continue;
+                const text = await res.text();
+                if (text && text.length > 0 && text.length <= 3 * 1024 * 1024) {
+                  out.push({ url: u, body: text });
+                }
+              } catch {}
+            }
+            return out;
+          })()`)
+          .catch(() => []);
+
+        for (const item of Array.isArray(fetchedBodies) ? fetchedBodies : []) {
+          try {
+            const u = new URL(item.url);
+            runtimeScripts.set(`cached:${item.url}`, {
+              url: item.url,
+              pathname: u.pathname,
+              body: item.body
+            });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    const runtimeScriptCandidates = [];
+    const runtimeScriptUnresolved = [];
+    const runtimeScriptPrefixHints = [];
+    const runtimeScriptBaseUrls = new Set();
+    let runtimeScriptCount = 0;
+
+    if (harvestRuntimeScripts && runtimeScripts.size > 0) {
+      const processedScriptUrls = new Set();
+      for (const sRec of runtimeScripts.values()) {
+        if (!sRec.body || processedScriptUrls.has(sRec.url)) continue;
+        processedScriptUrls.add(sRec.url);
+        const shortName = `runtime-script:${sRec.pathname.replace(/^\/+/, '') || 'chunk.js'}`;
+        try {
+          const ext = extractFromCode(sRec.body, shortName, { evidenceTag: 'bundle' });
+          runtimeScriptCount += 1;
+          runtimeScriptCandidates.push(...ext.capabilities);
+          runtimeScriptUnresolved.push(...(ext.unresolved || []));
+          for (const ph of ext.prefixHints || []) runtimeScriptPrefixHints.push({ ...ph, sourceFile: shortName });
+          for (const b of ext.baseUrls || []) runtimeScriptBaseUrls.add(b);
+          if (onTrafficEvent && (ext.capabilities.length > 0 || (ext.unresolved || []).length > 0)) {
+            onTrafficEvent({
+              kind: 'script',
+              pathname: sRec.pathname,
+              extracted: ext.capabilities.length,
+              unresolved: (ext.unresolved || []).length
+            });
+          }
+        } catch {
+          // ignore unparseable dynamic script
+        }
+      }
+    }
+
+    const traffic = [...requests.values()].filter((item) => {
+      if (!item.untypedCandidate) return true;
+      const respCt = Object.entries(item.responseHeaders || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '';
+      return /json/i.test(String(respCt));
+    });
     const observedApiOrigins = new Set([origin, ...allowedApiOrigins]);
     for (const item of traffic) {
       try {
@@ -1051,7 +1369,13 @@ const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timesta
     return {
       session,
       runtimeCandidates,
-      trafficCount: traffic.length
+      runtimeScriptCandidates,
+      runtimeScriptUnresolved,
+      runtimeScriptPrefixHints,
+      runtimeScriptBaseUrls: [...runtimeScriptBaseUrls],
+      runtimeScriptCount,
+      trafficCount: traffic.length,
+      browserLevel: Boolean(browser.browserLevel)
     };
   } finally {
     await browser.close();

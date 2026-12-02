@@ -57,35 +57,105 @@ function askYesNo(promptText) {
   });
 }
 
+function parsePrefixMappings(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'string') return out;
+  for (const part of raw.split(',')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+function mergeSessions(prevSession, nextSession) {
+  if (!prevSession) return nextSession || null;
+  if (!nextSession) return prevSession;
+  // Freshly observed principal replaces old user identity (prevents role bleed on account switch);
+  // preserve previous principal only when an incremental harvest didn't hit the user/home endpoint.
+  const effectivePrincipal = nextSession.principal || prevSession.principal || undefined;
+  const mergedExtraHeaders = {
+    ...(prevSession.extraHeaders || {}),
+    ...(nextSession.extraHeaders || {})
+  };
+  const mergedApiOrigins = [...new Set([...(prevSession.apiOrigins || []), ...(nextSession.apiOrigins || [])])];
+  const mergedStorageKeys = [...new Set([...(prevSession.storageTokenKeys || []), ...(nextSession.storageTokenKeys || [])])];
+  return {
+    ...prevSession,
+    ...nextSession,
+    cookies: nextSession.cookies?.length ? nextSession.cookies : prevSession.cookies || [],
+    csrfToken: nextSession.csrfToken || prevSession.csrfToken || '',
+    csrfHeaderName: nextSession.csrfHeaderName || prevSession.csrfHeaderName || 'x-csrf-token',
+    bearerToken: nextSession.bearerToken || prevSession.bearerToken || '',
+    extraHeaders: Object.keys(mergedExtraHeaders).length > 0 ? mergedExtraHeaders : undefined,
+    apiOrigins: mergedApiOrigins.length > 0 ? mergedApiOrigins : undefined,
+    storageTokenKeys: mergedStorageKeys.length > 0 ? mergedStorageKeys : undefined,
+    principal: effectivePrincipal,
+    updatedAt: nextSession.updatedAt || new Date().toISOString()
+  };
+}
+
+function resolveIrAndSessionPaths(flags, homeDir) {
+  if (flags.app) {
+    const appId = slugifyAppId(String(flags.app));
+    const appDir = path.join(homeDir, 'apps', appId);
+    return {
+      irPath: path.resolve(String(flags.ir || path.join(appDir, 'capabilities.json'))),
+      sessionPath: path.resolve(String(flags.session || path.join(appDir, 'session.json')))
+    };
+  }
+  return {
+    irPath: path.resolve(String(flags.ir || 'capabilities.json')),
+    sessionPath: path.resolve(String(flags.session || '.webgraft/session.json'))
+  };
+}
+
+function mergeCapturedIntoAnalysis(analyzed, captured) {
+  if (!captured) return;
+  analyzed.allCandidates.push(...(captured.runtimeCandidates || []));
+  analyzed.allCandidates.push(...(captured.runtimeScriptCandidates || []));
+  if (captured.runtimeScriptUnresolved?.length) {
+    analyzed.meta.unresolved = [...(analyzed.meta.unresolved || []), ...captured.runtimeScriptUnresolved];
+  }
+  if (captured.runtimeScriptPrefixHints?.length) {
+    analyzed.meta.prefixHints = [...(analyzed.meta.prefixHints || []), ...captured.runtimeScriptPrefixHints];
+  }
+  if (captured.runtimeScriptBaseUrls?.length) {
+    analyzed.meta.apiBaseUrls = [...new Set([...(analyzed.meta.apiBaseUrls || []), ...captured.runtimeScriptBaseUrls])];
+  }
+}
+
 function usage() {
-  console.log(`webgraft (v0.4.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
+  console.log(`webgraft (v0.5.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
 
 Usage:
   webgraft mcp [--strict-tickets] [--trust-host-prompt] [--home ~/.webgraft] [--ir capabilities.json]
   webgraft init [--dir .] [--strict-tickets]
   webgraft apps [--home ~/.webgraft]
-  webgraft connect <url-or-dist-dir> [--name portal] [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--verify]
-  webgraft compile <url-or-dist-dir> [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--verify] [--out capabilities.json] [--json]
-  webgraft ask "<natural language goal>" [--execute] [--ir capabilities.json] [--session .webgraft/session.json] [--json]
-  webgraft verify [--ir capabilities.json] [--session .webgraft/session.json] [--limit 25]
+  webgraft connect <url-or-dist-dir> [--name portal] [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--wait-ms 12000] [--prefix k=v] [--verify]
+  webgraft harvest <appId-or-url> [--attach 9222 | --headed] [--wait-ms 20000] [--prefix k=v] [--extra-url <url>] [--verify]
+  webgraft compile <url-or-dist-dir> [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file>] [--headed | --attach 9222] [--verify] [--out capabilities.json] [--json]
+  webgraft ask "<natural language goal>" [--app <appId> | --ir capabilities.json] [--execute] [--session .webgraft/session.json] [--json]
+  webgraft verify [--app <appId> | --ir capabilities.json] [--session .webgraft/session.json] [--limit 25]
   webgraft approvals [--pending]
   webgraft approve <ticketId>
   webgraft deny <ticketId>
   webgraft approve-ui [--port 4179]
-  webgraft analyze <url-or-dist-dir> [--repo <src-dir>] [--openapi <file-or-url>] [--out capabilities.json] [--max-chunks 100] [--allow-cross-origin]
+  webgraft analyze <url-or-dist-dir> [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file-or-url>] [--out capabilities.json] [--max-chunks 100] [--allow-cross-origin]
   webgraft capture <url> [--headed] [--attach 9222] [--wait-ms 5000] [--ir capabilities.json] [--session .webgraft/session.json]
   webgraft diff <old-ir.json> <new-ir.json>
-  webgraft list [--ir capabilities.json] [--filter <keyword>]
-  webgraft run <capabilityId> [--ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--confirm | --ticket <id>] [--mode page-fetch]`);
+  webgraft list [--app <appId> | --ir capabilities.json] [--filter <keyword>]
+  webgraft run <capabilityId> [--app <appId> | --ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--os-dialog | --confirm | --ticket <id>] [--reason "..."] [--mode page-fetch]`);
 }
 
 async function runAnalyzePipeline(target, flags) {
   const isUrl = /^https?:\/\//i.test(target);
+  const maxChunks = flags['max-chunks'] ? Number(flags['max-chunks']) : 100;
+  const allowCrossOrigin = Boolean(flags['allow-cross-origin']);
   const bundleRes = isUrl
-    ? await analyzeLiveUrl(target, {
-        maxChunks: flags['max-chunks'] ? Number(flags['max-chunks']) : 100,
-        allowCrossOrigin: Boolean(flags['allow-cross-origin'])
-      })
+    ? await analyzeLiveUrl(target, { maxChunks, allowCrossOrigin })
     : await analyzeLocalDirectory(target, { evidenceTag: 'bundle' });
 
   const allCandidates = [...bundleRes.capabilities];
@@ -95,7 +165,34 @@ async function runAnalyzePipeline(target, flags) {
   const staticAuthHeaders = new Set(bundleRes.staticAuthHints?.detectedHeaders || []);
   const staticTokenKeys = new Set(bundleRes.staticAuthHints?.detectedTokenKeys || []);
   let usesCredentials = Boolean(bundleRes.staticAuthHints?.usesCredentials);
+  let totalChunks = bundleRes.chunkCount || 0;
   let repoPath;
+
+  const extraUrlsRaw = flags['extra-url'] ? String(flags['extra-url']) : '';
+  const extraUrls = extraUrlsRaw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const extraTarget of extraUrls) {
+    const extraIsUrl = /^https?:\/\//i.test(extraTarget);
+    const extraRes = extraIsUrl
+      ? await analyzeLiveUrl(extraTarget, { maxChunks, allowCrossOrigin: true })
+      : await analyzeLocalDirectory(extraTarget, { evidenceTag: 'bundle' });
+    const extraOrigin = extraIsUrl ? extraRes.baseUrl : '';
+    for (const c of extraRes.capabilities || []) {
+      allCandidates.push(
+        extraOrigin && extraOrigin !== bundleRes.baseUrl && !c.origin ? { ...c, origin: extraOrigin } : c
+      );
+    }
+    allUnresolved.push(...(extraRes.unresolved || []));
+    allPrefixHints.push(...(extraRes.prefixHints || []));
+    for (const b of extraRes.baseUrls || []) apiBaseUrls.add(b);
+    if (extraOrigin && extraOrigin !== bundleRes.baseUrl) apiBaseUrls.add(extraOrigin);
+    for (const h of extraRes.staticAuthHints?.detectedHeaders || []) staticAuthHeaders.add(h);
+    for (const k of extraRes.staticAuthHints?.detectedTokenKeys || []) staticTokenKeys.add(k);
+    if (extraRes.staticAuthHints?.usesCredentials) usesCredentials = true;
+    totalChunks += extraRes.chunkCount || 0;
+  }
 
   if (flags.repo) {
     repoPath = path.resolve(String(flags.repo));
@@ -133,7 +230,8 @@ async function runAnalyzePipeline(target, flags) {
         detectedTokenKeys: [...staticTokenKeys]
       },
       bundleHash: bundleRes.bundleHash,
-      chunkCount: bundleRes.chunkCount,
+      chunkCount: totalChunks,
+      resolvedPrefixes: Object.keys(parsePrefixMappings(flags.prefix)).length > 0 ? parsePrefixMappings(flags.prefix) : undefined,
       repoPath
     }
   };
@@ -189,10 +287,14 @@ async function main() {
         analyzed.meta.unresolved = [...(analyzed.meta.unresolved || []), ...existingApp.ir.unresolved];
       }
       if (existingApp.ir.target?.resolvedPrefixes) {
-        analyzed.meta.resolvedPrefixes = { ...existingApp.ir.target.resolvedPrefixes };
+        analyzed.meta.resolvedPrefixes = {
+          ...existingApp.ir.target.resolvedPrefixes,
+          ...(analyzed.meta.resolvedPrefixes || {})
+        };
       }
     }
     let session = existingApp?.session || null;
+    let capturedMeta = null;
     if (analyzed.isUrl && (flags.headed || flags.attach)) {
       const captured = await captureSessionViaCdp(target, {
         headed: Boolean(flags.headed),
@@ -204,8 +306,14 @@ async function main() {
         tokenKeys: analyzed.meta.staticAuthHints?.detectedTokenKeys,
         staticAuthHeaders: analyzed.meta.staticAuthHints?.detectedHeaders
       });
-      session = captured.session;
-      analyzed.allCandidates.push(...captured.runtimeCandidates);
+      session = mergeSessions(existingApp?.session, captured.session);
+      mergeCapturedIntoAnalysis(analyzed, captured);
+      capturedMeta = {
+        trafficCount: captured.trafficCount,
+        runtimeScriptCount: captured.runtimeScriptCount,
+        runtimeScriptEndpoints: (captured.runtimeScriptCandidates || []).length,
+        browserLevel: captured.browserLevel
+      };
     }
     const ir = mergeCapabilities(analyzed.allCandidates, { ...analyzed.meta, session });
     if (existingApp?.ir?.personalProfile && !ir.personalProfile) {
@@ -229,9 +337,131 @@ async function main() {
           appId: saved.meta.appId,
           homeDir,
           elapsedMs: Math.round(performance.now() - t0),
+          capture: capturedMeta || undefined,
           stats: ir.stats,
           readiness: verifyReport?.readinessSummary || undefined,
           session: redactSession(session)
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === 'harvest') {
+    const targetOrAppId = positional[0];
+    if (!targetOrAppId) throw new Error('harvest requires <appId-or-url>');
+    const t0 = performance.now();
+    const isDirectUrl = /^https?:\/\//i.test(targetOrAppId);
+    const appId = slugifyAppId(flags.name ? String(flags.name) : targetOrAppId);
+    const existingApp = await loadRegisteredApp({ homeDir, appId });
+    const targetUrl = isDirectUrl ? targetOrAppId : existingApp?.meta?.baseUrl || existingApp?.ir?.target?.baseUrl || '';
+    if (!targetUrl) {
+      throw new Error(`App "${targetOrAppId}" not found in ${homeDir}/apps/. Pass a portal URL or run webgraft connect first.`);
+    }
+
+    const beforeTotal = existingApp?.ir?.capabilities?.length || 0;
+    const beforeRuntime = existingApp?.ir?.stats?.withRuntimeEvidence || 0;
+    const beforeUnresolved = existingApp?.ir?.unresolved?.length || 0;
+
+    const allCandidates = (existingApp?.ir?.capabilities || []).map((c) => ({ ...c, url: c.pathTemplate }));
+    const meta = {
+      ...(existingApp?.ir?.target || {}),
+      baseUrl: targetUrl,
+      unresolved: [...(existingApp?.ir?.unresolved || [])],
+      prefixHints: [...(existingApp?.ir?.target?.prefixHints || [])],
+      resolvedPrefixes: {
+        ...(existingApp?.ir?.target?.resolvedPrefixes || {}),
+        ...parsePrefixMappings(flags.prefix)
+      }
+    };
+
+    if (!existingApp || flags['extra-url']) {
+      const extraPipe = await runAnalyzePipeline(targetUrl, { ...flags, 'max-chunks': flags['max-chunks'] || 100 });
+      allCandidates.push(...extraPipe.allCandidates);
+      meta.unresolved.push(...(extraPipe.meta.unresolved || []));
+      meta.prefixHints.push(...(extraPipe.meta.prefixHints || []));
+      meta.apiBaseUrls = [...new Set([...(meta.apiBaseUrls || []), ...(extraPipe.meta.apiBaseUrls || [])])];
+      if (!meta.bundleHash) meta.bundleHash = extraPipe.meta.bundleHash;
+      if (!meta.chunkCount) meta.chunkCount = extraPipe.meta.chunkCount;
+    }
+
+    const cleanTokenKeys = [
+      ...new Set([
+        ...(existingApp?.ir?.target?.authHints?.detectedTokenKeys || []),
+        ...(existingApp?.session?.storageTokenKeys || []).map((k) => String(k).replace(/^(localStorage|sessionStorage):/i, ''))
+      ])
+    ].filter(Boolean);
+
+    const analyzed = { allCandidates, meta };
+    const seenLive = new Set();
+    const captured = await captureSessionViaCdp(targetUrl, {
+      headed: Boolean(flags.headed),
+      attachPort: flags.attach ? Number(flags.attach) : flags.headed ? undefined : 9222,
+      interactiveWait: !flags['wait-ms'],
+      waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : undefined,
+      allowCrossOrigin: Boolean(flags['allow-cross-origin']),
+      apiBaseUrls: meta.apiBaseUrls || [],
+      tokenKeys: cleanTokenKeys,
+      onTrafficEvent: (ev) => {
+        if (ev.kind === 'api') {
+          const sig = `${ev.method} ${ev.pathname}`;
+          if (!seenLive.has(sig)) {
+            seenLive.add(sig);
+            process.stderr.write(`[harvest] +${ev.method} ${ev.pathname} (${ev.status || '?'})\n`);
+          }
+        } else if (ev.kind === 'script') {
+          process.stderr.write(`[harvest] +script ${ev.pathname} -> ${ev.extracted} APIs (${ev.unresolved} unresolved)\n`);
+        }
+      }
+    });
+
+    mergeCapturedIntoAnalysis(analyzed, captured);
+    const mergedSession = mergeSessions(existingApp?.session, captured.session);
+    const ir = mergeCapabilities(analyzed.allCandidates, { ...analyzed.meta, session: mergedSession });
+    if (existingApp?.ir?.personalProfile && !ir.personalProfile) {
+      ir.personalProfile = existingApp.ir.personalProfile;
+    }
+
+    let verifyReport = null;
+    if (flags.verify) {
+      verifyReport = await verifyReadCapabilities({ ir, session: mergedSession });
+    }
+
+    const saved = await saveRegisteredApp({
+      homeDir,
+      appId,
+      name: existingApp?.meta?.name || (flags.name ? String(flags.name) : appId),
+      ir,
+      session: mergedSession
+    });
+
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          appId: saved.meta.appId,
+          elapsedMs: Math.round(performance.now() - t0),
+          browserLevel: captured.browserLevel,
+          delta: {
+            capabilitiesBefore: beforeTotal,
+            capabilitiesAfter: ir.stats.total,
+            addedCapabilities: Math.max(0, ir.stats.total - beforeTotal),
+            runtimeEvidenceBefore: beforeRuntime,
+            runtimeEvidenceAfter: ir.stats.withRuntimeEvidence,
+            unresolvedBefore: beforeUnresolved,
+            unresolvedAfter: ir.stats.unresolved,
+            resolvedFromUnresolved: ir.stats.resolvedFromUnresolved
+          },
+          harvested: {
+            trafficCount: captured.trafficCount,
+            runtimeScriptCount: captured.runtimeScriptCount,
+            runtimeScriptEndpoints: (captured.runtimeScriptCandidates || []).length
+          },
+          stats: ir.stats,
+          readiness: verifyReport?.readinessSummary || undefined,
+          session: redactSession(mergedSession)
         },
         null,
         2
@@ -262,7 +492,7 @@ async function main() {
       });
       session = captured.session;
       await saveSession(sessionPath, session);
-      analyzed.allCandidates.push(...captured.runtimeCandidates);
+      mergeCapturedIntoAnalysis(analyzed, captured);
       capturedSummary = {
         trafficCaptured: captured.trafficCount,
         session: redactSession(session)
@@ -315,8 +545,7 @@ async function main() {
   if (cmd === 'ask') {
     const query = positional.join(' ').trim();
     if (!query) throw new Error('ask requires a natural language request, e.g. webgraft ask "list pending orders"');
-    const irPath = path.resolve(String(flags.ir || 'capabilities.json'));
-    const sessionPath = path.resolve(String(flags.session || '.webgraft/session.json'));
+    const { irPath, sessionPath } = resolveIrAndSessionPaths(flags, homeDir);
     const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
     const match = matchUserIntent(ir, query, { limit: 5 });
 
@@ -506,11 +735,16 @@ async function main() {
       // fresh IR
     }
 
-    const merged = mergeCapabilities([...existingCandidates, ...captured.runtimeCandidates], {
-      ...meta,
-      unresolved: existingUnresolved,
-      session: captured.session
-    });
+    const merged = mergeCapabilities(
+      [...existingCandidates, ...captured.runtimeCandidates, ...(captured.runtimeScriptCandidates || [])],
+      {
+        ...meta,
+        unresolved: [...existingUnresolved, ...(captured.runtimeScriptUnresolved || [])],
+        prefixHints: [...(meta.prefixHints || []), ...(captured.runtimeScriptPrefixHints || [])],
+        apiBaseUrls: [...new Set([...(meta.apiBaseUrls || []), ...(captured.runtimeScriptBaseUrls || [])])],
+        session: captured.session
+      }
+    );
     await fs.writeFile(irPath, JSON.stringify(merged, null, 2), 'utf8');
     console.log(
       JSON.stringify(
@@ -529,9 +763,8 @@ async function main() {
   }
 
   if (cmd === 'verify') {
-    const irPath = path.resolve(String(flags.ir || 'capabilities.json'));
+    const { irPath, sessionPath } = resolveIrAndSessionPaths(flags, homeDir);
     const playbookPath = path.resolve(path.dirname(irPath), String(flags.playbook || 'CAPABILITIES.md'));
-    const sessionPath = path.resolve(String(flags.session || '.webgraft/session.json'));
     const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
     const session = await loadSession(sessionPath);
     const report = await verifyReadCapabilities({
@@ -555,7 +788,7 @@ async function main() {
   }
 
   if (cmd === 'list') {
-    const irPath = path.resolve(String(flags.ir || 'capabilities.json'));
+    const { irPath } = resolveIrAndSessionPaths(flags, homeDir);
     const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
     const q = String(flags.filter || '').toLowerCase();
     const list = ir.capabilities.filter((c) =>
@@ -568,8 +801,7 @@ async function main() {
   if (cmd === 'run') {
     const capabilityId = positional[0];
     if (!capabilityId) throw new Error('run requires <capabilityId>');
-    const irPath = path.resolve(String(flags.ir || 'capabilities.json'));
-    const sessionPath = path.resolve(String(flags.session || '.webgraft/session.json'));
+    const { irPath, sessionPath } = resolveIrAndSessionPaths(flags, homeDir);
     const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
     const session = await loadSession(sessionPath);
     const args = flags.args ? JSON.parse(String(flags.args)) : {};
@@ -580,16 +812,19 @@ async function main() {
     }
 
     const useTicketMode = Boolean(flags.ticket);
+    const useOsDialog = Boolean(flags['os-dialog'] || flags['native-approval']);
     const result = await executeCapability({
       ir,
+      appName: String(flags.app || flags.name || 'portal'),
       capabilityId,
       args,
       session,
       confirm: Boolean(flags.confirm),
-      approvalMode: useTicketMode ? 'ticket' : 'confirm',
+      approvalMode: useOsDialog ? 'os-dialog' : useTicketMode ? 'ticket' : 'confirm',
       approvalTicketId: useTicketMode ? String(flags.ticket) : '',
+      reason: flags.reason ? String(flags.reason) : '',
       approvalStoreDir,
-      auditLogPath: path.resolve('.webgraft/audit.jsonl'),
+      auditLogPath: path.resolve(flags.app ? path.join(homeDir, 'audit.jsonl') : '.webgraft/audit.jsonl'),
       onPersistIr: async (updated) => fs.writeFile(irPath, JSON.stringify(updated, null, 2))
     });
     console.log(JSON.stringify(result, null, 2));

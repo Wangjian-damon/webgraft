@@ -1374,7 +1374,7 @@ export function mergeCapabilities(candidates, meta = {}) {
   };
 
   return {
-    schemaVersion: '0.4.0',
+    schemaVersion: '0.5.0',
     generatedAt: new Date().toISOString(),
     target: {
       baseUrl: meta.baseUrl || '',

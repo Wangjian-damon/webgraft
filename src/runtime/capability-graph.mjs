@@ -356,8 +356,15 @@ export function humanizeCapability(cap) {
     else if (/search|filter|query/.test(text)) title = `按条件检索${noun}`;
     else title = `查询${noun}列表`;
   } else {
-    if (/pwd|password|passwd/.test(text)) title = /reset/.test(text) ? '重置密码' : '修改密码';
-    else if (/refund/.test(text)) title = `办理${noun}退款`;
+    if (/pwd|password|passwd/.test(text)) {
+      if (/verify|check|validate/.test(text)) {
+        title = /pay|payment/.test(text) ? '校验支付密码' : '校验密码';
+      } else if (/reset/.test(text)) {
+        title = '重置密码';
+      } else {
+        title = /pay|payment/.test(text) ? '修改支付密码' : '修改密码';
+      }
+    } else if (/refund/.test(text)) title = `办理${noun}退款`;
     else if (/approve/.test(text)) title = `审批通过${noun}`;
     else if (/reject/.test(text)) title = `驳回${noun}`;
     else if (/delete|remove|purge/.test(text)) title = `删除${noun}`;

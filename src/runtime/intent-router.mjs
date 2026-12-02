@@ -23,6 +23,8 @@ const CONCEPT_GROUPS = [
   { concept: 'merchant', terms: ['merchant', 'merchants', 'vendor', 'supplier', 'store', 'shop', 'org', 'organization', 'tenant', '商户', '商家', '机构', '机构树', '组织树', '供应商', '门店'] },
   { concept: 'user', terms: ['user', 'users', 'account', 'profile', 'member', 'staff', 'employee', '用户', '账号', '员工', '成员', '个人资料'] },
   { concept: 'password', terms: ['password', 'passwd', 'pwd', 'secret', 'credential', '密码', '口令'] },
+  { concept: 'verify', terms: ['verify', 'validate', 'check', 'confirm_pwd', '校验', '验证', '核验', '检查'] },
+  { concept: 'pay', terms: ['pay', 'payment', 'payout', 'wallet', 'cashier', '支付', '付款', '打款', '收款'] },
   { concept: 'env', terms: ['env', 'envs', 'environment', 'environments', 'staging', 'preprod', 'sandbox', 'uat', '环境', '测试环境', '预发布', '生产环境', '灰度'] },
   { concept: 'support_env', terms: ['support-envs', 'support_envs', 'supportenvs', '测试和预发布', '测试环境', '预发布', '支持的环境', '可选环境'] },
   { concept: 'portal', terms: ['home', 'portal', 'system', 'systems', 'workspace', '后台', '哪些后台', '系统清单', '首页', '入口', '能进', '可访问'] },
@@ -459,6 +461,21 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
     // Penalize unrelated account.* endpoints when user did not ask about accounts/users
     if (/^account\./i.test(cap.id) && !userConcepts.has('user') && !userTokens.latin.includes('account')) {
       score -= 10;
+    }
+
+    // Action-conflict penalty: when user asks to mutate (reset/update/modify/delete) without asking to verify/check,
+    // penalize verification/check endpoints (e.g. verify_pay_pwd must not outrank common.pwd for "重置用户密码"!)
+    const capIdAndPathLower = `${cap.id} ${cap.pathTemplate} ${cap.symbolName || ''}`.toLowerCase();
+    const isVerifyEndpoint = /(^|[_./-])(verify|check|validate)($|[_./-])/.test(capIdAndPathLower);
+    if (wantsWrite && !userConcepts.has('verify') && isVerifyEndpoint) {
+      score -= 36;
+    }
+
+    // Specialized-qualifier mismatch penalty: penalize specialized sub-domain qualifiers (e.g. pay/payment, sms, captcha)
+    // when the user did NOT ask for that specialized domain!
+    const isPaySpecialized = /(^|[_./-])(pay|payment|payout|wallet)($|[_./-])/.test(capIdAndPathLower);
+    if (isPaySpecialized && !userConcepts.has('pay') && !userConcepts.has('invoice') && !userConcepts.has('refund')) {
+      score -= 18;
     }
 
     // Penalize auth/login noise unless user explicitly asked for login/session
