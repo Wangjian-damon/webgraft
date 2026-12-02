@@ -144,8 +144,10 @@ function getCalleeObjectName(callee) {
 }
 
 /**
- * Extract Webpack 4 / Webpack 5 runtime chunk maps such as:
- * "static/js/" + ({"chunk-commons":"chunk-commons"}[c] || c) + "." + {"chunk-0b94":"9a9f8c25", ...}[c] + ".js"
+ * Extract Webpack 4 / Webpack 5 / Rspack / Rsbuild runtime chunk maps such as:
+ * - "static/js/" + ({"chunk-commons":"chunk-commons"}[c] || c) + "." + {"chunk-0b94":"9a9f8c25", ...}[c] + ".js"
+ * - `static/js/async/${e}.${({483:"a1b2c3d4"})[e]}.js`
+ * - "static/js/async/" + e + "." + (483 === e ? "a1b2c3d4" : "e5f6a7b8") + ".js"
  */
 function extractWebpackChunkMaps(program) {
   const discovered = new Set();
@@ -162,7 +164,19 @@ function extractWebpackChunkMaps(program) {
     return out;
   }
 
-  function extractHexMap(objNode) {
+  function flattenTemplate(tplNode) {
+    const parts = [];
+    for (let i = 0; i < (tplNode.quasis || []).length; i++) {
+      const cooked = tplNode.quasis[i]?.value?.cooked ?? tplNode.quasis[i]?.value?.raw ?? '';
+      if (cooked) parts.push({ type: 'Literal', value: cooked });
+      if (i < (tplNode.expressions || []).length) {
+        parts.push(tplNode.expressions[i]);
+      }
+    }
+    return parts;
+  }
+
+  function extractHexMap(objNode, allowSingle = false) {
     const o = unwrapExpr(objNode);
     if (!o || o.type !== 'ObjectExpression') return null;
     const map = new Map();
@@ -176,7 +190,9 @@ function extractWebpackChunkMaps(program) {
         if (/^[0-9a-f]{6,16}$/i.test(v)) hexCount += 1;
       }
     }
-    return map.size >= 2 && hexCount / map.size >= 0.7 ? map : null;
+    if (map.size === 0) return null;
+    if (map.size === 1) return allowSingle && hexCount === 1 ? map : null;
+    return hexCount / map.size >= 0.7 ? map : null;
   }
 
   function extractNameMap(objNode) {
@@ -192,48 +208,108 @@ function extractWebpackChunkMaps(program) {
     return map.size > 0 ? map : null;
   }
 
-  walkAst(program, (node) => {
-    if (node.type !== 'BinaryExpression' || node.operator !== '+') return;
-    const parts = flattenAdd(node);
-    if (parts.length < 3 || parts.length > 10) return;
+  function extractConditionalMap(condNode, valueTest = null) {
+    const map = new Map();
+    let cur = unwrapExpr(condNode);
+    let depth = 0;
+    while (cur && cur.type === 'ConditionalExpression' && depth < 64) {
+      depth += 1;
+      const test = unwrapExpr(cur.test);
+      if (test?.type === 'BinaryExpression' && (test.operator === '===' || test.operator === '==')) {
+        const l = unwrapExpr(test.left);
+        const r = unwrapExpr(test.right);
+        let chunkKey = null;
+        if (l?.type === 'Literal' && (typeof l.value === 'string' || typeof l.value === 'number')) {
+          chunkKey = String(l.value);
+        } else if (r?.type === 'Literal' && (typeof r.value === 'string' || typeof r.value === 'number')) {
+          chunkKey = String(r.value);
+        }
+        const consVal = getStaticString(cur.consequent);
+        if (chunkKey !== null && consVal !== null && (!valueTest || valueTest(consVal))) {
+          map.set(chunkKey, consVal);
+        }
+      }
+      cur = unwrapExpr(cur.alternate);
+    }
+    return map.size > 0 ? map : null;
+  }
+
+  function inspectChunkParts(parts) {
+    if (parts.length < 3 || parts.length > 12) return;
     const suffix = getStaticString(parts[parts.length - 1]);
     if (!suffix || !/\.(?:async\.)?js$/i.test(suffix)) return;
 
     let prefix = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      const lit = getStaticString(parts[i]);
+      if (lit && lit.endsWith('/')) {
+        prefix = lit;
+        break;
+      }
+    }
+    const allowSingle = Boolean(prefix) || parts.some((p) => getStaticString(p) === '.');
+
     let hashMap = null;
     let nameMap = null;
 
     for (let i = 0; i < parts.length - 1; i++) {
       const p = unwrapExpr(parts[i]);
-      const lit = getStaticString(p);
-      if (lit && lit.endsWith('/') && !hashMap) {
-        prefix = lit;
-        continue;
-      }
-      if (p?.type === 'MemberExpression' && p.computed) {
-        const hm = extractHexMap(p.object);
+      if (!p) continue;
+      if (p.type === 'MemberExpression' && p.computed) {
+        const hm = extractHexMap(p.object, allowSingle);
         if (hm) {
           hashMap = hm;
         } else {
           const nm = extractNameMap(p.object);
           if (nm) nameMap = nm;
         }
-      } else if (p?.type === 'LogicalExpression' && p.operator === '||') {
+      } else if (p.type === 'LogicalExpression' && p.operator === '||') {
         const left = unwrapExpr(p.left);
         if (left?.type === 'MemberExpression' && left.computed) {
           const nm = extractNameMap(left.object);
+          if (nm) nameMap = nm;
+        }
+      } else if (p.type === 'ConditionalExpression') {
+        const hm = extractConditionalMap(p, (v) => /^[0-9a-f]{6,16}$/i.test(v));
+        if (hm) {
+          hashMap = hm;
+        } else {
+          const nm = extractConditionalMap(p, (v) => /^[a-zA-Z0-9_.-]{1,80}$/.test(v));
           if (nm) nameMap = nm;
         }
       }
     }
 
     if (!hashMap) return;
-    const hasDotBeforeHash = parts.some((p) => getStaticString(p) === '.');
+    const hasDotBeforeHash = parts.some((p) => {
+      const s = getStaticString(p);
+      return s === '.' || (typeof s === 'string' && s.endsWith('.'));
+    });
     const sep = hasDotBeforeHash ? '.' : '';
     for (const [chunkId, hash] of hashMap.entries()) {
       const resolvedName = nameMap?.get(chunkId) || chunkId;
       const urlPath = `${prefix}${resolvedName}${sep}${hash}${suffix}`;
       if (urlPath.length < 200) discovered.add(urlPath);
+    }
+  }
+
+  walkAst(program, (node) => {
+    if (node.type === 'BinaryExpression' && node.operator === '+') {
+      inspectChunkParts(flattenAdd(node));
+    } else if (node.type === 'TemplateLiteral' && node.expressions?.length > 0) {
+      inspectChunkParts(flattenTemplate(node));
+    } else if (node.type === 'ConditionalExpression') {
+      // Direct full-path ternary emitted by Webpack 5 / Rsbuild for 1-2 async chunks:
+      // e === 483 ? "static/js/async/483.a1b2c3d4.js" : ...
+      const fullMap = extractConditionalMap(
+        node,
+        (v) => /^(?:\.?\/)?(?:static\/js|js|chunks|assets)\/(?:async\/)?[a-zA-Z0-9_.-]+\.(?:async\.)?js$/i.test(v)
+      );
+      if (fullMap) {
+        for (const urlPath of fullMap.values()) {
+          if (urlPath.length < 200) discovered.add(urlPath);
+        }
+      }
     }
   });
 
@@ -799,13 +875,14 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     }
 
-    // Webpack 5 / Umi / Rspack async chunk manifest literals
+    // Webpack 5 / Umi / Rspack / Rsbuild async chunk manifest literals
     if (node.type === 'Literal' && typeof node.value === 'string') {
       const s = node.value;
       if (
         s.length > 8 &&
         s.length < 180 &&
-        /^(?:\.?\/)?(?:[a-zA-Z0-9_/-]+\.)?[0-9a-f]{6,12}\.async\.js$/i.test(s)
+        (/^(?:\.?\/)?(?:[a-zA-Z0-9_/-]+\.)?[0-9a-f]{6,12}\.async\.js$/i.test(s) ||
+          /^(?:\.?\/)?(?:static\/js|js|chunks|assets)\/(?:async\/)?[a-zA-Z0-9_.-]+\.[0-9a-f]{6,16}\.js$/i.test(s))
       ) {
         chunkImports.add(s);
       }
@@ -1632,7 +1709,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         if (k === 'url' || k === 'endpoint') {
           urlNode = prop.value;
           urlKey = k;
-        } else if ((k === 'path' || k === 'api') && !urlNode) {
+        } else if ((k === 'path' || k === 'api' || k === 'uri') && !urlNode) {
           urlNode = prop.value;
           urlKey = k;
         } else if (k === 'method') methodNode = prop.value;
@@ -1644,7 +1721,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
       if (!urlNode) return false;
       // Guard against Vue/React Router objects ({ path: '/orders', component: ... })
-      if ((urlKey === 'path' || urlKey === 'api') && (hasRouterKey || !hasRequestSignal)) return false;
+      if ((urlKey === 'path' || urlKey === 'api' || urlKey === 'uri') && (hasRouterKey || !hasRequestSignal)) return false;
       if (hasRouterKey && !methodNode && !dataNode && !paramsNode) return false;
 
       const urlEval = evalStringExprDetailed(urlNode, 0, { n: 0 }, fnParams);
@@ -1934,7 +2011,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       if (k === 'url' || k === 'endpoint') {
         urlNode = prop.value;
         urlKey = k;
-      } else if ((k === 'path' || k === 'api') && !urlNode) {
+      } else if ((k === 'path' || k === 'api' || k === 'uri') && !urlNode) {
         urlNode = prop.value;
         urlKey = k;
       } else if (k === 'method') {
@@ -1949,7 +2026,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       } else if (BASE_URL_PROP_KEYS.has(k)) {
         baseUrlNode = prop.value;
         hasStrongRequestKey = true;
-      } else if (k === 'headers' || k === 'responseType' || k === 'withCredentials' || k === 'actions') {
+      } else if (k === 'headers' || k === 'responseType' || k === 'withCredentials' || k === 'actions' || k === 'isInit') {
         hasStrongRequestKey = true;
       }
     }

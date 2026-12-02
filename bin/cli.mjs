@@ -128,7 +128,7 @@ function mergeCapturedIntoAnalysis(analyzed, captured) {
 }
 
 function usage() {
-  console.log(`webgraft (v0.5.0) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
+  console.log(`webgraft (v0.5.1) — Zero-UI Pure-HTTP Bridge & Quality Gate for Any Web App inside Your AI Agent
 
 Usage:
   webgraft mcp [--strict-tickets] [--trust-host-prompt] [--home ~/.webgraft] [--ir capabilities.json]
@@ -312,7 +312,9 @@ async function main() {
         trafficCount: captured.trafficCount,
         runtimeScriptCount: captured.runtimeScriptCount,
         runtimeScriptEndpoints: (captured.runtimeScriptCandidates || []).length,
-        browserLevel: captured.browserLevel
+        runtimeScriptStats: captured.runtimeScriptStats || undefined,
+        browserLevel: captured.browserLevel,
+        reconnected: captured.reconnected || undefined
       };
     }
     const ir = mergeCapabilities(analyzed.allCandidates, { ...analyzed.meta, session });
@@ -413,6 +415,8 @@ async function main() {
           }
         } else if (ev.kind === 'script') {
           process.stderr.write(`[harvest] +script ${ev.pathname} -> ${ev.extracted} APIs (${ev.unresolved} unresolved)\n`);
+        } else if (ev.kind === 'lowcode-schema') {
+          process.stderr.write(`[harvest] +lowcode-schema ${ev.pathname} -> ${ev.extracted} APIs (${ev.unresolved} unresolved)\n`);
         }
       }
     });
@@ -444,6 +448,7 @@ async function main() {
           appId: saved.meta.appId,
           elapsedMs: Math.round(performance.now() - t0),
           browserLevel: captured.browserLevel,
+          reconnected: captured.reconnected || undefined,
           delta: {
             capabilitiesBefore: beforeTotal,
             capabilitiesAfter: ir.stats.total,
@@ -457,7 +462,8 @@ async function main() {
           harvested: {
             trafficCount: captured.trafficCount,
             runtimeScriptCount: captured.runtimeScriptCount,
-            runtimeScriptEndpoints: (captured.runtimeScriptCandidates || []).length
+            runtimeScriptEndpoints: (captured.runtimeScriptCandidates || []).length,
+            runtimeScriptStats: captured.runtimeScriptStats || undefined
           },
           stats: ir.stats,
           readiness: verifyReport?.readinessSummary || undefined,

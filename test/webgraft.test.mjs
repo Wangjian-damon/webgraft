@@ -6,7 +6,16 @@ import { startEnterpriseErpFixture } from '../fixtures/enterprise-erp/server.mjs
 import { startHeterogeneousPortalFixture } from '../fixtures/heterogeneous-portal/server.mjs';
 import { analyzeLiveUrl, analyzeLocalDirectory } from '../src/extract/bundle-loader.mjs';
 import { buildAuthHints, classifySafetyDetailed, mergeCapabilities, resolveUnresolvedWithRuntimeTraffic } from '../src/ir/schema.mjs';
-import { captureSessionViaCdp, createPageFetchPool, extractStorageTokens, isAllowedApiOrigin, isAuthTransitionUrl } from '../src/cdp/browser.mjs';
+import {
+  CdpConnection,
+  captureSessionViaCdp,
+  connectRawWebSocket,
+  createPageFetchPool,
+  extractLowcodeDataSourceCandidates,
+  extractStorageTokens,
+  isAllowedApiOrigin,
+  isAuthTransitionUrl
+} from '../src/cdp/browser.mjs';
 import { executeCapability, findCompanionReadDetailCap, validatePreFlight, verifyReadCapabilities } from '../src/runtime/executor.mjs';
 import { createMcpHandler } from '../src/mcp/server.mjs';
 import { extractFromCode } from '../src/extract/ast-extractor.mjs';
@@ -1787,6 +1796,281 @@ test('v0.5 Zero-race iframe capture, runtime dynamic Script AST harvesting (lowc
       new Promise((r) => ossServer.close(r)),
       fs.rm(homeDir, { recursive: true, force: true }).catch(() => {})
     ]);
+  }
+});
+
+test('v0.5.1 Regressions: uncompressed >5MB CDP WS + abrupt 1006 rejection, qiankun Fetch umi.js AST harvesting, lowcode page-schema dataSource & Rsbuild ternary/single-entry chunk discovery', async () => {
+  const crypto = await import('node:crypto');
+  const http = await import('node:http');
+  const listen = (srv) =>
+    new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${srv.address().port}`)));
+
+  // 1. Raw WS server verifying NO permessage-deflate header, >5MB frame delivery, and immediate pending rejection on abrupt 1006 TCP drop
+  let sawExtensionsHeader = null;
+  let serverSocket = null;
+  const encodeServerTextFrame = (text) => {
+    const payload = Buffer.from(text, 'utf8');
+    let header;
+    if (payload.length < 126) {
+      header = Buffer.from([0x81, payload.length]);
+    } else if (payload.length <= 0xffff) {
+      header = Buffer.alloc(4);
+      header[0] = 0x81;
+      header[1] = 126;
+      header.writeUInt16BE(payload.length, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x81;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(payload.length), 2);
+    }
+    return Buffer.concat([header, payload]);
+  };
+
+  const wsServer = http.createServer();
+  wsServer.on('upgrade', (req, socket) => {
+    serverSocket = socket;
+    sawExtensionsHeader = req.headers['sec-websocket-extensions'] || '';
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+
+    let msgCount = 0;
+    let buf = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 6) {
+        const masked = (buf[1] & 0x80) !== 0;
+        let len = buf[1] & 0x7f;
+        let pos = 2;
+        if (len === 126) {
+          if (buf.length < 4) break;
+          len = buf.readUInt16BE(2);
+          pos = 4;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < pos + maskLen + len) break;
+        const maskKey = masked ? buf.subarray(pos, pos + 4) : null;
+        pos += maskLen;
+        const out = Buffer.alloc(len);
+        for (let i = 0; i < len; i++) out[i] = maskKey ? buf[pos + i] ^ maskKey[i & 3] : buf[pos + i];
+        buf = buf.subarray(pos + len);
+        const reqMsg = JSON.parse(out.toString('utf8'));
+        msgCount += 1;
+        if (msgCount === 1) {
+          // Respond with a >5MB JSON payload (would blow Node 24/25/26 Undici 4MB permessage-deflate cap)
+          const bigBody = 'x'.repeat(5_400_000);
+          socket.write(encodeServerTextFrame(JSON.stringify({ id: reqMsg.id, result: { body: bigBody } })));
+        } else {
+          // Simulate abrupt Chrome crash / TCP drop -> 1006 Abnormal Closure
+          socket.destroy();
+        }
+      }
+    });
+  });
+
+  const wsHttpUrl = await listen(wsServer);
+  const wsUrl = wsHttpUrl.replace(/^http:/, 'ws:');
+
+  try {
+    const rawWs = await connectRawWebSocket(wsUrl);
+    assert.equal(sawExtensionsHeader, '', 'Local CDP WS must not negotiate permessage-deflate');
+    const cdp = new CdpConnection(rawWs);
+    const bigRes = await cdp.send('Network.getResponseBody', { requestId: 'big-1' });
+    assert.equal(bigRes.body.length, 5_400_000, 'Uncompressed local CDP WS must handle >5MB frames cleanly');
+
+    // Second request triggers abrupt TCP destroy (1006): pending promise MUST reject immediately, never hang!
+    await assert.rejects(
+      () => cdp.send('Runtime.evaluate', { expression: '1+1' }),
+      /CDP WebSocket closed \(code=1006/,
+      'Abrupt WS 1006 must reject pending CDP promises instead of hanging/silent exit 0'
+    );
+    assert.equal(cdp.closed, true);
+    assert.equal(cdp.closeInfo.code, 1006);
+    await assert.rejects(
+      () => cdp.send('Network.getCookies'),
+      /CDP WebSocket closed/,
+      'Subsequent CDP sends on a closed connection must fail fast'
+    );
+  } finally {
+    serverSocket?.destroy();
+    await new Promise((r) => wsServer.close(r));
+  }
+
+  // 2. Real Chrome E2E: qiankun Fetch-loaded >5MB umi.js + umi.css + /space-proxy/ HTML shell + lowcode page-schema dataSource.list
+  const bigUmiPadding = `/*${'u'.repeat(5_300_000)}*/\n`;
+  const bigUmiBundle = `${bigUmiPadding}
+    export function listSpaceAddresses(city) { return fetch('/space-proxy/api/v1/address/list?city=' + city); }
+    export function saveSpaceAddress(code, name) { return fetch('/space-proxy/api/v1/address/save', { method: 'POST', body: JSON.stringify({ code, name }) }); }
+  `;
+
+  const qiankunServer = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <h1>Qiankun + Lowcode Portal</h1>
+        <script>
+          (async () => {
+            // Simulate qiankun import-html-entry fetching HTML shell, CSS, and >5MB umi.js via fetch()
+            await fetch('/space-proxy/').then(r => r.text());
+            await fetch('/space-oss-proxy/v1/umi.css').then(r => r.text());
+            await fetch('/space-oss-proxy/v1/umi.js').then(r => r.text());
+            await fetch('/api/v1/common/page-schema').then(r => r.json());
+          })();
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (req.url === '/space-proxy/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><html><body>Space SubApp Shell</body></html>');
+      return;
+    }
+    if (req.url === '/space-oss-proxy/v1/umi.css') {
+      res.writeHead(200, { 'content-type': 'text/css' });
+      res.end('body { color: #333; }');
+      return;
+    }
+    if (req.url === '/space-oss-proxy/v1/umi.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(bigUmiBundle);
+      return;
+    }
+    if (req.url === '/api/v1/common/page-schema') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          code: 0,
+          data: {
+            schema: JSON.stringify({
+              dataSource: {
+                list: [
+                  {
+                    id: 'loadI18nResource',
+                    type: 'fetch',
+                    isInit: true,
+                    options: {
+                      uri: '/api/v1/resource-ql',
+                      method: 'POST',
+                      params: { name: 'i18n_zh', locale: 'zh-CN' }
+                    }
+                  },
+                  {
+                    id: 'loadDynamicQl',
+                    type: 'fetch',
+                    options: {
+                      uri: '{{state.proxy}}/api/v1/custom-ql',
+                      method: 'POST'
+                    }
+                  }
+                ]
+              }
+            })
+          }
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const qiankunOrigin = await listen(qiankunServer);
+  try {
+    const cap = await captureSessionViaCdp(qiankunOrigin, {
+      settleMs: 700,
+      async interact() {
+        await new Promise((r) => setTimeout(r, 900));
+      }
+    });
+
+    // HTML shell (/space-proxy/), umi.css, and umi.js MUST NOT pollute runtimeCandidates!
+    assert.ok(!cap.runtimeCandidates.some((c) => c.url === '/space-proxy/'), 'HTML sub-app shell must not enter API runtimeCandidates');
+    assert.ok(!cap.runtimeCandidates.some((c) => c.url.endsWith('.css')), 'Fetch-loaded CSS must not enter API runtimeCandidates');
+    assert.ok(!cap.runtimeCandidates.some((c) => c.url.endsWith('.js')), 'Fetch-loaded JS must route to runtimeScripts, not API runtimeCandidates');
+    assert.ok(cap.runtimeCandidates.some((c) => c.url === '/api/v1/common/page-schema'), 'JSON page-schema API must be captured');
+
+    // >5MB Fetch-loaded umi.js MUST be harvested cleanly via direct Node fetch + AST extraction!
+    assert.ok(
+      cap.runtimeScriptCandidates.some((c) => c.url.startsWith('/space-proxy/api/v1/address/list')),
+      'Fetch-loaded >5MB umi.js must be AST-harvested for /space-proxy/api/v1/address/list'
+    );
+    assert.ok(
+      cap.runtimeScriptCandidates.some((c) => c.url === '/space-proxy/api/v1/address/save'),
+      'Fetch-loaded >5MB umi.js must be AST-harvested for /space-proxy/api/v1/address/save'
+    );
+    assert.ok(cap.runtimeScriptStats.discovered >= 1 && cap.runtimeScriptStats.parsed >= 1, 'runtimeScriptStats must be populated');
+    assert.equal(cap.runtimeScriptStats.skippedSize, 0, '5.1MB umi.js must fit under 8MB micro-frontend cap');
+
+    // Lowcode page-schema dataSource.list MUST recover /api/v1/resource-ql and unresolved /api/v1/custom-ql!
+    const qlCap = cap.runtimeScriptCandidates.find((c) => c.url === '/api/v1/resource-ql');
+    assert.ok(qlCap, 'Lowcode page-schema dataSource.list must extract POST /api/v1/resource-ql');
+    assert.equal(qlCap.method, 'POST');
+    assert.ok('name' in (qlCap.bodyParams || {}), 'Lowcode dataSource params must propagate to bodyParams on POST');
+    assert.ok(
+      cap.runtimeScriptUnresolved.some((u) => u.rawPath === '/api/v1/custom-ql'),
+      'Dynamic-prefix lowcode dataSource URI must enter unresolved queue cleanly'
+    );
+  } finally {
+    await new Promise((r) => qiankunServer.close(r));
+  }
+
+  // 3. Direct unit check on extractLowcodeDataSourceCandidates
+  const directLc = extractLowcodeDataSourceCandidates(
+    { dataSource: { list: [{ id: 'fetchMenu', type: 'fetch', options: { uri: '/api/v1/menu/tree', method: 'GET' } }] } },
+    '/api/v1/page-schema'
+  );
+  assert.equal(directLc.candidates.length, 1);
+  assert.equal(directLc.candidates[0].url, '/api/v1/menu/tree');
+
+  // 4. Rsbuild / Webpack 5 ternary + single-entry template chunk map discovery + lowcode `uri` AST key
+  const rsbuildServer = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><html><head><script src="/static/js/main.11223344.js"></script></head><body>OSS Login</body></html>');
+      return;
+    }
+    if (req.url === '/static/js/main.11223344.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(`
+        const chunkUrlA = (e) => \`static/js/async/\${e}.\${483 === e ? "a1b2c3d4" : "00000000"}.js\`;
+        const chunkUrlB = (e) => "static/js/async/" + e + "." + ({ 91: "deadbeef" })[e] + ".js";
+        export function getBizName() { return fetch('/api/v1/user/merchant_business_name'); }
+      `);
+      return;
+    }
+    if (req.url === '/static/js/async/483.a1b2c3d4.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(`
+        export function userLogin() { return fetch('/api/v1/user/login'); }
+        const ds = { uri: '/api/v1/lowcode/save', method: 'POST', data: { code: 'A1' } };
+      `);
+      return;
+    }
+    if (req.url === '/static/js/async/91.deadbeef.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(`export function fetchSsoConfig() { return fetch('/api/v1/sso/config'); }`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const rsbuildOrigin = await listen(rsbuildServer);
+  try {
+    const res = await analyzeLiveUrl(rsbuildOrigin);
+    assert.equal(res.chunkCount, 3, `Expected entry + 2 Rsbuild async chunks, got ${res.chunkCount}`);
+    assert.ok(res.capabilities.some((c) => c.url === '/api/v1/user/merchant_business_name'));
+    assert.ok(res.capabilities.some((c) => c.url === '/api/v1/user/login'), 'Rsbuild ternary chunk map must recover /api/v1/user/login');
+    assert.ok(res.capabilities.some((c) => c.url === '/api/v1/sso/config'), 'Single-entry Webpack 5 chunk map must recover /api/v1/sso/config');
+    assert.ok(res.capabilities.some((c) => c.url === '/api/v1/lowcode/save'), 'Lowcode object literal with `uri` key must be extracted');
+  } finally {
+    await new Promise((r) => rsbuildServer.close(r));
   }
 });
 
