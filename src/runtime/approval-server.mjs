@@ -168,12 +168,13 @@ export async function startApprovalConsoleServer({ storeDir, port = 0 }) {
     res.end('Not found');
   });
 
-  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  await new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(undefined)));
   const addr = server.address();
+  const boundPort = typeof addr === 'object' && addr ? addr.port : port;
   return {
-    url: `http://127.0.0.1:${addr.port}`,
-    port: addr.port,
+    url: `http://127.0.0.1:${boundPort}`,
+    port: boundPort,
     uiCsrfToken,
-    close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
+    close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve(undefined))))
   };
 }

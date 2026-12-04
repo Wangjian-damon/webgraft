@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": false,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "types": ["node"]
+  },
+  "include": [
+    "bin/**/*.mjs",
+    "src/**/*.mjs"
+  ],
+  "exclude": [
+    "node_modules",
+    "fixtures",
+    "scripts",
+    "test"
+  ]
+}

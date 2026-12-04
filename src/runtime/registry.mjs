@@ -59,8 +59,16 @@ export async function saveRegisteredApp({ homeDir, appId, name, ir, session = nu
     principal: ir?.personalProfile
       ? {
           username: ir.personalProfile.username,
+          displayName: ir.personalProfile.displayName !== ir.personalProfile.username ? ir.personalProfile.displayName : undefined,
           roles: ir.personalProfile.roles || [],
-          permissions: ir.personalProfile.permissions || []
+          permissions: ir.personalProfile.permissions || [],
+          menus: Array.isArray(ir.personalProfile.menus) && ir.personalProfile.menus.length > 0 ? ir.personalProfile.menus : undefined,
+          systems: Array.isArray(ir.personalProfile.systems) && ir.personalProfile.systems.length > 0 ? ir.personalProfile.systems : undefined,
+          merchantCode: ir.personalProfile.merchantCode || undefined,
+          permissionLevel: ir.personalProfile.permissionLevel !== undefined ? ir.personalProfile.permissionLevel : undefined,
+          isSuper: ir.personalProfile.isSuper || undefined,
+          detectedFrom: ir.personalProfile.detectedFrom || undefined,
+          updatedAt: ir.personalProfile.updatedAt || undefined
         }
       : undefined,
     stats: ir?.stats || {},
@@ -161,12 +169,17 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
     const appMentioned = nameTokens.some((t) => qLower.includes(t));
 
     for (const cand of res.candidates || []) {
+      const blockedForExec =
+        cand.outOfScope ||
+        cand.access === 'DISCOVERED_UNVERIFIED' ||
+        cand.access === 'AUTH_REQUIRED' ||
+        cand.feasibility?.canComplete === false;
       allCandidates.push({
         appId: app.meta.appId,
         appName: app.meta.name,
         ...cand,
         score: cand.score + (appMentioned ? 22 : 0),
-        recommendedTool: cand.outOfScope ? null : cand.requiresHumanApproval ? 'run_write' : 'run_read'
+        recommendedTool: blockedForExec ? null : cand.requiresHumanApproval ? 'run_write' : 'run_read'
       });
     }
   }
@@ -182,6 +195,8 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
 
   return {
     query,
+    status: feasibility?.verdict || 'UNKNOWN',
+    recommendedTool: best ? best.recommendedTool : null,
     connectedApps: apps.length,
     writeIntentDetected: writeIntentDetected || undefined,
     detectedConcepts: [...concepts],
@@ -195,12 +210,16 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
         : '未命中高置信度确定性快捷路由。请先检查 compactIndex 是否有语义匹配的业务能力（如有，直接调用 describe_capability 确认参数后执行）；若确无直接能力，请基于 feasibility.unblockOptions 告诉用户为什么目前做不了以及可以提供哪些替代帮助。'
       : best.outOfScope
         ? `任务卡在权限边界：当前账号在 ${best.appName} 中无权办理「${best.businessTitle}」（${best.outOfScopeReason || '权限不足'}）。切勿弹出审批！优先调用 feasibility.unblockOptions.prepAction 查清目标记录事实，再直接向用户说明卡点 + 给出「接下来可以怎么办」的实用出路（如现成的管理员转交摘要、切号路径或权限内替代操作）。`
-        : best.resolutionPlan
-          ? `任务可完成：按 feasibility.logicalSteps 先自动调用 ${best.resolutionPlan.lookupCapabilityId} 查出目标记录，再推进「${best.businessTitle}」。`
-          : best.requiresHumanApproval
-            ? `任务可完成：用一句话说明逻辑上将如何办理「${best.businessTitle}」，并调用 run_write（传入人话 impactSummary）经用户确认后执行并核验结果。`
-            : best.missingRequired.length > 0
-              ? `任务可完成，仅需向用户澄清缺失信息：${best.missingRequired.join('、')}。`
-              : `任务可直接完成：立即调用 run_read（appId="${best.appId}", capabilityId="${best.capabilityId}"）并只交付业务结论。`
+        : best.access === 'DISCOVERED_UNVERIFIED' || best.feasibility?.unverifiedColdScan
+          ? `未验证，不可直接执行：「${best.businessTitle}」仅来自未登录冷扫描（evidenceTier=discovered），尚未确认当前账号权限边界。请先调用 connect_app(login="headed" | "attach") 或 harvest_app(mode="har") 完成登录验权，切勿直接调用 run_read / run_write。`
+          : best.access === 'AUTH_REQUIRED' || best.feasibility?.verdict === 'BLOCKED_AUTH'
+            ? `需要先登录：请先调用 connect_app(login="auto") 建立或刷新 ${best.appName} 登录态，再推进「${best.businessTitle}」。`
+            : best.resolutionPlan
+              ? `任务可完成：按 feasibility.logicalSteps 先自动调用 ${best.resolutionPlan.lookupCapabilityId} 查出目标记录，再推进「${best.businessTitle}」。`
+              : best.requiresHumanApproval
+                ? `任务可完成：用一句话说明逻辑上将如何办理「${best.businessTitle}」，并调用 run_write（传入人话 impactSummary）经用户确认后执行并核验结果。`
+                : best.missingRequired.length > 0
+                  ? `任务可完成，仅需向用户澄清缺失信息：${best.missingRequired.join('、')}。`
+                  : `任务可直接完成：立即调用 run_read（appId="${best.appId}", capabilityId="${best.capabilityId}"）并只交付业务结论。`
   };
 }

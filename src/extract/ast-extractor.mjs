@@ -1,5 +1,8 @@
 import { parseSync } from 'oxc-parser';
 import { normalizeMethod } from '../ir/schema.mjs';
+import { KNOWN_API_PREFIX_RE, STATIC_ASSET_EXT_RE, unwrapExpr, unwrapCallee, getStaticString, getPropertyKeyName, getCalleeName, getCalleeObjectName, walkAst, buildLineOffsets, spanFromNode, snippetFromNode } from './ast-utils.mjs';
+import { extractWebpackChunkMaps } from './chunk-discovery.mjs';
+import { extractPermissionGates } from './permission-gates.mjs';
 
 const HTTP_METHOD_PROPS = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'request']);
 
@@ -66,8 +69,6 @@ const AUTH_HEADER_NAMES = new Set([
 const KNOWN_HTTP_CALLEE_RE = /(?:^|_)(?:fetch|axios|http|https|request|req|api|client|service|ajax|send|callApi|doRequest|rpc)(?:$|_|\d)/i;
 const PREFIX_VAR_NAME_RE = /(?:api|base|gateway|proxy|service|prefix|backend|server|host)/i;
 const ENDPOINT_VAR_NOISE_RE = /(?:list|get|query|detail|create|add|update|edit|delete|del|remove|save|submit|login|logout|search|upload|export|import|info|page)/i;
-const KNOWN_API_PREFIX_RE = /^\/(?:api|rest|rpc|trpc|gateway|open-?api|v\d+)(?:\/|$)|^\/[a-zA-Z0-9_-]+\/(?:api|gateway)(?:\/|$)/i;
-const STATIC_ASSET_EXT_RE = /\.(css|scss|less|js|mjs|cjs|png|jpe?g|svg|gif|webp|woff2?|ttf|eot|ico|html?|map|mp4|mp3|pdf|wasm|md|txt|xml)$/i;
 
 function extractVueScripts(source) {
   const scripts = [];
@@ -80,240 +81,6 @@ function extractVueScripts(source) {
     scripts.push({ code: match[2], ext });
   }
   return scripts;
-}
-
-function unwrapExpr(node) {
-  let cur = node;
-  while (cur && typeof cur === 'object') {
-    if (cur.type === 'ParenthesizedExpression' || cur.type === 'ChainExpression') {
-      cur = cur.expression;
-    } else if (cur.type === 'TSAsExpression' || cur.type === 'TSTypeAssertion' || cur.type === 'TSNonNullExpression') {
-      cur = cur.expression;
-    } else {
-      break;
-    }
-  }
-  return cur;
-}
-
-function unwrapCallee(node) {
-  let cur = unwrapExpr(node);
-  while (cur && cur.type === 'SequenceExpression' && Array.isArray(cur.expressions) && cur.expressions.length > 0) {
-    cur = unwrapExpr(cur.expressions[cur.expressions.length - 1]);
-  }
-  return cur;
-}
-
-function getStaticString(rawNode) {
-  const node = unwrapExpr(rawNode);
-  if (!node) return null;
-  if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
-  if (node.type === 'TemplateLiteral' && (!node.expressions || node.expressions.length === 0)) {
-    return node.quasis?.[0]?.value?.cooked ?? node.quasis?.[0]?.value?.raw ?? null;
-  }
-  return null;
-}
-
-function getPropertyKeyName(prop) {
-  if (!prop) return null;
-  if (prop.type === 'Identifier') return prop.name;
-  if (prop.type === 'Literal' && (typeof prop.value === 'string' || typeof prop.value === 'number')) {
-    return String(prop.value);
-  }
-  return null;
-}
-
-function getCalleeName(callee) {
-  if (!callee) return '';
-  if (callee.type === 'Identifier') return callee.name;
-  if (callee.type === 'MemberExpression' && !callee.computed) {
-    const prop = getPropertyKeyName(callee.property);
-    if (prop) return prop;
-  }
-  return '';
-}
-
-function getCalleeObjectName(callee) {
-  if (!callee || callee.type !== 'MemberExpression' || callee.computed) return '';
-  const obj = unwrapExpr(callee.object);
-  if (obj?.type === 'Identifier') return obj.name;
-  if (obj?.type === 'MemberExpression' && !obj.computed) {
-    return getPropertyKeyName(obj.property) || '';
-  }
-  return '';
-}
-
-/**
- * Extract Webpack 4 / Webpack 5 / Rspack / Rsbuild runtime chunk maps such as:
- * - "static/js/" + ({"chunk-commons":"chunk-commons"}[c] || c) + "." + {"chunk-0b94":"9a9f8c25", ...}[c] + ".js"
- * - `static/js/async/${e}.${({483:"a1b2c3d4"})[e]}.js`
- * - "static/js/async/" + e + "." + (483 === e ? "a1b2c3d4" : "e5f6a7b8") + ".js"
- */
-function extractWebpackChunkMaps(program) {
-  const discovered = new Set();
-
-  function flattenAdd(node, out = []) {
-    const n = unwrapExpr(node);
-    if (!n) return out;
-    if (n.type === 'BinaryExpression' && n.operator === '+') {
-      flattenAdd(n.left, out);
-      flattenAdd(n.right, out);
-    } else {
-      out.push(n);
-    }
-    return out;
-  }
-
-  function flattenTemplate(tplNode) {
-    const parts = [];
-    for (let i = 0; i < (tplNode.quasis || []).length; i++) {
-      const cooked = tplNode.quasis[i]?.value?.cooked ?? tplNode.quasis[i]?.value?.raw ?? '';
-      if (cooked) parts.push({ type: 'Literal', value: cooked });
-      if (i < (tplNode.expressions || []).length) {
-        parts.push(tplNode.expressions[i]);
-      }
-    }
-    return parts;
-  }
-
-  function extractHexMap(objNode, allowSingle = false) {
-    const o = unwrapExpr(objNode);
-    if (!o || o.type !== 'ObjectExpression') return null;
-    const map = new Map();
-    let hexCount = 0;
-    for (const prop of o.properties || []) {
-      if (prop.type !== 'Property') continue;
-      const k = getPropertyKeyName(prop.key);
-      const v = getStaticString(prop.value);
-      if (k !== null && v !== null) {
-        map.set(k, v);
-        if (/^[0-9a-f]{6,16}$/i.test(v)) hexCount += 1;
-      }
-    }
-    if (map.size === 0) return null;
-    if (map.size === 1) return allowSingle && hexCount === 1 ? map : null;
-    return hexCount / map.size >= 0.7 ? map : null;
-  }
-
-  function extractNameMap(objNode) {
-    const o = unwrapExpr(objNode);
-    if (!o || o.type !== 'ObjectExpression') return null;
-    const map = new Map();
-    for (const prop of o.properties || []) {
-      if (prop.type !== 'Property') continue;
-      const k = getPropertyKeyName(prop.key);
-      const v = getStaticString(prop.value);
-      if (k !== null && v !== null) map.set(k, v);
-    }
-    return map.size > 0 ? map : null;
-  }
-
-  function extractConditionalMap(condNode, valueTest = null) {
-    const map = new Map();
-    let cur = unwrapExpr(condNode);
-    let depth = 0;
-    while (cur && cur.type === 'ConditionalExpression' && depth < 64) {
-      depth += 1;
-      const test = unwrapExpr(cur.test);
-      if (test?.type === 'BinaryExpression' && (test.operator === '===' || test.operator === '==')) {
-        const l = unwrapExpr(test.left);
-        const r = unwrapExpr(test.right);
-        let chunkKey = null;
-        if (l?.type === 'Literal' && (typeof l.value === 'string' || typeof l.value === 'number')) {
-          chunkKey = String(l.value);
-        } else if (r?.type === 'Literal' && (typeof r.value === 'string' || typeof r.value === 'number')) {
-          chunkKey = String(r.value);
-        }
-        const consVal = getStaticString(cur.consequent);
-        if (chunkKey !== null && consVal !== null && (!valueTest || valueTest(consVal))) {
-          map.set(chunkKey, consVal);
-        }
-      }
-      cur = unwrapExpr(cur.alternate);
-    }
-    return map.size > 0 ? map : null;
-  }
-
-  function inspectChunkParts(parts) {
-    if (parts.length < 3 || parts.length > 12) return;
-    const suffix = getStaticString(parts[parts.length - 1]);
-    if (!suffix || !/\.(?:async\.)?js$/i.test(suffix)) return;
-
-    let prefix = '';
-    for (let i = 0; i < parts.length - 1; i++) {
-      const lit = getStaticString(parts[i]);
-      if (lit && lit.endsWith('/')) {
-        prefix = lit;
-        break;
-      }
-    }
-    const allowSingle = Boolean(prefix) || parts.some((p) => getStaticString(p) === '.');
-
-    let hashMap = null;
-    let nameMap = null;
-
-    for (let i = 0; i < parts.length - 1; i++) {
-      const p = unwrapExpr(parts[i]);
-      if (!p) continue;
-      if (p.type === 'MemberExpression' && p.computed) {
-        const hm = extractHexMap(p.object, allowSingle);
-        if (hm) {
-          hashMap = hm;
-        } else {
-          const nm = extractNameMap(p.object);
-          if (nm) nameMap = nm;
-        }
-      } else if (p.type === 'LogicalExpression' && p.operator === '||') {
-        const left = unwrapExpr(p.left);
-        if (left?.type === 'MemberExpression' && left.computed) {
-          const nm = extractNameMap(left.object);
-          if (nm) nameMap = nm;
-        }
-      } else if (p.type === 'ConditionalExpression') {
-        const hm = extractConditionalMap(p, (v) => /^[0-9a-f]{6,16}$/i.test(v));
-        if (hm) {
-          hashMap = hm;
-        } else {
-          const nm = extractConditionalMap(p, (v) => /^[a-zA-Z0-9_.-]{1,80}$/.test(v));
-          if (nm) nameMap = nm;
-        }
-      }
-    }
-
-    if (!hashMap) return;
-    const hasDotBeforeHash = parts.some((p) => {
-      const s = getStaticString(p);
-      return s === '.' || (typeof s === 'string' && s.endsWith('.'));
-    });
-    const sep = hasDotBeforeHash ? '.' : '';
-    for (const [chunkId, hash] of hashMap.entries()) {
-      const resolvedName = nameMap?.get(chunkId) || chunkId;
-      const urlPath = `${prefix}${resolvedName}${sep}${hash}${suffix}`;
-      if (urlPath.length < 200) discovered.add(urlPath);
-    }
-  }
-
-  walkAst(program, (node) => {
-    if (node.type === 'BinaryExpression' && node.operator === '+') {
-      inspectChunkParts(flattenAdd(node));
-    } else if (node.type === 'TemplateLiteral' && node.expressions?.length > 0) {
-      inspectChunkParts(flattenTemplate(node));
-    } else if (node.type === 'ConditionalExpression') {
-      // Direct full-path ternary emitted by Webpack 5 / Rsbuild for 1-2 async chunks:
-      // e === 483 ? "static/js/async/483.a1b2c3d4.js" : ...
-      const fullMap = extractConditionalMap(
-        node,
-        (v) => /^(?:\.?\/)?(?:static\/js|js|chunks|assets)\/(?:async\/)?[a-zA-Z0-9_.-]+\.(?:async\.)?js$/i.test(v)
-      );
-      if (fullMap) {
-        for (const urlPath of fullMap.values()) {
-          if (urlPath.length < 200) discovered.add(urlPath);
-        }
-      }
-    }
-  });
-
-  return [...discovered];
 }
 
 function parseGraphqlString(str) {
@@ -395,48 +162,11 @@ function tsTypeToSimple(node) {
   }
 }
 
-function walkAst(node, visit, context = { fnName: '' }) {
-  if (!node || typeof node !== 'object') return;
-  if (Array.isArray(node)) {
-    for (const item of node) walkAst(item, visit, context);
-    return;
-  }
-  if (!node.type) return;
-
-  let nextContext = context;
-  if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportDefaultDeclaration') {
-    nextContext = { ...context, exportNode: node };
-  } else if (node.type === 'FunctionDeclaration' && node.id?.name) {
-    nextContext = { ...context, fnName: node.id.name, fnNode: node };
-  } else if (
-    node.type === 'VariableDeclarator' &&
-    node.id?.type === 'Identifier' &&
-    (node.init?.type === 'ArrowFunctionExpression' || node.init?.type === 'FunctionExpression')
-  ) {
-    nextContext = { ...context, fnName: node.id.name, fnNode: node.init, declNode: node };
-  } else if (node.type === 'MethodDefinition' && node.key) {
-    const keyName = getPropertyKeyName(node.key);
-    if (keyName) nextContext = { ...context, fnName: keyName, fnNode: node.value, declNode: node };
-  } else if (
-    node.type === 'Property' &&
-    (node.value?.type === 'ArrowFunctionExpression' || node.value?.type === 'FunctionExpression')
-  ) {
-    const keyName = getPropertyKeyName(node.key);
-    if (keyName) nextContext = { ...context, fnName: keyName, fnNode: node.value, declNode: node };
-  }
-
-  visit(node, nextContext);
-
-  for (const [k, v] of Object.entries(node)) {
-    if (k === 'start' || k === 'end' || k === 'loc' || k === 'span') continue;
-    if (v && typeof v === 'object') walkAst(v, visit, nextContext);
-  }
-}
-
 function emptyExtractionResult() {
   return {
     capabilities: [],
     unresolved: [],
+    permissionGates: [],
     chunkImports: [],
     routes: [],
     baseUrls: [],
@@ -504,6 +234,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       const sub = extractFromCode(scripts[i].code, `${filename}.script${i}${scripts[i].ext}`, options);
       merged.capabilities.push(...sub.capabilities);
       merged.unresolved.push(...sub.unresolved);
+      merged.permissionGates.push(...(sub.permissionGates || []));
       merged.chunkImports.push(...sub.chunkImports);
       merged.routes.push(...sub.routes);
       merged.baseUrls.push(...sub.baseUrls);
@@ -549,6 +280,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
   const capabilities = [];
   const unresolved = [];
+  const permissionGates = [];
+  const lineOffsets = buildLineOffsets(code);
+  const objectConstNodes = new Map(); // name -> ObjectExpression AST node (for permission constant table spans)
 
   function addPrefixHint(hint) {
     if (!hint?.prefix) return;
@@ -653,13 +387,16 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     if (!str || typeof str !== 'string') return false;
     const s = str.trim();
     if (s.length < 4 || s.length > 260) return false;
-    const m = s.match(/^\/?:[a-zA-Z_][a-zA-Z0-9_]*(\/[a-zA-Z0-9_.:/-]+(?:\?.*)?)$/);
+    const m = s.match(/^(\/?[a-zA-Z0-9_.-]*:[a-zA-Z_][a-zA-Z0-9_]*[a-zA-Z0-9_.-]*)(\/[a-zA-Z0-9_.:/-]+(?:\?.*)?)$/);
     if (!m) return false;
-    const tail = m[1];
+    const prefixPart = m[1];
+    const tail = m[2];
     if (!looksLikeApiUrl(tail)) return false;
-    // Avoid non-HTTP zip/map .get(dir + '/Workbook') false positives: require multi-segment tail or explicit query/api prefix
+    // Avoid non-HTTP zip/map .get(dir + '/Workbook') false positives:
+    // accept multi-segment tails, query-bearing tails, known API prefixes, OR explicit *-proxy / *-gateway / *-api dynamic prefixes (e.g. `/${systemKey}-proxy/acf-ql`).
     const tailSegs = tail.split('?')[0].split('/').filter(Boolean);
-    return tailSegs.length >= 2 || tail.includes('?') || KNOWN_API_PREFIX_RE.test(tail);
+    const hasApiProxyPrefix = /-(?:proxy|api|gateway|service|rpc)$/i.test(prefixPart);
+    return tailSegs.length >= 2 || tail.includes('?') || KNOWN_API_PREFIX_RE.test(tail) || (hasApiProxyPrefix && tailSegs.length >= 1);
   }
 
   function extractObjectFields(objNode, localObjects = null, fnSchemas = null, depth = 0) {
@@ -748,14 +485,21 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         clientCreateNodes.push({ name, init });
       } else if (init?.type === 'ObjectExpression') {
         const map = new Map();
+        const nodeMap = new Map();
         for (const prop of init.properties || []) {
           if (prop.type !== 'Property') continue;
           const k = getPropertyKeyName(prop.key);
           if (!k) continue;
           const sval = getStaticString(prop.value);
-          if (sval !== null) map.set(k, sval);
+          if (sval !== null) {
+            map.set(k, sval);
+            nodeMap.set(k, prop);
+          }
         }
-        if (map.size > 0) objectConsts.set(name, map);
+        if (map.size > 0) {
+          objectConsts.set(name, map);
+          objectConstNodes.set(name, nodeMap);
+        }
       }
     }
 
@@ -812,20 +556,27 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       ) {
         const objName = node.left.object.name;
         if (!objectConsts.has(objName)) objectConsts.set(objName, new Map());
+        if (!objectConstNodes.has(objName)) objectConstNodes.set(objName, new Map());
         objectConsts.get(objName).set(propName, node.right.value);
+        objectConstNodes.get(objName).set(propName, node);
       }
     }
 
     // TypeScript Enum declaration (in --repo mode)
     if (node.type === 'TSEnumDeclaration' && node.id?.name) {
       const map = new Map();
+      const nodeMap = new Map();
       for (const member of node.members || []) {
         const k = getPropertyKeyName(member.id);
         if (k && member.initializer?.type === 'Literal' && typeof member.initializer.value === 'string') {
           map.set(k, member.initializer.value);
+          nodeMap.set(k, member);
         }
       }
-      if (map.size > 0) objectConsts.set(node.id.name, map);
+      if (map.size > 0) {
+        objectConsts.set(node.id.name, map);
+        objectConstNodes.set(node.id.name, nodeMap);
+      }
     }
 
     // TypeScript Interface declarations (for rich --repo schema inference)
@@ -1087,6 +838,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     });
 
+    /** @type {any} */
     let detected = null;
     walkAst(fnNode.body, (inner) => {
       if (detected || inner.type !== 'CallExpression') return;
@@ -1539,6 +1291,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     method,
     methodExplicit,
     urlEval,
+    exprNode = null,
     explicitBase = null, // { prefix, dynamic } | null
     urlKey = null,
     extractionKind = 'direct-call',
@@ -1555,6 +1308,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   }) {
     if (!urlEval || !urlEval.value) return false;
     const rawUrl = urlEval.value.trim();
+    const span = spanFromNode(exprNode, lineOffsets);
+    const expr = snippetFromNode(code, exprNode);
 
     // Case 1: Dynamic prefix from wrapper/client (e.g. `/${proxy}/api/v1` + `/resource-ql?name=i18n_:locale`)
     if (explicitBase?.dynamic) {
@@ -1568,6 +1323,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         prefixTemplate: explicitBase.prefix,
         origin: explicitBase.origin || undefined,
         unresolvedPrefix: true,
+        expr: expr || `${explicitBase.prefix} + ${rawUrl}`,
+        chunk: filename,
+        span,
         reason: `Dynamic prefix "${explicitBase.prefix}" from request wrapper could not be statically resolved`,
         symbolName,
         description,
@@ -1583,11 +1341,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       return true;
     }
 
-    // Case 2: Direct dynamic leading prefix in URL expression (e.g. `${proxy}/api/v1/resource-ql` or `/${proxy}/api/v1/resource-ql`)
+    // Case 2: Direct dynamic leading prefix in URL expression (e.g. `${systemKey}-proxy/api/v1/acf-ql` or `/${proxy}/api/v1/resource-ql`)
     if (urlEval.leadingDynamic) {
       if (!looksLikeDynamicApiUrl(rawUrl)) return false;
-      const m = rawUrl.match(/^(\/?:[a-zA-Z_][a-zA-Z0-9_]*)(\/.*)$/);
-      const prefixSeg = m ? m[1] : '';
+      // Preserve suffix modifiers attached to the dynamic prefix segment (e.g. `/:systemKey-proxy` instead of dropping `-proxy`!)
+      const m = rawUrl.match(/^(\/?[a-zA-Z0-9_.-]*:[a-zA-Z_][a-zA-Z0-9_]*[a-zA-Z0-9_.-]*)(\/.*)$/);
+      const prefixSeg = m ? (m[1].startsWith('/') ? m[1] : `/${m[1]}`) : '';
       const staticTail = m ? m[2] : rawUrl;
       unresolved.push({
         method,
@@ -1596,7 +1355,10 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         pathTemplate: rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`,
         prefixTemplate: prefixSeg,
         unresolvedPrefix: true,
-        reason: `Dynamic leading prefix "${prefixSeg}" could not be statically resolved`,
+        expr: expr || rawUrl,
+        chunk: filename,
+        span,
+        reason: `Dynamic leading prefix "${prefixSeg || rawUrl}" could not be statically resolved`,
         symbolName,
         description,
         queryParams,
@@ -1649,7 +1411,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       extractionKind,
       urlKey,
       schemaSources,
-      sourceFile: filename
+      sourceFile: filename,
+      span
     });
     return true;
   }
@@ -1761,6 +1524,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         method: methodStr,
         methodExplicit,
         urlEval,
+        exprNode: urlNode,
         explicitBase,
         urlKey,
         extractionKind,
@@ -1814,6 +1578,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             method: methodStr,
             methodExplicit,
             urlEval,
+            exprNode: args[0],
             explicitBase: null,
             extractionKind: 'direct-call',
             symbolName: ctx.fnName || '',
@@ -1901,6 +1666,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
               method: methodStr,
               methodExplicit,
               urlEval,
+              exprNode: args[0],
               explicitBase: calleeWrapperPrefix,
               extractionKind: 'direct-call',
               symbolName: ctx.fnName || '',
@@ -1964,6 +1730,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             method: methodStr,
             methodExplicit: Boolean(calleeWrapperPrefix.defaultMethod),
             urlEval,
+            exprNode: args[0],
             explicitBase: calleeWrapperPrefix,
             extractionKind: 'wrapper-call',
             symbolName: ctx.fnName || '',
@@ -2072,6 +1839,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       method: methodStr,
       methodExplicit,
       urlEval,
+      exprNode: urlNode,
       explicitBase,
       urlKey,
       extractionKind: 'object-literal',
@@ -2121,9 +1889,15 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     }
   }
 
+  const gateSource = options.gateSource || (evidenceTag === 'repo' ? 'repo' : 'static');
+  permissionGates.push(
+    ...extractPermissionGates({ program, code, filename, gateSource, lineOffsets, stringConsts, objectConsts, objectConstNodes })
+  );
+
   return {
     capabilities,
     unresolved,
+    permissionGates,
     chunkImports: [...chunkImports],
     routes: [...routes],
     baseUrls: [...baseUrls],

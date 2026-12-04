@@ -1,7 +1,4 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import http from 'node:http';
-import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -9,6 +6,22 @@ import { spawn } from 'node:child_process';
 import { extractPrincipalFromPayload, mergePrincipals } from '../runtime/capability-graph.mjs';
 import { extractFromCode } from '../extract/ast-extractor.mjs';
 import { isVendorFilename } from '../extract/bundle-loader.mjs';
+import { connectWebSocket } from './ws-client.mjs';
+import {
+  classifyEnvelopeResponseStatus,
+  sanitizeExampleValue,
+  parseRuntimePostBody,
+  summarizeSampleResponse,
+  extractLowcodeDataSourceCandidates
+} from './lowcode.mjs';
+export { connectRawWebSocket, CdpConnection } from './ws-client.mjs';
+export {
+  classifyEnvelopeResponseStatus,
+  sanitizeExampleValue,
+  parseRuntimePostBody,
+  summarizeSampleResponse,
+  extractLowcodeDataSourceCandidates
+} from './lowcode.mjs';
 
 export async function discoverBrowserExecutable() {
   const candidates = [
@@ -66,570 +79,100 @@ export async function discoverBrowserExecutable() {
   return null;
 }
 
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const TARGET_AUTO_ATTACH_FILTER = [
+const BROWSER_AUTO_ATTACH_FILTER = [
   { type: 'page', exclude: false },
+  { exclude: true }
+];
+const PAGE_AUTO_ATTACH_FILTER = [
   { type: 'iframe', exclude: false },
   { exclude: true }
 ];
 
-function encodeClientWsFrame(opcode, payloadBuf = Buffer.alloc(0)) {
-  const len = payloadBuf.length;
-  let header;
-  if (len < 126) {
-    header = Buffer.allocUnsafe(2);
-    header[0] = 0x80 | (opcode & 0x0f);
-    header[1] = 0x80 | len;
-  } else if (len <= 0xffff) {
-    header = Buffer.allocUnsafe(4);
-    header[0] = 0x80 | (opcode & 0x0f);
-    header[1] = 0x80 | 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.allocUnsafe(10);
-    header[0] = 0x80 | (opcode & 0x0f);
-    header[1] = 0x80 | 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  const mask = crypto.randomBytes(4);
-  const masked = Buffer.allocUnsafe(len);
-  for (let i = 0; i < len; i++) {
-    masked[i] = payloadBuf[i] ^ mask[i & 3];
-  }
-  return Buffer.concat([header, mask, masked]);
-}
-
-function peekWsFrameLength(chunks, totalLen) {
-  if (totalLen < 2) return null;
-  const headLen = Math.min(14, totalLen);
-  const hdr = Buffer.allocUnsafe(headLen);
-  let copied = 0;
-  for (let i = 0; i < chunks.length && copied < headLen; i++) {
-    const c = chunks[i];
-    const take = Math.min(c.length, headLen - copied);
-    c.copy(hdr, copied, 0, take);
-    copied += take;
-  }
-  const masked = (hdr[1] & 0x80) !== 0;
-  let len = hdr[1] & 0x7f;
-  let offset = 2;
-  if (len === 126) {
-    if (totalLen < 4) return null;
-    len = hdr.readUInt16BE(2);
-    offset = 4;
-  } else if (len === 127) {
-    if (totalLen < 10) return null;
-    const bigLen = hdr.readBigUInt64BE(2);
-    if (bigLen > BigInt(Number.MAX_SAFE_INTEGER)) {
-      return { overflow: true, headerLen: 10, payloadLen: Number.MAX_SAFE_INTEGER, frameLen: Number.MAX_SAFE_INTEGER };
-    }
-    len = Number(bigLen);
-    offset = 10;
-  }
-  const headerLen = offset + (masked ? 4 : 0);
-  return { overflow: false, headerLen, payloadLen: len, frameLen: headerLen + len };
-}
-
-/**
- * Lightweight zero-dependency RFC 6455 WebSocket client for local Chrome CDP.
- * Deliberately omits `permessage-deflate` so Node 24/25/26 Undici's 4MB decompression
- * cap (CVE-2026-1526) can never drop large CDP frames with code 1006.
- */
-export function connectRawWebSocket(wsUrl, { timeoutMs = 8000, maxMessageBytes = 64 * 1024 * 1024 } = {}) {
-  return new Promise((resolve, reject) => {
-    let parsed;
-    try {
-      parsed = new URL(wsUrl);
-    } catch (err) {
-      reject(new Error(`Invalid CDP WebSocket URL "${wsUrl}": ${err.message}`));
-      return;
-    }
-
-    const isTls = parsed.protocol === 'wss:';
-    const transport = isTls ? https : http;
-    const key = crypto.randomBytes(16).toString('base64');
-    const expectedAccept = crypto.createHash('sha1').update(`${key}${WS_GUID}`).digest('base64');
-
-    let settled = false;
-    const failConnect = (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err instanceof Error ? err : new Error(String(err)));
-    };
-
-    const req = transport.request({
-      hostname: parsed.hostname,
-      port: parsed.port || (isTls ? 443 : 80),
-      path: `${parsed.pathname || '/'}${parsed.search || ''}`,
-      method: 'GET',
-      headers: {
-        Connection: 'Upgrade',
-        Upgrade: 'websocket',
-        'Sec-WebSocket-Key': key,
-        'Sec-WebSocket-Version': '13'
-      }
-    });
-
-    const timer = setTimeout(() => {
-      try {
-        req.destroy();
-      } catch {
-        // ignore
-      }
-      failConnect(new Error(`Timed out connecting to CDP WebSocket (${timeoutMs}ms): ${wsUrl}`));
-    }, timeoutMs);
-
-    req.on('error', (err) => {
-      failConnect(new Error(`CDP WS connect error: ${err.message || err}`));
-    });
-
-    req.on('response', (res) => {
-      res.resume();
-      failConnect(new Error(`CDP WS upgrade rejected with HTTP ${res.statusCode}`));
-    });
-
-    req.on('upgrade', (res, socket, head) => {
-      if (settled) {
-        socket.destroy();
-        return;
-      }
-      const accept = String(res.headers['sec-websocket-accept'] || '').trim();
-      if (accept !== expectedAccept) {
-        socket.destroy();
-        failConnect(new Error('CDP WS handshake failed: invalid Sec-WebSocket-Accept'));
-        return;
-      }
-
-      settled = true;
-      clearTimeout(timer);
-      socket.setNoDelay(true);
-
-      const listeners = { message: [], close: [], error: [] };
-      let readyState = 1; // OPEN
-      let didEmitClose = false;
-      let closeSent = false;
-      let chunks = [];
-      let totalLen = 0;
-      let fragOpcode = 0;
-      let fragBuffers = [];
-      let fragBytes = 0;
-
-      const emit = (type, event) => {
-        const list = listeners[type];
-        if (!list || list.length === 0) return;
-        for (const fn of [...list]) {
-          try {
-            fn(event);
-          } catch {
-            // keep socket loop resilient
-          }
-        }
-      };
-
-      const emitCloseOnce = (code, reason = '') => {
-        if (didEmitClose) return;
-        didEmitClose = true;
-        readyState = 3; // CLOSED
-        emit('close', { code, reason });
-      };
-
-      const sendControl = (opcode, payload = Buffer.alloc(0)) => {
-        if (socket.destroyed || !socket.writable) return;
-        try {
-          socket.write(encodeClientWsFrame(opcode, payload));
-        } catch {
-          // ignore write errors during teardown
-        }
-      };
-
-      const abortProtocol = (code, reason) => {
-        if (!closeSent) {
-          closeSent = true;
-          const reasonBuf = Buffer.from(reason, 'utf8');
-          const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
-          payload.writeUInt16BE(code, 0);
-          reasonBuf.copy(payload, 2);
-          sendControl(0x8, payload);
-        }
-        readyState = 2;
-        socket.destroy();
-        emitCloseOnce(code, reason);
-      };
-
-      const processBuffer = () => {
-        const peek = peekWsFrameLength(chunks, totalLen);
-        if (!peek) return;
-        if (peek.overflow || peek.payloadLen > maxMessageBytes) {
-          abortProtocol(1009, `CDP WebSocket frame exceeded ${maxMessageBytes} bytes`);
-          return;
-        }
-        if (totalLen < peek.frameLen) return;
-
-        const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalLen);
-        let offset = 0;
-
-        while (buf.length - offset >= 2) {
-          const b0 = buf[offset];
-          const b1 = buf[offset + 1];
-          const fin = (b0 & 0x80) !== 0;
-          const rsv = b0 & 0x70;
-          const opcode = b0 & 0x0f;
-          const masked = (b1 & 0x80) !== 0;
-          let len = b1 & 0x7f;
-          let pos = offset + 2;
-
-          if (rsv !== 0) {
-            abortProtocol(1002, 'Unexpected compressed/RSV frame on uncompressed CDP socket');
-            return;
-          }
-
-          if (len === 126) {
-            if (buf.length - pos < 2) break;
-            len = buf.readUInt16BE(pos);
-            pos += 2;
-          } else if (len === 127) {
-            if (buf.length - pos < 8) break;
-            const bigLen = buf.readBigUInt64BE(pos);
-            if (bigLen > BigInt(maxMessageBytes)) {
-              abortProtocol(1009, `CDP WebSocket frame exceeded ${maxMessageBytes} bytes`);
-              return;
-            }
-            len = Number(bigLen);
-            pos += 8;
-          }
-
-          const maskLen = masked ? 4 : 0;
-          if (buf.length - pos < maskLen + len) break;
-
-          let payload;
-          if (masked) {
-            const maskKey = buf.subarray(pos, pos + 4);
-            pos += 4;
-            payload = Buffer.allocUnsafe(len);
-            for (let i = 0; i < len; i++) {
-              payload[i] = buf[pos + i] ^ maskKey[i & 3];
-            }
-          } else {
-            payload = buf.subarray(pos, pos + len);
-          }
-          offset = pos + len;
-
-          if (opcode === 0x9) {
-            // Ping -> Pong
-            sendControl(0xa, payload);
-            continue;
-          }
-          if (opcode === 0xa) {
-            // Pong
-            continue;
-          }
-          if (opcode === 0x8) {
-            // Close frame
-            const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
-            const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
-            if (!closeSent) {
-              closeSent = true;
-              const ack = Buffer.allocUnsafe(2);
-              ack.writeUInt16BE(code >= 1000 && code < 5000 ? code : 1000, 0);
-              sendControl(0x8, ack);
-            }
-            readyState = 2;
-            socket.end();
-            emitCloseOnce(code, reason);
-            chunks = [];
-            totalLen = 0;
-            return;
-          }
-
-          if (opcode === 0x1 || opcode === 0x2) {
-            if (fin) {
-              emit('message', { data: opcode === 0x1 ? payload.toString('utf8') : Buffer.from(payload) });
-            } else {
-              fragOpcode = opcode;
-              fragBuffers = [Buffer.from(payload)];
-              fragBytes = payload.length;
-              if (fragBytes > maxMessageBytes) {
-                abortProtocol(1009, `CDP fragmented message exceeded ${maxMessageBytes} bytes`);
-                return;
-              }
-            }
-            continue;
-          }
-
-          if (opcode === 0x0 && fragOpcode) {
-            fragBytes += payload.length;
-            if (fragBytes > maxMessageBytes) {
-              abortProtocol(1009, `CDP fragmented message exceeded ${maxMessageBytes} bytes`);
-              return;
-            }
-            fragBuffers.push(Buffer.from(payload));
-            if (fin) {
-              const full = Buffer.concat(fragBuffers, fragBytes);
-              const op = fragOpcode;
-              fragOpcode = 0;
-              fragBuffers = [];
-              fragBytes = 0;
-              emit('message', { data: op === 0x1 ? full.toString('utf8') : full });
-            }
-          }
-        }
-
-        if (offset === 0) {
-          chunks = [buf];
-          totalLen = buf.length;
-        } else if (offset < buf.length) {
-          const rest = buf.subarray(offset);
-          chunks = [rest];
-          totalLen = rest.length;
-        } else {
-          chunks = [];
-          totalLen = 0;
-        }
-      };
-
-      socket.on('data', (chunk) => {
-        if (readyState >= 3 || !chunk?.length) return;
-        chunks.push(chunk);
-        totalLen += chunk.length;
-        processBuffer();
-      });
-
-      socket.on('error', (err) => {
-        emit('error', { message: err?.message || String(err), error: err });
-        emitCloseOnce(1006, err?.message || '');
-      });
-
-      socket.on('close', () => {
-        emitCloseOnce(1006, '');
-      });
-
-      const wsClient = {
-        get readyState() {
-          return readyState;
-        },
-        addEventListener(type, fn, opts) {
-          if (!listeners[type]) return;
-          if (opts?.once) {
-            const wrapped = (ev) => {
-              const idx = listeners[type].indexOf(wrapped);
-              if (idx !== -1) listeners[type].splice(idx, 1);
-              fn(ev);
-            };
-            listeners[type].push(wrapped);
-          } else {
-            listeners[type].push(fn);
-          }
-        },
-        send(data) {
-          if (readyState !== 1 || socket.destroyed || !socket.writable) {
-            throw new Error(`CDP WebSocket is not open (readyState=${readyState})`);
-          }
-          const payload = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
-          socket.write(encodeClientWsFrame(0x1, payload));
-        },
-        close(code = 1000, reason = '') {
-          if (readyState >= 2) return;
-          readyState = 2;
-          if (!closeSent) {
-            closeSent = true;
-            const reasonBuf = Buffer.from(String(reason || ''), 'utf8');
-            const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
-            payload.writeUInt16BE(code, 0);
-            reasonBuf.copy(payload, 2);
-            sendControl(0x8, payload);
-          }
-          try {
-            socket.end();
-          } catch {
-            // ignore
-          }
-          emitCloseOnce(code, reason);
-        }
-      };
-
-      if (head && head.length > 0) {
-        chunks.push(head);
-        totalLen += head.length;
-        queueMicrotask(() => processBuffer());
-      }
-
-      resolve(wsClient);
-    });
-
-    req.end();
-  });
-}
-
-export class CdpConnection {
-  constructor(ws) {
-    this.ws = ws;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.listeners = new Map();
-    this.closeListeners = [];
-    this.closed = false;
-    this.intentionalClose = false;
-    this.closeInfo = null;
-    this.lastError = '';
-
-    ws.addEventListener('message', (event) => {
-      let msg;
-      try {
-        msg = JSON.parse(String(event.data));
-      } catch {
-        return;
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-        else resolve(msg.result);
-      } else if (msg.method) {
-        const list = this.listeners.get(msg.method);
-        if (list) {
-          for (const fn of list) fn(msg.params, msg.sessionId);
-        }
-      }
-    });
-
-    ws.addEventListener('error', (err) => {
-      this.lastError = String(err?.message || err?.error?.message || 'WebSocket error');
-    });
-
-    ws.addEventListener('close', (ev) => {
-      const code = Number(ev?.code ?? 1006);
-      const reason = String(ev?.reason || this.lastError || '');
-      this._handleClosed(code, reason);
-    });
-  }
-
-  _handleClosed(code = 1006, reason = '') {
-    if (this.closed) return;
-    this.closed = true;
-    this.closeInfo = {
-      code,
-      reason,
-      intentional: this.intentionalClose
-    };
-    const err = new Error(
-      `CDP WebSocket closed (code=${code}${reason ? `, reason=${reason}` : ''})`
-    );
-    for (const { reject } of this.pending.values()) {
-      reject(err);
-    }
-    this.pending.clear();
-    for (const fn of [...this.closeListeners]) {
-      try {
-        fn(this.closeInfo);
-      } catch {
-        // ignore listener failure
-      }
-    }
-  }
-
-  send(method, params = {}, sessionId = undefined) {
-    if (this.closed || this.ws.readyState !== 1) {
-      const code = this.closeInfo?.code ?? 1006;
-      const reason = this.closeInfo?.reason || this.lastError || '';
-      return Promise.reject(
-        new Error(`CDP WebSocket closed before sending ${method} (code=${code}${reason ? `, reason=${reason}` : ''})`)
-      );
-    }
-    const id = this.nextId++;
-    const payload = { id, method, params };
-    if (sessionId) payload.sessionId = sessionId;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      try {
-        this.ws.send(JSON.stringify(payload));
-      } catch (err) {
-        this.pending.delete(id);
-        this._handleClosed(1006, err?.message || String(err));
-        reject(err);
-      }
-    });
-  }
-
-  on(method, fn) {
-    if (!this.listeners.has(method)) this.listeners.set(method, []);
-    this.listeners.get(method).push(fn);
-  }
-
-  onClose(fn) {
-    this.closeListeners.push(fn);
-    if (this.closed) {
-      try {
-        fn(this.closeInfo);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  close() {
-    this.intentionalClose = true;
-    this._handleClosed(1000, 'client-close');
-    try {
-      this.ws.close(1000, 'client-close');
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function connectWebSocket(wsUrl) {
-  const ws = await connectRawWebSocket(wsUrl);
-  return new CdpConnection(ws);
-}
-
-async function sendAutoAttach(cdp, sessionId = undefined) {
+async function sendAutoAttach(cdp, sessionId = undefined, { scope = sessionId ? 'page' : 'browser', waitForDebuggerOnStart = false } = {}) {
+  const filter = scope === 'browser' ? BROWSER_AUTO_ATTACH_FILTER : PAGE_AUTO_ATTACH_FILTER;
   try {
     await cdp.send(
       'Target.setAutoAttach',
       {
         autoAttach: true,
-        waitForDebuggerOnStart: true,
+        waitForDebuggerOnStart: Boolean(waitForDebuggerOnStart),
         flatten: true,
-        filter: TARGET_AUTO_ATTACH_FILTER
+        filter
       },
-      sessionId
+      sessionId,
+      { timeoutMs: 3000 }
     );
   } catch {
+    // Older Chrome fallback: NEVER fall back to unfiltered waitForDebuggerOnStart: true (freezes workers & about:srcdoc sandboxes)
     await cdp
-      .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId)
+      .send(
+        'Target.setAutoAttach',
+        { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+        sessionId,
+        { timeoutMs: 3000 }
+      )
       .catch(() => {});
   }
 }
 
-async function initChildTargetSession(cdp, childSid, waitingForDebugger = false, targetType = 'iframe') {
+function isSandboxBlankUrl(urlStr = '') {
+  const u = String(urlStr || '').trim().toLowerCase();
+  return u === 'about:srcdoc' || u === 'about:blank' || u.startsWith('about:srcdoc');
+}
+
+async function initChildTargetSession(
+  cdp,
+  childSid,
+  waitingForDebugger = false,
+  targetType = 'iframe',
+  targetUrl = '',
+  { waitForDebuggerOnStart = false } = {}
+) {
   try {
     if (targetType === 'page' || targetType === 'iframe') {
-      await cdp.send('Network.enable', {}, childSid).catch(() => {});
-      await sendAutoAttach(cdp, childSid);
+      await cdp.send('Network.enable', {}, childSid, { timeoutMs: 2000 }).catch(() => {});
+      // Never recursively auto-attach inside about:srcdoc / about:blank sandboxes
+      if (targetType === 'page' || (targetType === 'iframe' && !isSandboxBlankUrl(targetUrl))) {
+        await sendAutoAttach(cdp, childSid, { scope: 'page', waitForDebuggerOnStart });
+      }
     }
   } finally {
     if (waitingForDebugger) {
-      await cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid).catch(() => {});
+      await cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid, { timeoutMs: 1500 }).catch(() => {});
     }
   }
 }
 
-function wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds) {
+function wireTargetLifecycle(
+  cdp,
+  attachedSessions,
+  attachedTargetIds,
+  attachingTargetIds = new Set(),
+  { waitForDebuggerOnStart = false } = {}
+) {
   cdp.on('Target.attachedToTarget', (params) => {
     const childSid = params?.sessionId;
     if (!childSid) return;
     const targetId = String(params?.targetInfo?.targetId || '');
     const targetType = String(params?.targetInfo?.type || 'iframe');
+    const targetUrl = String(params?.targetInfo?.url || '');
     const waiting = Boolean(params?.waitingForDebugger);
+
+    // Our own explicit Target.attachToTarget emits Target.attachedToTarget synchronously before resolving — do not double-init or detach it
+    if (targetId && attachingTargetIds.has(targetId) && !attachedTargetIds.has(targetId)) {
+      if (waiting) {
+        cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid, { timeoutMs: 1500 }).catch(() => {});
+      }
+      return;
+    }
 
     // Avoid duplicate sessions on the same target (e.g. explicit attachToTarget + browser-level setAutoAttach)
     if (targetId && attachedTargetIds.has(targetId) && attachedTargetIds.get(targetId) !== childSid) {
       (async () => {
         if (waiting) {
-          await cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid).catch(() => {});
+          await cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid, { timeoutMs: 1500 }).catch(() => {});
         }
-        await cdp.send('Target.detachFromTarget', { sessionId: childSid }).catch(() => {});
+        await cdp.send('Target.detachFromTarget', { sessionId: childSid }, undefined, { timeoutMs: 1500 }).catch(() => {});
       })();
       return;
     }
@@ -637,21 +180,29 @@ function wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds) {
     if (targetType !== 'page' && targetType !== 'iframe') {
       (async () => {
         if (waiting) {
-          await cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid).catch(() => {});
+          await cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid, { timeoutMs: 1500 }).catch(() => {});
         }
-        await cdp.send('Target.detachFromTarget', { sessionId: childSid }).catch(() => {});
+        await cdp.send('Target.detachFromTarget', { sessionId: childSid }, undefined, { timeoutMs: 1500 }).catch(() => {});
       })();
       return;
     }
 
+    // Resume immediately when non-pausing mode is active so Chrome can never freeze a child frame
+    if (waiting && !waitForDebuggerOnStart) {
+      cdp.send('Runtime.runIfWaitingForDebugger', {}, childSid, { timeoutMs: 1500 }).catch(() => {});
+    }
+
     attachedSessions.add(childSid);
     if (targetId) attachedTargetIds.set(targetId, childSid);
-    initChildTargetSession(cdp, childSid, waiting, targetType).catch(() => {});
+    initChildTargetSession(cdp, childSid, waiting && waitForDebuggerOnStart, targetType, targetUrl, {
+      waitForDebuggerOnStart
+    }).catch(() => {});
   });
 
   cdp.on('Target.detachedFromTarget', (params) => {
     const sid = params?.sessionId;
     if (!sid) return;
+    cdp.rejectPendingForSession(sid, 'target-detached');
     attachedSessions.delete(sid);
     for (const [tid, mappedSid] of attachedTargetIds.entries()) {
       if (mappedSid === sid) attachedTargetIds.delete(tid);
@@ -661,12 +212,17 @@ function wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds) {
 
 /**
  * Attach to an already-running Chrome instance launched with --remote-debugging-port=<port>.
- * Prefers browser-level WebSocket so ALL open portal tabs, newly opened tabs, and nested
- * micro-frontend iframes are captured with zero Network.enable race window.
- * Supports `forcePageLevel: true` as automatic fallback if browser-level WS disconnects.
+ * Uses non-pausing Network-only attach (no waitForDebuggerOnStart freeze, no unnecessary Page/Runtime domain flood)
+ * so business pages with about:srcdoc sandboxes and micro-frontend iframes never stall.
+ * Supports `forcePageLevel: true` as automatic fallback if browser-level WS disconnects or stalls.
  * Never closes or kills the user's browser on close().
  */
-export async function attachCdpBrowser({ port = 9222, targetUrlMatch = '', forcePageLevel = false } = {}) {
+export async function attachCdpBrowser({
+  port = 9222,
+  targetUrlMatch = '',
+  forcePageLevel = false,
+  waitForDebuggerOnStart = false
+} = {}) {
   const [listRes, verRes] = await Promise.all([
     fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(4000) }),
     forcePageLevel
@@ -703,36 +259,52 @@ export async function attachCdpBrowser({ port = 9222, targetUrlMatch = '', force
     const cdp = await connectWebSocket(browserWsUrl);
     const attachedSessions = new Set();
     const attachedTargetIds = new Map();
-    wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds);
+    const attachingTargetIds = new Set();
+    wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, attachingTargetIds, { waitForDebuggerOnStart });
 
-    // Attach primary page target first
-    const { sessionId: primarySid } = await cdp.send('Target.attachToTarget', {
-      targetId: chosen.id,
-      flatten: true
-    });
-    attachedSessions.add(primarySid);
-    attachedTargetIds.set(chosen.id, primarySid);
-    await cdp.send('Page.enable', {}, primarySid).catch(() => {});
-    await cdp.send('Network.enable', {}, primarySid).catch(() => {});
-    await cdp.send('Runtime.enable', {}, primarySid).catch(() => {});
-    await sendAutoAttach(cdp, primarySid);
+    // Attach primary page target once (Network-only; Runtime.evaluate works without Runtime.enable)
+    attachingTargetIds.add(chosen.id);
+    let primarySid;
+    try {
+      const attached = await cdp.send('Target.attachToTarget', { targetId: chosen.id, flatten: true }, undefined, {
+        timeoutMs: 4000
+      });
+      primarySid = attached.sessionId;
+      attachedSessions.add(primarySid);
+      attachedTargetIds.set(chosen.id, primarySid);
+    } finally {
+      attachingTargetIds.delete(chosen.id);
+    }
+    await cdp.send('Network.enable', {}, primarySid, { timeoutMs: 3000 }).catch(() => {});
+    await sendAutoAttach(cdp, primarySid, { scope: 'page', waitForDebuggerOnStart });
 
-    // Also attach all other open page/iframe targets (captures sibling portal tabs & existing iframes!)
-    const siblingTargets = targets.filter((t) => t.id !== chosen.id && isDebuggableHttpTarget(t));
+    // Also attach other open page/iframe targets (skipping about:srcdoc sandboxes)
+    const siblingTargets = targets.filter(
+      (t) => t.id !== chosen.id && isDebuggableHttpTarget(t) && !isSandboxBlankUrl(t.url)
+    );
     await Promise.allSettled(
       siblingTargets.slice(0, 20).map(async (t) => {
-        if (attachedTargetIds.has(t.id)) return;
-        const attached = await cdp.send('Target.attachToTarget', { targetId: t.id, flatten: true });
-        if (attached?.sessionId) {
-          attachedSessions.add(attached.sessionId);
-          attachedTargetIds.set(t.id, attached.sessionId);
-          await initChildTargetSession(cdp, attached.sessionId, false, t.type || 'iframe');
+        if (attachedTargetIds.has(t.id) || attachingTargetIds.has(t.id)) return;
+        attachingTargetIds.add(t.id);
+        try {
+          const attached = await cdp.send('Target.attachToTarget', { targetId: t.id, flatten: true }, undefined, {
+            timeoutMs: 3000
+          });
+          if (attached?.sessionId) {
+            attachedSessions.add(attached.sessionId);
+            attachedTargetIds.set(t.id, attached.sessionId);
+            await initChildTargetSession(cdp, attached.sessionId, false, t.type || 'iframe', t.url || '', {
+              waitForDebuggerOnStart
+            });
+          }
+        } finally {
+          attachingTargetIds.delete(t.id);
         }
       })
     );
 
-    // Watch future tabs/iframes at browser level with filtered zero-race waitForDebuggerOnStart
-    await sendAutoAttach(cdp);
+    // Watch future tabs at browser level (pages only — iframes are already watched per page session)
+    await sendAutoAttach(cdp, undefined, { scope: 'browser', waitForDebuggerOnStart });
 
     return {
       cdp,
@@ -742,20 +314,21 @@ export async function attachCdpBrowser({ port = 9222, targetUrlMatch = '', force
       browserLevel: true,
       pageUrl: chosen.url,
       async navigate(url) {
-        await cdp.send('Page.navigate', { url }, primarySid);
+        await cdp.send('Page.navigate', { url }, primarySid, { timeoutMs: 5000 });
         await new Promise((r) => setTimeout(r, 800));
       },
-      async evaluate(expression) {
+      async evaluate(expression, { timeoutMs = 4000 } = {}) {
         const evalRes = await cdp.send(
           'Runtime.evaluate',
           { expression, awaitPromise: true, returnByValue: true },
-          primarySid
+          primarySid,
+          { timeoutMs }
         );
         if (evalRes.exceptionDetails) throw new Error(`Browser eval error: ${evalRes.exceptionDetails.text}`);
         return evalRes.result?.value;
       },
-      async getCookies(urls) {
-        const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, primarySid);
+      async getCookies(urls, { timeoutMs = 4000 } = {}) {
+        const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, primarySid, { timeoutMs });
         return cookies || [];
       },
       async close() {
@@ -764,15 +337,13 @@ export async function attachCdpBrowser({ port = 9222, targetUrlMatch = '', force
     };
   }
 
-  // Fallback: page-level WS (still enables zero-race child iframe auto-attach)
+  // Fallback: clean page-level WS (Network-only + non-pausing child iframe watch)
   const cdp = await connectWebSocket(chosen.webSocketDebuggerUrl);
   const attachedSessions = new Set();
   const attachedTargetIds = new Map([[chosen.id, 'root']]);
-  wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds);
-  await cdp.send('Page.enable');
-  await cdp.send('Network.enable');
-  await cdp.send('Runtime.enable');
-  await sendAutoAttach(cdp);
+  wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, new Set(), { waitForDebuggerOnStart: false });
+  await cdp.send('Network.enable', {}, undefined, { timeoutMs: 3000 });
+  await sendAutoAttach(cdp, undefined, { scope: 'page', waitForDebuggerOnStart: false });
 
   return {
     cdp,
@@ -782,16 +353,21 @@ export async function attachCdpBrowser({ port = 9222, targetUrlMatch = '', force
     browserLevel: false,
     pageUrl: chosen.url,
     async navigate(url) {
-      await cdp.send('Page.navigate', { url });
+      await cdp.send('Page.navigate', { url }, undefined, { timeoutMs: 5000 });
       await new Promise((r) => setTimeout(r, 800));
     },
-    async evaluate(expression) {
-      const evalRes = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    async evaluate(expression, { timeoutMs = 4000 } = {}) {
+      const evalRes = await cdp.send(
+        'Runtime.evaluate',
+        { expression, awaitPromise: true, returnByValue: true },
+        undefined,
+        { timeoutMs }
+      );
       if (evalRes.exceptionDetails) throw new Error(`Browser eval error: ${evalRes.exceptionDetails.text}`);
       return evalRes.result?.value;
     },
-    async getCookies(urls) {
-      const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {});
+    async getCookies(urls, { timeoutMs = 4000 } = {}) {
+      const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, undefined, { timeoutMs });
       return cookies || [];
     },
     async close() {
@@ -845,17 +421,28 @@ export async function launchCdpBrowser(options = {}) {
   });
 
   const cdp = await connectWebSocket(wsUrl);
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-  const attachedSessions = new Set([sessionId]);
-  const attachedTargetIds = new Map([[targetId, sessionId]]);
-  wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds);
+  const waitForDebuggerOnStart = Boolean(options.waitForDebuggerOnStart);
+  const attachedSessions = new Set();
+  const attachedTargetIds = new Map();
+  const attachingTargetIds = new Set();
+  wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, attachingTargetIds, { waitForDebuggerOnStart });
 
-  await cdp.send('Page.enable', {}, sessionId);
-  await cdp.send('Network.enable', {}, sessionId);
-  await cdp.send('Runtime.enable', {}, sessionId);
-  await sendAutoAttach(cdp, sessionId);
-  await sendAutoAttach(cdp);
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  attachingTargetIds.add(targetId);
+  let sessionId;
+  try {
+    const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    sessionId = attached.sessionId;
+    attachedSessions.add(sessionId);
+    attachedTargetIds.set(targetId, sessionId);
+  } finally {
+    attachingTargetIds.delete(targetId);
+  }
+
+  await cdp.send('Page.enable', {}, sessionId, { timeoutMs: 3000 });
+  await cdp.send('Network.enable', {}, sessionId, { timeoutMs: 3000 });
+  await sendAutoAttach(cdp, sessionId, { scope: 'page', waitForDebuggerOnStart });
+  await sendAutoAttach(cdp, undefined, { scope: 'browser', waitForDebuggerOnStart });
 
   return {
     cdp,
@@ -867,20 +454,36 @@ export async function launchCdpBrowser(options = {}) {
     attached: false,
     browserLevel: true,
     async navigate(url) {
+      let handler;
+      let timer;
       const loaded = new Promise((resolve) => {
-        const handler = (_, sid) => {
-          if (sid === sessionId) resolve();
+        handler = (_, sid) => {
+          if (sid === sessionId) {
+            cdp.off('Page.loadEventFired', handler);
+            if (timer) clearTimeout(timer);
+            resolve();
+          }
         };
         cdp.on('Page.loadEventFired', handler);
       });
-      await cdp.send('Page.navigate', { url }, sessionId);
-      await Promise.race([loaded, new Promise((r) => setTimeout(r, 8000))]);
+      await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: 5000 });
+      await Promise.race([
+        loaded,
+        new Promise((r) => {
+          timer = setTimeout(() => {
+            if (handler) cdp.off('Page.loadEventFired', handler);
+            r();
+          }, 8000);
+          if (typeof timer.unref === 'function') timer.unref();
+        })
+      ]);
     },
-    async evaluate(expression) {
+    async evaluate(expression, { timeoutMs = 4000 } = {}) {
       const res = await cdp.send(
         'Runtime.evaluate',
         { expression, awaitPromise: true, returnByValue: true },
-        sessionId
+        sessionId,
+        { timeoutMs }
       );
       if (res.exceptionDetails) {
         throw new Error(`Browser eval error: ${res.exceptionDetails.text}`);
@@ -897,12 +500,13 @@ export async function launchCdpBrowser(options = {}) {
             url: origin,
             path: c.path || '/'
           },
-          sessionId
+          sessionId,
+          { timeoutMs: 3000 }
         );
       }
     },
-    async getCookies(urls) {
-      const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, sessionId);
+    async getCookies(urls, { timeoutMs = 4000 } = {}) {
+      const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, sessionId, { timeoutMs });
       return cookies || [];
     },
     async close() {
@@ -1164,6 +768,7 @@ export async function executePageFetchViaCdp({
       }
       await browser.navigate(origin);
     }
+    /** @type {Record<string, any>} */
     const safeHeaders = { ...headers };
     delete safeHeaders.cookie; // browser sends its own HttpOnly cookies via credentials: 'include'
     const payload = JSON.stringify({ url, method, headers: safeHeaders, body, pageClientHook: pageClientHook || '' });
@@ -1237,14 +842,24 @@ export async function executePageFetchViaCdp({
   }
 }
 
-function waitForEnter(promptText) {
+function waitForEnter(promptText, onRegisterAbort = null) {
   return new Promise((resolve) => {
+    let done = false;
     process.stderr.write(promptText);
     const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-    rl.once('line', () => {
-      rl.close();
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try {
+        rl.close();
+      } catch {
+        // ignore
+      }
       resolve();
-    });
+    };
+    rl.once('line', finish);
+    rl.once('close', finish);
+    if (typeof onRegisterAbort === 'function') onRegisterAbort(finish);
   });
 }
 
@@ -1258,6 +873,7 @@ const EXTRA_AUTH_HEADER_RE = /^(x-token|x-access-token|access-token|x-auth-token
  */
 async function waitForAutoAuth({
   browser,
+  getBrowser = null,
   origin,
   requests,
   initialCookieSig,
@@ -1267,17 +883,19 @@ async function waitForAutoAuth({
   pollMs = 300,
   settleMs = 450
 }) {
+  const activeBrowser = () => (typeof getBrowser === 'function' ? getBrowser() : browser);
   const deadline = Date.now() + timeoutMs;
   let sawAuthTransition = false;
 
   while (Date.now() < deadline) {
-    if (browser.cdp?.closed) {
-      const ci = browser.cdp.closeInfo;
+    const cur = activeBrowser();
+    if (cur.cdp?.closed) {
+      const ci = cur.cdp.closeInfo;
       throw new Error(
         `CDP WebSocket closed during authentication wait (code=${ci?.code ?? 1006}${ci?.reason ? `, reason=${ci.reason}` : ''})`
       );
     }
-    const currentUrl = await browser.evaluate('window.location.href').catch(() => '');
+    const currentUrl = await cur.evaluate('window.location.href').catch(() => '');
     const inAuthTransition = isAuthTransitionUrl(currentUrl, origin);
     if (inAuthTransition) {
       sawAuthTransition = true;
@@ -1285,7 +903,7 @@ async function waitForAutoAuth({
       continue;
     }
 
-    const cookies = await browser.getCookies([origin]).catch(() => []);
+    const cookies = await cur.getCookies([origin]).catch(() => []);
     const currentSig = cookies.map((c) => `${c.name}=${c.value}`).sort().join(';');
     const hasNewAuthCookie =
       currentSig !== initialCookieSig &&
@@ -1303,7 +921,7 @@ async function waitForAutoAuth({
       if (hasRuntimeAuthHeader) break;
     }
 
-    const storageEntries = await readBrowserStorageEntries(browser);
+    const storageEntries = await readBrowserStorageEntries(cur);
     const storageTokens = extractStorageTokens(storageEntries, customTokenKeys);
     const currentStorageSig = Object.entries(storageTokens.extraTokens)
       .map(([k, v]) => `${k}=${v}`)
@@ -1314,7 +932,7 @@ async function waitForAutoAuth({
     if (hasNewAuthCookie || hasRuntimeAuthHeader || hasNewStorageToken || (sawAuthTransition && cookies.length > 0)) {
       await new Promise((r) => setTimeout(r, settleMs));
       // Re-verify the page didn't immediately redirect back to IdP/login during settle
-      const settledUrl = await browser.evaluate('window.location.href').catch(() => '');
+      const settledUrl = await activeBrowser().evaluate('window.location.href').catch(() => '');
       if (isAuthTransitionUrl(settledUrl, origin)) {
         sawAuthTransition = true;
         continue;
@@ -1324,244 +942,6 @@ async function waitForAutoAuth({
     await new Promise((r) => setTimeout(r, pollMs));
   }
   return false;
-}
-
-function parseRuntimePostBody(postData, rawContentType = '') {
-  const ct = String(rawContentType || '').toLowerCase();
-  const bodyParams = {};
-  let operationName = '';
-  let graphqlType = '';
-  let graphqlQuery = '';
-  let detectedContentType = '';
-
-  if (!postData) {
-    if (ct.includes('multipart/form-data')) detectedContentType = 'multipart/form-data';
-    else if (ct.includes('application/x-www-form-urlencoded')) detectedContentType = 'application/x-www-form-urlencoded';
-    return { bodyParams, operationName, graphqlType, graphqlQuery, contentType: detectedContentType };
-  }
-
-  if (ct.includes('multipart/form-data') || /Content-Disposition:\s*form-data/i.test(postData)) {
-    detectedContentType = 'multipart/form-data';
-    for (const m of postData.matchAll(/Content-Disposition:\s*form-data;\s*name="([^"]+)"(?:;\s*filename="([^"]+)")?/gi)) {
-      const fieldName = m[1];
-      const isFile = Boolean(m[2]);
-      bodyParams[fieldName] = { type: isFile ? 'file' : 'string', required: false };
-    }
-    return { bodyParams, operationName, graphqlType, graphqlQuery, contentType: detectedContentType };
-  }
-
-  if (ct.includes('application/x-www-form-urlencoded') || (!postData.trim().startsWith('{') && /^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$/.test(postData.trim()))) {
-    detectedContentType = 'application/x-www-form-urlencoded';
-    try {
-      const sp = new URLSearchParams(postData);
-      for (const [k, v] of sp.entries()) {
-        bodyParams[k] = { type: 'string', required: false, example: v };
-      }
-    } catch {
-      // ignore malformed
-    }
-    return { bodyParams, operationName, graphqlType, graphqlQuery, contentType: detectedContentType };
-  }
-
-  try {
-    const bodyObj = JSON.parse(postData);
-    detectedContentType = 'application/json';
-    if (bodyObj && typeof bodyObj === 'object' && !Array.isArray(bodyObj)) {
-      if (bodyObj.operationName || bodyObj.query) {
-        operationName = String(bodyObj.operationName || '');
-        graphqlQuery = String(bodyObj.query || '');
-        graphqlType = /^\s*mutation\b/i.test(graphqlQuery) ? 'mutation' : 'query';
-        if (bodyObj.variables && typeof bodyObj.variables === 'object') {
-          for (const [vk, vv] of Object.entries(bodyObj.variables)) {
-            bodyParams[vk] = { type: typeof vv, required: false, example: vv };
-          }
-        }
-      } else {
-        for (const [bk, bv] of Object.entries(bodyObj)) {
-          bodyParams[bk] = { type: typeof bv, required: false, example: bv };
-        }
-      }
-    }
-  } catch {
-    // non-JSON
-  }
-
-  return { bodyParams, operationName, graphqlType, graphqlQuery, contentType: detectedContentType };
-}
-
-const LOWCODE_STATIC_EXT_RE =
-  /\.(css|scss|less|js|mjs|cjs|png|jpe?g|svg|gif|webp|woff2?|ttf|eot|ico|html?|map|mp4|mp3|pdf|wasm|md|txt|xml)$/i;
-
-function extractPlainObjectFields(obj) {
-  const out = {};
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
-  for (const [k, v] of Object.entries(obj)) {
-    if (!k || k.length > 64) continue;
-    const isExpr = typeof v === 'object' && v !== null && v.type === 'JSExpression';
-    out[k] = {
-      type: isExpr ? 'string' : v === null ? 'string' : Array.isArray(v) ? 'array' : typeof v,
-      required: false,
-      example: !isExpr && (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') ? v : undefined
-    };
-  }
-  return out;
-}
-
-function normalizeLowcodeUri(raw) {
-  const s = String(raw || '').trim();
-  if (!s || s.length < 2 || s.length > 260) return null;
-
-  const dynLeading = s.match(/^(?:\/?(?:\{\{[^}]+\}\}|\$\{[^}]+\}))(\/[a-zA-Z0-9_.:/{}$-]+(?:\?.*)?)$/);
-  if (dynLeading) {
-    const tail = dynLeading[1].replace(/(?:\{\{\s*([^}]+)\s*\}\}|\$\{\s*([^}]+)\s*\})/g, (_, a, b) => {
-      const token = String(a || b || 'param').split(/[.[\]\s]+/).filter(Boolean).pop() || 'param';
-      return `:${token.replace(/[^a-zA-Z0-9_]/g, '') || 'param'}`;
-    });
-    if (LOWCODE_STATIC_EXT_RE.test(tail.split('?')[0])) return null;
-    return { dynamicPrefix: true, prefixTemplate: '/:param0', rawPath: tail, pathTemplate: `/:param0${tail}` };
-  }
-
-  const normalized = s.replace(/(?:\{\{\s*([^}]+)\s*\}\}|\$\{\s*([^}]+)\s*\})/g, (_, a, b) => {
-    const token = String(a || b || 'param').split(/[.[\]\s]+/).filter(Boolean).pop() || 'param';
-    return `:${token.replace(/[^a-zA-Z0-9_]/g, '') || 'param'}`;
-  });
-  const noQs = normalized.split('?')[0];
-  if (LOWCODE_STATIC_EXT_RE.test(noQs)) return null;
-  if (/^https?:\/\//i.test(normalized)) {
-    const pathOnly = noQs.replace(/^https?:\/\/[^/]+/i, '');
-    if (!pathOnly || pathOnly === '/') return null;
-    return { dynamicPrefix: false, url: normalized };
-  }
-  if (!normalized.startsWith('/') || normalized === '/' || normalized.startsWith('//')) return null;
-  if (!/^\/[a-zA-Z0-9_.:/-]+(\?.*)?$/.test(normalized) || !/[a-zA-Z]/.test(noQs)) return null;
-  return { dynamicPrefix: false, url: normalized };
-}
-
-/**
- * Extract declarative API endpoints from Alibaba Lowcode Engine / enterprise lowcode page-schema
- * JSON payloads (`dataSource.list[].options.uri` / `url`, including JSON-stringified `schema`/`content`).
- */
-export function extractLowcodeDataSourceCandidates(payload, sourcePathname = '') {
-  const candidates = [];
-  const unresolved = [];
-  if (!payload || typeof payload !== 'object') return { candidates, unresolved };
-
-  const schemaRoots = [];
-  const tryPushRoot = (obj) => {
-    if (!obj) return;
-    if (typeof obj === 'string') {
-      if (obj.length > 20 && obj.length <= 2 * 1024 * 1024 && obj.includes('dataSource') && obj.trim().startsWith('{')) {
-        try {
-          const parsed = JSON.parse(obj);
-          if (parsed && typeof parsed === 'object') schemaRoots.push(parsed);
-        } catch {
-          // ignore non-JSON string
-        }
-      }
-      return;
-    }
-    if (typeof obj === 'object' && !Array.isArray(obj)) {
-      schemaRoots.push(obj);
-    }
-  };
-
-  tryPushRoot(payload);
-  tryPushRoot(payload.data);
-  tryPushRoot(payload.schema);
-  tryPushRoot(payload.content);
-  tryPushRoot(payload.pageSchema);
-  if (payload.data && typeof payload.data === 'object') {
-    tryPushRoot(payload.data.schema);
-    tryPushRoot(payload.data.content);
-    tryPushRoot(payload.data.pageSchema);
-    tryPushRoot(payload.data.config);
-  }
-
-  const seenLists = new Set();
-  const seenKeys = new Set();
-  const sourceFile = `lowcode-schema:${String(sourcePathname || '').replace(/^\/+/, '') || 'page-schema'}`;
-
-  for (const root of schemaRoots) {
-    const list = root?.dataSource?.list;
-    if (!Array.isArray(list) || list.length === 0 || seenLists.has(list)) continue;
-    seenLists.add(list);
-
-    for (const item of list.slice(0, 200)) {
-      if (!item || typeof item !== 'object') continue;
-      const opts = item.options && typeof item.options === 'object' ? item.options : item;
-      const rawUri =
-        typeof opts.uri === 'string'
-          ? opts.uri
-          : typeof opts.url === 'string'
-            ? opts.url
-            : typeof opts.path === 'string'
-              ? opts.path
-              : '';
-      if (!rawUri) continue;
-
-      const hasLowcodeSignal =
-        /^(fetch|jsonp|http|request|ajax|axios)$/i.test(String(item.type || '')) ||
-        typeof opts.method === 'string' ||
-        opts.params !== undefined ||
-        opts.data !== undefined ||
-        opts.isInit !== undefined ||
-        item.isInit !== undefined;
-      if (!hasLowcodeSignal) continue;
-
-      const norm = normalizeLowcodeUri(rawUri);
-      if (!norm) continue;
-
-      const rawMethod = String(opts.method || (opts.data || opts.body ? 'POST' : 'GET')).trim().toUpperCase();
-      const method = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(rawMethod) ? rawMethod : 'GET';
-      const isBodyMethod = method === 'POST' || method === 'PUT' || method === 'PATCH';
-      const rawParamsObj = extractPlainObjectFields(opts.params);
-      const rawBodyObj = extractPlainObjectFields(opts.data || opts.body);
-      const queryParams = isBodyMethod && Object.keys(rawBodyObj).length === 0 ? {} : rawParamsObj;
-      const bodyParams = isBodyMethod
-        ? Object.keys(rawBodyObj).length > 0
-          ? rawBodyObj
-          : rawParamsObj
-        : {};
-      const symbolName = typeof item.id === 'string' ? item.id.slice(0, 64) : '';
-      const dedupeKey = `${method}|${norm.dynamicPrefix ? norm.pathTemplate : norm.url}|${symbolName}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
-
-      if (norm.dynamicPrefix) {
-        unresolved.push({
-          method,
-          methodExplicit: Boolean(opts.method),
-          rawPath: norm.rawPath,
-          pathTemplate: norm.pathTemplate,
-          prefixTemplate: norm.prefixTemplate,
-          unresolvedPrefix: true,
-          reason: `Dynamic prefix in lowcode dataSource "${symbolName || 'unnamed'}" could not be statically resolved`,
-          symbolName,
-          queryParams,
-          bodyParams,
-          evidence: ['bundle'],
-          extractionKind: 'object-literal',
-          schemaSources: Object.keys(queryParams).length > 0 || Object.keys(bodyParams).length > 0 ? ['bundle-callsite'] : [],
-          sourceFile
-        });
-      } else {
-        candidates.push({
-          method,
-          methodExplicit: Boolean(opts.method),
-          url: norm.url,
-          symbolName,
-          queryParams,
-          bodyParams,
-          evidence: ['bundle'],
-          extractionKind: 'object-literal',
-          schemaSources: Object.keys(queryParams).length > 0 || Object.keys(bodyParams).length > 0 ? ['bundle-callsite'] : [],
-          sourceFile
-        });
-      }
-    }
-  }
-
-  return { candidates, unresolved };
 }
 
 function getHeaderCaseInsensitive(headers, name) {
@@ -1627,9 +1007,14 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     ? await attachCdpBrowser({
         port: Number(options.attachPort),
         targetUrlMatch: origin,
-        forcePageLevel: Boolean(options.forcePageLevel)
+        forcePageLevel: Boolean(options.forcePageLevel),
+        waitForDebuggerOnStart: Boolean(options.waitForDebuggerOnStart)
       })
-    : await launchCdpBrowser({ headed: Boolean(options.headed), executablePath: options.executablePath });
+    : await launchCdpBrowser({
+        headed: Boolean(options.headed),
+        executablePath: options.executablePath,
+        waitForDebuggerOnStart: Boolean(options.waitForDebuggerOnStart)
+      });
 
   const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timestamp|x-encrypt|x-sm4|x-hmac)$/i;
   const API_LIKE_PATH_RE = /\/(api|gateway|graphql|gql|trpc|rpc|rest|v\d+|[a-z0-9_-]+-proxy)(\/|$)/i;
@@ -1637,18 +1022,49 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
   const STATIC_NON_SCRIPT_EXT_RE =
     /\.(?:css|scss|less|png|jpg|jpeg|gif|svg|ico|webp|woff2?|ttf|eot|map|mp4|mp3|wasm)(?:\?|$)/i;
   const NON_API_MIME_RE = /^(?:text\/html|text\/css|image\/|font\/|audio\/|video\/)/i;
+  const TEXT_API_MIME_RE = /(?:json|text\/plain|xml|graphql|javascript|ecmascript)/i;
   const JS_MIME_RE = /(?:javascript|ecmascript)/i;
-  const MAX_CDP_BODY_BYTES = options.maxCdpBodyBytes ?? 2 * 1024 * 1024;
+  const MAX_CDP_BODY_BYTES = options.maxCdpBodyBytes ?? 1024 * 1024;
   const MAX_RUNTIME_SCRIPT_BYTES = options.maxRuntimeScriptBytes ?? 8 * 1024 * 1024;
+  const BODY_FETCH_TIMEOUT_MS = options.bodyFetchTimeoutMs ?? 1500;
+  const MAX_CONCURRENT_BODY_FETCHES = 3;
 
   const harvestRuntimeScripts = options.harvestRuntimeScripts !== false;
   const maxRuntimeScripts = options.maxRuntimeScripts ?? 40;
   const onTrafficEvent = typeof options.onTrafficEvent === 'function' ? options.onTrafficEvent : null;
 
   const requests = new Map();
+  const seenApiRequestIds = new Set();
   const runtimeScripts = new Map();
   const seenScriptUrls = new Set();
   const pendingBodyFetches = [];
+  const bodyFetchQueue = [];
+  let activeBodyFetches = 0;
+
+  const enqueueBodyFetch = (taskFn) => {
+    const p = new Promise((resolve) => {
+      bodyFetchQueue.push({ taskFn, resolve });
+      drainBodyQueue();
+    });
+    pendingBodyFetches.push(p);
+    return p;
+  };
+
+  const drainBodyQueue = () => {
+    while (activeBodyFetches < MAX_CONCURRENT_BODY_FETCHES && bodyFetchQueue.length > 0) {
+      const next = bodyFetchQueue.shift();
+      activeBodyFetches += 1;
+      Promise.resolve()
+        .then(() => next.taskFn())
+        .catch(() => {})
+        .finally(() => {
+          activeBodyFetches -= 1;
+          next.resolve();
+          drainBodyQueue();
+        });
+    }
+  };
+
   const scriptStats = {
     discovered: 0,
     parsed: 0,
@@ -1664,10 +1080,45 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
   let reconnectPromise = null;
   let fatalDisconnectError = null;
   let abortWaiters = [];
+  let heartbeatTimer = null;
 
   const notifyDisconnectAbort = () => {
     for (const wake of abortWaiters) wake();
     abortWaiters = [];
+  };
+
+  const triggerPageLevelFallback = (reasonMsg, staleBrowser) => {
+    if (!options.attachPort || !staleBrowser?.browserLevel || didFallbackReconnect || closingIntentionally) {
+      return false;
+    }
+    didFallbackReconnect = true;
+    process.stderr.write(`[webgraft] WARNING: ${reasonMsg}; switching to page-level CDP fallback...\n`);
+    reconnectPromise = attachCdpBrowser({
+      port: Number(options.attachPort),
+      targetUrlMatch: origin,
+      forcePageLevel: true
+    })
+      .then((fallbackBrowser) => {
+        if (closingIntentionally) {
+          fallbackBrowser.close().catch(() => {});
+          return;
+        }
+        const prevBrowser = browser;
+        browser = fallbackBrowser;
+        wireBrowserCapture(fallbackBrowser);
+        if (prevBrowser && prevBrowser !== fallbackBrowser) {
+          prevBrowser.close().catch(() => {});
+        }
+        process.stderr.write('[webgraft] Reconnected via page-level CDP WebSocket fallback; continuing capture...\n');
+      })
+      .catch((err) => {
+        fatalDisconnectError = new Error(`${reasonMsg}; page-level fallback reconnect failed: ${err.message}`);
+        notifyDisconnectAbort();
+      })
+      .finally(() => {
+        reconnectPromise = null;
+      });
+    return true;
   };
 
   const sleepOrAbort = (ms) =>
@@ -1706,7 +1157,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         sid,
         url: urlStr,
         pathname: u.pathname,
-        needsDirectFetch: false,
+        needsDirectFetch: true,
         skippedSize: false
       });
       return true;
@@ -1728,36 +1179,22 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       if (activeBrowser !== browser) return;
 
       const msg = `CDP WebSocket closed unexpectedly (code=${info?.code ?? 1006}${info?.reason ? `, reason=${info.reason}` : ''}, browserLevel=${Boolean(activeBrowser.browserLevel)})`;
+      if (triggerPageLevelFallback(msg, activeBrowser)) return;
+
       process.stderr.write(`[webgraft] WARNING: ${msg}\n`);
-
-      if (options.attachPort && activeBrowser.browserLevel && !didFallbackReconnect) {
-        didFallbackReconnect = true;
-        reconnectPromise = attachCdpBrowser({
-          port: Number(options.attachPort),
-          targetUrlMatch: origin,
-          forcePageLevel: true
-        })
-          .then((fallbackBrowser) => {
-            if (closingIntentionally) {
-              fallbackBrowser.close().catch(() => {});
-              return;
-            }
-            browser = fallbackBrowser;
-            wireBrowserCapture(fallbackBrowser);
-            process.stderr.write('[webgraft] Reconnected via page-level CDP WebSocket fallback; continuing capture...\n');
-          })
-          .catch((err) => {
-            fatalDisconnectError = new Error(`${msg}; page-level fallback reconnect failed: ${err.message}`);
-            notifyDisconnectAbort();
-          })
-          .finally(() => {
-            reconnectPromise = null;
-          });
-        return;
-      }
-
       fatalDisconnectError = new Error(msg);
       notifyDisconnectAbort();
+    });
+
+    // Document-level navigation / renderer swap in browser-level --attach: if primarySid detaches, re-attach via page-level instead of silently finishing with dead session
+    activeBrowser.cdp.on('Target.detachedFromTarget', (params) => {
+      if (closingIntentionally || activeBrowser !== browser) return;
+      if (activeBrowser.browserLevel && activeBrowser.sessionId && params?.sessionId === activeBrowser.sessionId) {
+        if (!triggerPageLevelFallback('Primary tab target detached during document navigation', activeBrowser)) {
+          fatalDisconnectError = new Error('Primary tab target detached during capture');
+          notifyDisconnectAbort();
+        }
+      }
     });
 
     activeBrowser.cdp.on('Network.requestWillBeSent', (params, sid) => {
@@ -1765,39 +1202,53 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       const req = params.request || {};
       const urlStr = String(req.url || '');
       if (!/^https?:\/\//i.test(urlStr)) return;
+      let parsedPath = '';
+      try {
+        parsedPath = new URL(urlStr).pathname || '';
+      } catch {
+        return;
+      }
       const key = `${sid || 'root'}:${params.requestId}`;
       const effectiveSid = sid || activeBrowser.sessionId;
+      const reqMethod = (req.method || 'GET').toUpperCase();
+      if (reqMethod === 'OPTIONS') return; // Never pollute API traffic with CORS preflight OPTIONS
 
       const isExplicitApiType = params.type === 'Fetch' || params.type === 'XHR';
-      // Route both <script> tags AND micro-frontend Fetch/XHR JS bundles (e.g. qiankun umi.js, dynamic lowcode-assets.js) to AST harvesting!
-      if (params.type === 'Script' || (isExplicitApiType && SCRIPT_URL_EXT_RE.test(urlStr))) {
+      // Route both <script> tags AND micro-frontend Fetch/XHR JS bundles (test pathname only, never query string!)
+      if (params.type === 'Script' || (isExplicitApiType && SCRIPT_URL_EXT_RE.test(parsedPath))) {
         registerRuntimeScript(key, urlStr, params.requestId, effectiveSid);
         return;
       }
 
       // Never treat Fetch-loaded CSS/fonts/images/maps (e.g. qiankun import-html-entry umi.css) as API traffic
-      if (isExplicitApiType && STATIC_NON_SCRIPT_EXT_RE.test(urlStr)) {
+      if (isExplicitApiType && STATIC_NON_SCRIPT_EXT_RE.test(parsedPath)) {
         return;
       }
 
       const isPossibleUntypedApi =
         (!params.type || params.type === 'Other') &&
-        !STATIC_NON_SCRIPT_EXT_RE.test(urlStr) &&
-        !/\.pdf(?:\?|$)/i.test(urlStr) &&
-        !SCRIPT_URL_EXT_RE.test(urlStr) &&
-        API_LIKE_PATH_RE.test(urlStr);
+        !STATIC_NON_SCRIPT_EXT_RE.test(parsedPath) &&
+        !/\.pdf$/i.test(parsedPath) &&
+        !SCRIPT_URL_EXT_RE.test(parsedPath) &&
+        API_LIKE_PATH_RE.test(parsedPath);
       if (!isExplicitApiType && !isPossibleUntypedApi) return;
+
+      // Deduplicate identical requestId observed across overlapping sessions
+      const dedupeReqKey = `${params.requestId}|${reqMethod}|${urlStr}`;
+      if (seenApiRequestIds.has(dedupeReqKey)) return;
+      seenApiRequestIds.add(dedupeReqKey);
 
       requests.set(key, {
         requestId: params.requestId,
         sid: effectiveSid,
         url: urlStr,
-        method: (req.method || 'GET').toUpperCase(),
+        method: reqMethod,
         headers: req.headers || {},
         postData: req.postData || '',
         untypedCandidate: !isExplicitApiType,
         skipBody: false,
         isNonApiResponse: false,
+        needsBodyFallback: false,
         contentLength: 0
       });
     });
@@ -1869,67 +1320,87 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
 
       const rec = requests.get(key);
       if (rec) {
-        if (rec.skipBody || rec.isNonApiResponse) return;
+        if (rec.skipBody || rec.isNonApiResponse || options.captureBodies === false) return;
         const estBytes = Math.max(rec.contentLength || 0, encodedLen);
         if (estBytes > MAX_CDP_BODY_BYTES) return;
-        const p = activeBrowser.cdp
-          .send('Network.getResponseBody', { requestId: params.requestId }, rec.sid)
-          .then((bodyRes) => {
+        if (rec.mimeType && !TEXT_API_MIME_RE.test(rec.mimeType)) return;
+        try {
+          const u = new URL(rec.url);
+          if (!isAllowedApiOrigin(u.origin, origin, { allowedApiOrigins, allowCrossOrigin: Boolean(options.allowCrossOrigin) })) {
+            return;
+          }
+        } catch {
+          return;
+        }
+        enqueueBodyFetch(async () => {
+          if (closingIntentionally || activeBrowser.cdp.closed) return;
+          try {
+            const bodyRes = await activeBrowser.cdp.send(
+              'Network.getResponseBody',
+              { requestId: params.requestId },
+              rec.sid,
+              { timeoutMs: BODY_FETCH_TIMEOUT_MS }
+            );
             rec.responseBody = bodyRes.base64Encoded
               ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
               : bodyRes.body;
-          })
-          .catch(() => {});
-        pendingBodyFetches.push(p);
+          } catch {
+            if (rec.method === 'GET' && (!rec.status || (rec.status >= 200 && rec.status < 300))) {
+              rec.needsBodyFallback = true;
+            }
+          }
+        });
         return;
       }
 
+      // Never flood the live CDP WebSocket with up to 40 JS bundle Network.getResponseBody calls during navigation:
+      // simply mark valid scripts for clean concurrent Node fetch() post-capture!
       const scriptRec = runtimeScripts.get(key);
       if (scriptRec && (!scriptRec.status || scriptRec.status < 400)) {
         const estBytes = Math.max(scriptRec.contentLength || 0, encodedLen);
         if (estBytes > MAX_RUNTIME_SCRIPT_BYTES) {
           scriptRec.skippedSize = true;
+          scriptRec.needsDirectFetch = false;
           scriptStats.skippedSize += 1;
           return;
         }
-        // Large micro-frontend bundles (2MB..8MB, e.g. umi.js) are fetched directly via Node fetch() post-capture
-        // to avoid stressing the CDP WebSocket with huge base64/JSON frames.
-        if (estBytes > MAX_CDP_BODY_BYTES) {
-          scriptRec.needsDirectFetch = true;
-          return;
-        }
-        const p = activeBrowser.cdp
-          .send('Network.getResponseBody', { requestId: params.requestId }, scriptRec.sid)
-          .then((bodyRes) => {
-            const src = bodyRes.base64Encoded
-              ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
-              : bodyRes.body;
-            if (typeof src === 'string' && src.length > 0) {
-              const byteLen = Buffer.byteLength(src, 'utf8');
-              if (byteLen <= MAX_RUNTIME_SCRIPT_BYTES) {
-                scriptRec.body = src;
-              } else {
-                scriptRec.skippedSize = true;
-                scriptStats.skippedSize += 1;
-              }
-            }
-          })
-          .catch(() => {
-            scriptRec.needsDirectFetch = true;
-          });
-        pendingBodyFetches.push(p);
+        scriptRec.needsDirectFetch = true;
       }
     });
   };
 
   wireBrowserCapture(browser);
 
+  // Silent-stall heartbeat detector for --attach browser-level sessions (recovers cleanly to page-level if Chrome stalls)
+  const heartbeatMs = options.heartbeatMs ?? 4000;
+  if (options.attachPort && browser.browserLevel && heartbeatMs > 0) {
+    let probing = false;
+    heartbeatTimer = setInterval(() => {
+      if (probing || closingIntentionally || didFallbackReconnect || !browser.browserLevel || browser.cdp.closed) return;
+      probing = true;
+      const active = browser;
+      active
+        .evaluate('1', { timeoutMs: Math.min(2500, heartbeatMs) })
+        .catch((err) => {
+          if (!closingIntentionally && active === browser && !active.cdp.closed) {
+            triggerPageLevelFallback(`CDP session stalled (${err?.message || 'heartbeat timeout'})`, active);
+          }
+        })
+        .finally(() => {
+          probing = false;
+        });
+    }, heartbeatMs);
+    if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+  }
+
   try {
     if (!options.attachPort) {
       await browser.navigate(targetUrl);
+    } else if (options.navigateUrl) {
+      await browser.navigate(String(options.navigateUrl)).catch(() => {});
     }
 
-    const initialCookies = await browser.getCookies([origin]).catch(() => []);
+    const initialCookies = await browser.getCookies([origin], { timeoutMs: 3000 }).catch(() => []);
     const initialCookieSig = initialCookies.map((c) => `${c.name}=${c.value}`).sort().join(';');
     const initialStorageEntries = await readBrowserStorageEntries(browser);
     const initialStorageTokens = extractStorageTokens(initialStorageEntries, customTokenKeys);
@@ -1944,6 +1415,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
           options.interact(browser),
           waitForAutoAuth({
             browser,
+            getBrowser: () => browser,
             origin,
             requests,
             initialCookieSig,
@@ -1958,13 +1430,17 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       }
     } else if (options.interactiveWait && !options.waitMs) {
       if (process.stdin.isTTY) {
-        await waitForEnter('\n[webgraft] Browse business pages in Chrome (all tabs & iframes are monitored), then press ENTER to merge into IR...\n');
+        await waitForEnter(
+          '\n[webgraft] Browse business pages in Chrome (all tabs & iframes are monitored), then press ENTER to merge into IR...\n',
+          (wake) => abortWaiters.push(wake)
+        );
       } else {
         await sleepOrAbort(15000);
       }
     } else if (options.autoDetectAuth) {
       await waitForAutoAuth({
         browser,
+        getBrowser: () => browser,
         origin,
         requests,
         initialCookieSig,
@@ -1975,7 +1451,10 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       });
     } else if (options.headed) {
       if (process.stdin.isTTY) {
-        await waitForEnter('\n[webgraft] Log in and click a few views in the Chrome window, then press ENTER to capture...\n');
+        await waitForEnter(
+          '\n[webgraft] Log in and click a few views in the Chrome window, then press ENTER to capture...\n',
+          (wake) => abortWaiters.push(wake)
+        );
       } else {
         await sleepOrAbort(options.waitMs ?? 15000);
       }
@@ -1997,7 +1476,18 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     if (fatalDisconnectError) {
       throw fatalDisconnectError;
     }
-    await Promise.allSettled(pendingBodyFetches);
+    if (pendingBodyFetches.length > 0) {
+      let drainTimer;
+      await Promise.race([
+        Promise.allSettled(pendingBodyFetches).finally(() => {
+          if (drainTimer) clearTimeout(drainTimer);
+        }),
+        new Promise((r) => {
+          drainTimer = setTimeout(r, 2500);
+          if (typeof drainTimer.unref === 'function') drainTimer.unref();
+        })
+      ]);
+    }
     if (fatalDisconnectError) {
       throw fatalDisconnectError;
     }
@@ -2021,7 +1511,9 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       }
     }
 
-    const cookies = await browser.getCookies([...observedApiOrigins]).catch(() => browser.getCookies([origin]).catch(() => []));
+    const cookies = await browser
+      .getCookies([...observedApiOrigins], { timeoutMs: 3500 })
+      .catch(() => browser.getCookies([origin], { timeoutMs: 2500 }).catch(() => []));
     const finalStorageEntries = await readBrowserStorageEntries(browser);
     const storageTokens = extractStorageTokens(finalStorageEntries, customTokenKeys);
     if (fatalDisconnectError) {
@@ -2036,10 +1528,35 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     const runtimeCandidates = [];
     const runtimeScriptCandidates = [];
     const runtimeScriptUnresolved = [];
+    const runtimeScriptPermissionGates = [];
     const runtimeScriptPrefixHints = [];
     const runtimeScriptBaseUrls = new Set();
 
+    // Bounded idempotent GET body fallback if CDP Network.getResponseBody timed out on critical endpoints (e.g. /api/v1/home, page-schema)
+    const fallbackBodyItems = traffic
+      .filter((item) => item.needsBodyFallback && !item.responseBody && item.method === 'GET')
+      .slice(0, 5);
+    for (const item of fallbackBodyItems) {
+      try {
+        const u = new URL(item.url);
+        if (u.origin !== origin && !allowedApiOrigins.includes(u.origin)) continue;
+        const fbHeaders = { 'user-agent': 'webgraft/0.6 (+authorized-analyzer)', referer: `${origin}/` };
+        const ck = buildCookieHeaderForUrl(cookies, item.url);
+        if (ck) fbHeaders.cookie = ck;
+        const fbRes = await fetch(item.url, { headers: fbHeaders, signal: AbortSignal.timeout(2000) });
+        if (fbRes.ok) {
+          const text = await fbRes.text();
+          if (Buffer.byteLength(text, 'utf8') <= MAX_CDP_BODY_BYTES) {
+            item.responseBody = text;
+          }
+        }
+      } catch {
+        // best-effort fallback
+      }
+    }
+
     for (const item of traffic) {
+      if (item.method === 'OPTIONS') continue;
       let parsedUrl;
       try {
         parsedUrl = new URL(item.url);
@@ -2109,7 +1626,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
 
       const queryParams = {};
       for (const [k, v] of parsedUrl.searchParams.entries()) {
-        queryParams[k] = { type: 'string', required: false, example: v };
+        queryParams[k] = { type: 'string', required: false, example: sanitizeExampleValue(k, v) };
       }
 
       const parsedBody = parseRuntimePostBody(item.postData, rawContentType);
@@ -2120,6 +1637,17 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       const hasCsrfHeader = Object.keys(item.headers || {}).some((h) =>
         /^(x-csrf-token|x-xsrf-token)$/i.test(h)
       );
+
+      const effectiveStatus = classifyEnvelopeResponseStatus(item.status, parsedResp);
+      const readiness =
+        effectiveStatus === 403
+          ? 'FORBIDDEN'
+          : effectiveStatus === 401
+            ? 'AUTH_REQUIRED'
+            : effectiveStatus >= 500
+              ? 'FAILED'
+              : undefined;
+      const candEvidence = effectiveStatus === 401 || effectiveStatus >= 500 ? ['bundle'] : ['runtime'];
 
       runtimeCandidates.push({
         method: item.method,
@@ -2135,11 +1663,9 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         queryParams,
         bodyParams: parsedBody.bodyParams,
         requiresCsrf: hasCsrfHeader,
-        evidence: ['runtime'],
-        sampleResponse:
-          parsedResp && typeof parsedResp === 'object'
-            ? { status: item.status, keys: Object.keys(parsedResp).slice(0, 8) }
-            : undefined
+        readiness,
+        evidence: candEvidence,
+        sampleResponse: summarizeSampleResponse(item.status, parsedResp)
       });
     }
 
@@ -2221,10 +1747,11 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
           return;
         }
         const headers = {
-          'user-agent': 'webgraft/0.5 (+authorized-analyzer)',
+          'user-agent': 'webgraft/0.6 (+authorized-analyzer)',
           referer: `${origin}/`
         };
-        if (isAllowedApiOrigin(parsedScript.origin, origin, { allowedApiOrigins, allowCrossOrigin: false })) {
+        // Strictly send portal auth ONLY to exact same origin or explicitly declared apiBaseUrls (never across multi-tenant suffixes like .aliyuncs.com)
+        if (parsedScript.origin === origin || allowedApiOrigins.includes(parsedScript.origin)) {
           const cookieHeader = buildCookieHeaderForUrl(cookies, sRec.url);
           if (cookieHeader) headers.cookie = cookieHeader;
           if (bearerToken) headers.authorization = `Bearer ${bearerToken}`;
@@ -2292,11 +1819,12 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         processedScriptUrls.add(sRec.url);
         const shortName = `runtime-script:${sRec.pathname.replace(/^\/+/, '') || 'chunk.js'}`;
         try {
-          const ext = extractFromCode(sRec.body, shortName, { evidenceTag: 'bundle' });
+          const ext = extractFromCode(sRec.body, shortName, { evidenceTag: 'bundle', gateSource: 'runtime' });
           runtimeScriptCount += 1;
           scriptStats.parsed += 1;
           runtimeScriptCandidates.push(...ext.capabilities);
           runtimeScriptUnresolved.push(...(ext.unresolved || []));
+          runtimeScriptPermissionGates.push(...(ext.permissionGates || []));
           for (const ph of ext.prefixHints || []) runtimeScriptPrefixHints.push({ ...ph, sourceFile: shortName });
           for (const b of ext.baseUrls || []) runtimeScriptBaseUrls.add(b);
           const foundCount = ext.capabilities.length + (ext.unresolved || []).length;
@@ -2338,6 +1866,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       runtimeCandidates,
       runtimeScriptCandidates,
       runtimeScriptUnresolved,
+      runtimeScriptPermissionGates,
       runtimeScriptPrefixHints,
       runtimeScriptBaseUrls: [...runtimeScriptBaseUrls],
       runtimeScriptCount,
@@ -2348,6 +1877,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     };
   } finally {
     closingIntentionally = true;
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
     await browser.close();
   }
 }

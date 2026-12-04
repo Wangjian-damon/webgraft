@@ -1,59 +1,12 @@
 import crypto from 'node:crypto';
+import { classifySafetyDetailed } from './safety.mjs';
+import { dedupePermissionGates, auditPermissionGates } from './permissions.mjs';
+import { sanitizeExampleValue } from '../cdp/lowcode.mjs';
+export { splitIdentifierWords, classifySafetyDetailed, classifySafety, isMutatingSafety } from './safety.mjs';
+export { dedupePermissionGates, normalizePermissionKey, auditPermissionGates } from './permissions.mjs';
+export { validateIrContract, assertIrContract } from './contract.mjs';
 
 export const VALID_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
-
-const READ_VERBS = new Set([
-  'get', 'query', 'list', 'search', 'find', 'fetch', 'lookup', 'select',
-  'count', 'check', 'validate', 'verify', 'preview', 'load', 'read',
-  'show', 'view', 'describe', 'export', 'download', 'whoami'
-]);
-
-const READ_NOUNS = new Set([
-  'detail', 'details', 'info', 'summary', 'overview', 'stat', 'stats',
-  'tree', 'options', 'page', 'paged', 'initial', 'bootstrap', 'meta', 'metadata',
-  'i18n', 'locale'
-]);
-
-const DANGEROUS_VERBS = new Set([
-  'delete', 'del', 'remove', 'rm', 'drop', 'purge', 'destroy', 'wipe', 'truncate',
-  'refund', 'pay', 'charge', 'transfer', 'payout', 'withdraw',
-  'ban', 'revoke', 'reset', 'kill', 'terminate', 'force'
-]);
-
-const WRITE_VERBS = new Set([
-  'create', 'add', 'new', 'insert', 'save', 'update', 'edit', 'modify', 'set',
-  'put', 'patch', 'upsert', 'approve', 'reject', 'cancel', 'submit', 'commit',
-  'publish', 'unpublish', 'archive', 'unarchive', 'sync', 'import', 'upload',
-  'assign', 'unassign', 'enable', 'disable', 'toggle', 'bind', 'unbind',
-  'start', 'stop', 'pause', 'resume', 'restart', 'send', 'notify', 'push',
-  'dispatch', 'trigger', 'exec', 'execute', 'run', 'invoke', 'dial', 'hangup',
-  'login', 'logout', 'signin', 'signout', 'register', 'grant', 'close', 'open',
-  'lock', 'unlock', 'move', 'copy', 'clone', 'merge', 'split', 'retry', 'redo',
-  'rollback'
-]);
-
-// Verbs that strongly signal mutation when found on a GET/HEAD/OPTIONS endpoint
-const GET_CONFLICT_WRITE_VERBS = new Set([
-  'set', 'update', 'edit', 'modify', 'save', 'create', 'add', 'insert', 'upsert',
-  'approve', 'reject', 'cancel', 'submit', 'commit', 'publish', 'unpublish',
-  'archive', 'unarchive', 'sync', 'import', 'upload', 'assign', 'unassign',
-  'enable', 'disable', 'toggle', 'bind', 'unbind', 'start', 'stop', 'pause',
-  'resume', 'restart', 'send', 'notify', 'push', 'dispatch', 'trigger',
-  'exec', 'execute', 'run', 'grant', 'rollback', 'dial', 'hangup',
-  'lock', 'unlock', 'clean', 'clear',
-  ...DANGEROUS_VERBS
-]);
-
-// Sensitive nouns only escalate to DANGEROUS_WRITE when paired with a mutating verb or destructive HTTP method
-const SENSITIVE_NOUNS = new Set([
-  'password', 'passwd', 'secret', 'secrets', 'role', 'roles',
-  'permission', 'permissions', 'perm', 'perms', 'privilege', 'acl',
-  'authz', 'credential', 'credentials', 'apikey'
-]);
-
-const TOKEN_NOUNS = new Set([
-  'token', 'tokens', 'jwt', 'jwttoken', 'accesstoken', 'authtoken', 'csrftoken', 'refreshtoken'
-]);
 
 const EXTRACTION_RANK = {
   openapi: 6,
@@ -67,14 +20,6 @@ const EXTRACTION_RANK = {
 };
 
 const KNOWN_API_PREFIX_RE = /^\/(?:api|rest|rpc|trpc|gateway|open-?api|v\d+)(?:\/|$)|^\/[a-zA-Z0-9_-]+\/(?:api|gateway)(?:\/|$)/i;
-
-function splitIdentifierWords(str) {
-  return String(str || '')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-}
 
 export function normalizeMethod(raw) {
   if (!raw || typeof raw !== 'string') return 'GET';
@@ -103,7 +48,7 @@ export function normalizeUrlTemplate(rawUrl, baseUrl = '') {
         inlineQueryParams[k] = {
           type: 'string',
           required: false,
-          example: rawV ? rawV.trim() : undefined
+          example: rawV ? sanitizeExampleValue(k, rawV.trim()) : undefined
         };
       }
     }
@@ -182,210 +127,15 @@ export function normalizeUrlTemplate(rawUrl, baseUrl = '') {
  * Canonical structural signature ignoring concrete param names (:id vs :param0)
  * so bundle AST, source repo, and runtime traffic merge onto the same capability.
  */
-export function canonicalEndpointKey(method, pathTemplate, operationName = '') {
+export function canonicalEndpointKey(method, pathTemplate, operationName = '', host = '') {
   const genericPath = String(pathTemplate || '')
     .replace(/:[a-zA-Z_][a-zA-Z0-9_]*/g, ':*')
     .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=\/|$)/gi, '/:*')
     .replace(/\/(ORD|CUST|USR|INV|TXN)-[A-Za-z0-9_-]+(?=\/|$)/g, '/:*')
     .replace(/\/\d+(?=\/|$)/g, '/:*');
   const op = operationName ? `#${operationName}` : '';
-  return `${String(method || 'GET').toUpperCase()} ${genericPath}${op}`;
-}
-
-/**
- * Detailed safety classification with verb semantics, HTTP-method conflict detection
- * (fail-closed on GET + mutating verb), and transparent safetyEvidence.
- */
-export function classifySafetyDetailed({
-  method,
-  pathTemplate,
-  symbolName = '',
-  operationName = '',
-  graphqlType = '',
-  evidence = []
-}) {
-  const m = String(method || 'GET').toUpperCase();
-  const pathWords = splitIdentifierWords(pathTemplate);
-  const symbolWords = splitIdentifierWords(`${symbolName} ${operationName}`);
-  const words = [...pathWords, ...symbolWords];
-  const staticOnly = !evidence.includes('runtime') && !evidence.includes('openapi');
-
-  const unique = (arr) => [...new Set(arr)];
-  const readVerbs = unique(words.filter((w) => READ_VERBS.has(w)));
-  const readNouns = unique(words.filter((w) => READ_NOUNS.has(w)));
-  const dangerousVerbs = unique(words.filter((w) => DANGEROUS_VERBS.has(w)));
-  const writeVerbs = unique(words.filter((w) => WRITE_VERBS.has(w)));
-  const getConflictWriteVerbs = unique(words.filter((w) => GET_CONFLICT_WRITE_VERBS.has(w)));
-  const sensitiveNouns = unique(words.filter((w) => SENSITIVE_NOUNS.has(w)));
-  const tokenNouns = unique(words.filter((w) => TOKEN_NOUNS.has(w)));
-
-  const source =
-    symbolWords.length > 0 && pathWords.length > 0
-      ? 'path+symbol'
-      : symbolWords.length > 0
-        ? 'symbol'
-        : 'path';
-
-  const makeResult = (safety, rule, matchedTokens, summary, { conflict = false, needsReview = false } = {}) => ({
-    safety,
-    safetyConflict: conflict,
-    safetyNeedsReview: needsReview || conflict,
-    safetyEvidence: {
-      rule,
-      method: m,
-      matchedTokens,
-      source,
-      staticOnly,
-      summary
-    }
-  });
-
-  if (graphqlType === 'query') {
-    return makeResult('READ', 'graphql_query', ['query'], 'GraphQL query operation');
-  }
-  if (graphqlType === 'mutation') {
-    const isDanger = dangerousVerbs.length > 0 || sensitiveNouns.length > 0;
-    return makeResult(
-      isDanger ? 'DANGEROUS_WRITE' : 'WRITE',
-      isDanger ? 'graphql_dangerous_mutation' : 'graphql_mutation',
-      isDanger ? unique([...dangerousVerbs, ...sensitiveNouns]) : ['mutation'],
-      isDanger ? `GraphQL mutation matched sensitive/destructive token(s)` : 'GraphQL mutation operation'
-    );
-  }
-
-  // GET / HEAD / OPTIONS: check for mutating verb conflict (e.g. GET /.../callingSetAgentInfo)
-  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') {
-    const isTokenFetchPath =
-      tokenNouns.length > 0 &&
-      dangerousVerbs.length === 0 &&
-      pathWords.length > 0 &&
-      TOKEN_NOUNS.has(pathWords[pathWords.length - 1]);
-
-    if (getConflictWriteVerbs.length > 0 && !isTokenFetchPath) {
-      // Check if an explicit read verb precedes the write token in the same identifier stream (e.g. getUpdateLogs, listSendHistory)
-      const isReadPrefixed = (tokenList) => {
-        const firstReadIdx = tokenList.findIndex((w) => READ_VERBS.has(w));
-        const firstWriteIdx = tokenList.findIndex((w) => GET_CONFLICT_WRITE_VERBS.has(w));
-        return firstReadIdx !== -1 && firstWriteIdx !== -1 && firstReadIdx < firstWriteIdx;
-      };
-      const conflictInPath = pathWords.some((w) => GET_CONFLICT_WRITE_VERBS.has(w)) && !isReadPrefixed(pathWords);
-      const conflictInSymbol = symbolWords.some((w) => GET_CONFLICT_WRITE_VERBS.has(w)) && !isReadPrefixed(symbolWords);
-
-      if (conflictInPath || conflictInSymbol) {
-        const isDanger =
-          dangerousVerbs.length > 0 || (getConflictWriteVerbs.length > 0 && (sensitiveNouns.length > 0 || tokenNouns.length > 0));
-        const escalated = isDanger ? 'DANGEROUS_WRITE' : 'WRITE';
-        const matched = unique([...dangerousVerbs, ...getConflictWriteVerbs, ...sensitiveNouns]);
-        return makeResult(
-          escalated,
-          'http_method_verb_conflict',
-          matched,
-          `${m} endpoint contains mutating verb(s) [${getConflictWriteVerbs.join(', ')}]; escalated to ${escalated} (fail-closed) pending human review`,
-          { conflict: true, needsReview: true }
-        );
-      }
-    }
-    return makeResult(
-      'READ',
-      readVerbs.length > 0 || readNouns.length > 0 ? 'http_get_read_verb' : 'http_get_method',
-      unique([...readVerbs, ...readNouns]),
-      `${m} endpoint with read semantics`
-    );
-  }
-
-  if (m === 'DELETE') {
-    const hasOnlyReadVerb = readVerbs.length > 0 && dangerousVerbs.length === 0 && writeVerbs.length === 0;
-    return makeResult(
-      'DANGEROUS_WRITE',
-      hasOnlyReadVerb ? 'http_delete_read_conflict' : 'http_delete_method',
-      hasOnlyReadVerb ? readVerbs : unique(['delete', ...dangerousVerbs]),
-      hasOnlyReadVerb
-        ? `DELETE endpoint matched read verb(s) [${readVerbs.join(', ')}]; kept DANGEROUS_WRITE (fail-closed)`
-        : 'HTTP DELETE treated as DANGEROUS_WRITE',
-      { conflict: hasOnlyReadVerb, needsReview: hasOnlyReadVerb }
-    );
-  }
-
-  if (m === 'PUT' || m === 'PATCH') {
-    const isDanger = dangerousVerbs.length > 0 || sensitiveNouns.length > 0 || tokenNouns.length > 0;
-    const hasOnlyReadVerb = readVerbs.length > 0 && writeVerbs.length === 0 && dangerousVerbs.length === 0;
-    return makeResult(
-      isDanger ? 'DANGEROUS_WRITE' : 'WRITE',
-      hasOnlyReadVerb
-        ? 'http_write_read_conflict'
-        : isDanger
-          ? 'http_write_sensitive_resource'
-          : 'http_write_method',
-      isDanger ? unique([...dangerousVerbs, ...sensitiveNouns, ...tokenNouns]) : writeVerbs.length ? writeVerbs : [m.toLowerCase()],
-      hasOnlyReadVerb
-        ? `${m} endpoint matched read verb(s) [${readVerbs.join(', ')}]; kept ${isDanger ? 'DANGEROUS_WRITE' : 'WRITE'} (fail-closed)`
-        : isDanger
-          ? `${m} targets destructive or sensitive resource`
-          : `HTTP ${m} mutating operation`,
-      { conflict: hasOnlyReadVerb, needsReview: hasOnlyReadVerb }
-    );
-  }
-
-  // POST: verb-first classification (sensitive nouns alone do NOT override read/token-fetch endpoints!)
-  if (dangerousVerbs.length > 0) {
-    return makeResult(
-      'DANGEROUS_WRITE',
-      'post_dangerous_verb',
-      unique([...dangerousVerbs, ...sensitiveNouns, ...tokenNouns]),
-      `POST matched destructive verb(s) [${dangerousVerbs.join(', ')}]`
-    );
-  }
-  if (writeVerbs.length > 0 && (sensitiveNouns.length > 0 || tokenNouns.length > 0)) {
-    const matched = unique([...writeVerbs, ...sensitiveNouns, ...tokenNouns]);
-    return makeResult(
-      'DANGEROUS_WRITE',
-      'post_mutating_sensitive_resource',
-      matched,
-      `POST mutating verb(s) [${writeVerbs.join(', ')}] combined with sensitive resource [${unique([...sensitiveNouns, ...tokenNouns]).join(', ')}]`
-    );
-  }
-  if (writeVerbs.length > 0) {
-    return makeResult(
-      'WRITE',
-      'post_write_verb',
-      writeVerbs,
-      `POST matched write verb(s) [${writeVerbs.join(', ')}]`
-    );
-  }
-  if (readVerbs.length > 0 || readNouns.length > 0) {
-    const matched = unique([...readVerbs, ...readNouns]);
-    return makeResult(
-      'READ_POST',
-      'post_read_semantics',
-      matched,
-      `POST matched read token(s) [${matched.join(', ')}]`
-    );
-  }
-  if (tokenNouns.length > 0) {
-    return makeResult(
-      'READ_POST',
-      'post_token_acquisition',
-      tokenNouns,
-      `POST token acquisition endpoint [${tokenNouns.join(', ')}] without destructive verb; classified as READ_POST (advisory in cold scan)`
-    );
-  }
-
-  // Fail-closed default for unknown POST endpoints
-  return makeResult(
-    'WRITE',
-    'unknown_post_default_write',
-    [],
-    'Unknown POST semantics; defaulting to WRITE (fail-closed) pending confirmation',
-    { needsReview: true }
-  );
-}
-
-export function classifySafety(input) {
-  return classifySafetyDetailed(input).safety;
-}
-
-export function isMutatingSafety(safety) {
-  return safety === 'WRITE' || safety === 'DANGEROUS_WRITE';
+  const hostPrefix = host ? `${String(host).toLowerCase()}|` : '';
+  return `${hostPrefix}${String(method || 'GET').toUpperCase()} ${genericPath}${op}`;
 }
 
 export function generateCapabilityId({ method, pathTemplate, symbolName = '', operationName = '' }) {
@@ -409,16 +159,24 @@ export function generateCapabilityId({ method, pathTemplate, symbolName = '', op
 }
 
 function mergeParamMaps(target = {}, incoming = {}) {
-  const out = { ...target };
+  const out = {};
+  for (const [key, prev] of Object.entries(target || {})) {
+    if (!key || key.length > 64) continue;
+    out[key] = {
+      ...prev,
+      ...(prev?.example !== undefined ? { example: sanitizeExampleValue(key, prev.example) } : {})
+    };
+  }
   for (const [key, meta] of Object.entries(incoming || {})) {
     if (!key || key.length > 64) continue;
     const prev = out[key] || {};
+    const rawEx = meta.example !== undefined ? meta.example : prev.example;
     out[key] = {
       type: meta.type && meta.type !== 'unknown' ? meta.type : prev.type || 'string',
       required: Boolean(prev.required || meta.required),
       description: meta.description || prev.description || '',
       enum: meta.enum || prev.enum || undefined,
-      example: meta.example !== undefined ? meta.example : prev.example
+      example: rawEx !== undefined ? sanitizeExampleValue(key, rawEx) : undefined
     };
   }
   return out;
@@ -612,10 +370,6 @@ export function computeSchemaCompleteness(cap) {
  * why auth wasn't captured and what to do next instead of emitting an ambiguous "{}".
  */
 export function buildAuthHints({ session = null, staticAuthHints = null, explicitAuthHints = null, reason = '' } = {}) {
-  if (explicitAuthHints && typeof explicitAuthHints === 'object' && typeof explicitAuthHints.authCaptured === 'boolean') {
-    return explicitAuthHints;
-  }
-
   const detectedHeaders = [...new Set(staticAuthHints?.detectedHeaders || [])];
   const detectedTokenKeys = [...new Set(staticAuthHints?.detectedTokenKeys || [])];
   const usesCredentials = Boolean(staticAuthHints?.usesCredentials);
@@ -629,9 +383,11 @@ export function buildAuthHints({ session = null, staticAuthHints = null, explici
       ((Array.isArray(session.cookies) && session.cookies.length > 0) ||
         session.bearerToken ||
         session.csrfToken ||
+        session.principal ||
         (session.extraHeaders && Object.keys(session.extraHeaders).length > 0))
   );
 
+  // Live captured session ALWAYS overrides a stale explicitAuthHints ({ authCaptured: false }) inherited from a prior cold scan!
   if (hasCapturedSession) {
     const schemes = [];
     if (session.cookies?.length) schemes.push('cookie');
@@ -652,6 +408,10 @@ export function buildAuthHints({ session = null, staticAuthHints = null, explici
       hasCsrfToken: Boolean(session.csrfToken),
       detectedStaticSchemes
     };
+  }
+
+  if (explicitAuthHints && typeof explicitAuthHints === 'object' && typeof explicitAuthHints.authCaptured === 'boolean') {
+    return explicitAuthHints;
   }
 
   return {
@@ -718,6 +478,13 @@ function escapeRegexLiteral(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function escapeSegmentWithParams(seg) {
+  return String(seg || '')
+    .split(/(:[a-zA-Z_][a-zA-Z0-9_]*)/g)
+    .map((part) => (part.startsWith(':') ? '[^/]+' : escapeRegexLiteral(part)))
+    .join('');
+}
+
 function prefixTemplateMatchesConcrete(prefixTemplate, concretePrefix) {
   const tpl = String(prefixTemplate || '').replace(/\/+$/, '');
   const conc = String(concretePrefix || '').replace(/\/+$/, '');
@@ -728,7 +495,7 @@ function prefixTemplateMatchesConcrete(prefixTemplate, concretePrefix) {
     '^' +
     tpl
       .split('/')
-      .map((seg) => (seg.startsWith(':') ? '[^/]+' : escapeRegexLiteral(seg)))
+      .map((seg) => escapeSegmentWithParams(seg))
       .join('/') +
     '$';
   return new RegExp(pattern).test(conc);
@@ -742,11 +509,136 @@ function extractMatchingPrefixFromPath(prefixTemplate, concretePath) {
     '^(' +
     tpl
       .split('/')
-      .map((seg) => (seg.startsWith(':') ? '[^/]+' : escapeRegexLiteral(seg)))
+      .map((seg) => escapeSegmentWithParams(seg))
       .join('/') +
     ')(?=\\/|$)';
   const m = conc.match(new RegExp(pattern));
   return m ? m[1] : '';
+}
+
+export function computeEvidenceTier(cap, { authCaptured = false } = {}) {
+  const ev = new Set(cap?.evidence || []);
+  if (cap?.readiness === 'FORBIDDEN' || cap?.access?.source === 'runtime-403' || cap?.access?.source === 'read-probe-403') {
+    return 'pruned_403';
+  }
+  if (ev.has('runtime') || ev.has('har')) {
+    return 'runtime_verified';
+  }
+  if (authCaptured && cap?.readiness === 'VERIFIED_READY') {
+    return 'authenticated_reachable';
+  }
+  return 'discovered';
+}
+
+const GENERIC_NON_SYSTEM_SEGMENTS = new Set([
+  'api', 'v1', 'v2', 'v3', 'rest', 'rpc', 'trpc', 'graphql', 'gql', 'gateway', 'open', 'openapi', 'public', 'common', 'auth', 'static', 'assets'
+]);
+
+export function inferSystemKeyInfo(pathTemplate = '', { origin = '', systems = [], resolvedFromUnresolved = null } = {}) {
+  const cleanPath = String(pathTemplate || '').split('?')[0];
+  const systemCodes = (systems || [])
+    .map((s) => String(s?.code || '').trim().toLowerCase())
+    .filter(Boolean);
+  const systemCodeSet = new Set(systemCodes);
+  const candidates = [];
+  const prefixCandidates = [];
+
+  const addSys = (raw) => {
+    const k = String(raw || '').trim().toLowerCase();
+    if (!k || GENERIC_NON_SYSTEM_SEGMENTS.has(k) || k.startsWith(':')) return;
+    if (!candidates.includes(k)) candidates.push(k);
+  };
+  const addPrefix = (raw) => {
+    const p = String(raw || '').trim();
+    if (!p || prefixCandidates.includes(p)) return;
+    prefixCandidates.push(p);
+  };
+
+  if (resolvedFromUnresolved?.learnedPrefix) {
+    addPrefix(resolvedFromUnresolved.learnedPrefix);
+  }
+
+  // 1. /{systemKey}-proxy/...
+  const proxyMatch = cleanPath.match(/^\/([a-zA-Z0-9_-]+)-proxy(?=\/|$)/i);
+  if (proxyMatch) {
+    addSys(proxyMatch[1]);
+    addPrefix(`/${proxyMatch[1]}-proxy`);
+  }
+
+  // 2. /{systemKey}/gateway/... or /gateway/{systemKey}/... or /{systemKey}/api/...
+  const segs = cleanPath.split('/').filter(Boolean);
+  if (segs.length >= 2) {
+    if (segs[0].toLowerCase() === 'gateway' && !segs[1].startsWith(':')) {
+      addSys(segs[1]);
+      addPrefix(`/gateway/${segs[1]}`);
+    } else if (/^(?:gateway|api)$/i.test(segs[1]) && !GENERIC_NON_SYSTEM_SEGMENTS.has(segs[0].toLowerCase())) {
+      addSys(segs[0]);
+      addPrefix(`/${segs[0]}`);
+    } else if (systemCodeSet.has(segs[0].toLowerCase())) {
+      addSys(segs[0]);
+      addPrefix(`/${segs[0]}`);
+    }
+  }
+
+  // 3. Subdomain host hint matching known principal systems (e.g. test-space.internal -> space)
+  if (origin && systemCodes.length > 0) {
+    try {
+      const host = new URL(origin).hostname.toLowerCase();
+      const firstLabel = host.split('.')[0] || '';
+      const tokens = firstLabel.split(/[-_]+/).filter(Boolean);
+      for (const tok of tokens) {
+        if (systemCodeSet.has(tok)) addSys(tok);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    systemKeyHint: candidates[0] || undefined,
+    systemKeyCandidates: candidates.length > 0 ? candidates : undefined,
+    prefixCandidates: prefixCandidates.length > 0 ? prefixCandidates : undefined
+  };
+}
+
+function expandPrefixCandidatesForUnresolved(prefixTemplate = '', { systems = [], observedProxyPrefixes = [], baseList = [] } = {}) {
+  const out = [];
+  const sysCandidates = [];
+  const add = (p) => {
+    const clean = String(p || '').trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+  const addSys = (s) => {
+    const clean = String(s || '').trim().toLowerCase();
+    if (clean && !sysCandidates.includes(clean)) sysCandidates.push(clean);
+  };
+
+  const tpl = String(prefixTemplate || '').trim();
+  if (tpl) add(tpl);
+
+  // If template has :param (e.g. `/:systemKey-proxy` or `/:param0`), expand concrete candidates from principal.systems[] & observed proxies
+  if (tpl && tpl.includes(':')) {
+    const systemCodes = (systems || []).map((s) => String(s?.code || '').trim()).filter(Boolean);
+    const hasProxySuffix = /-proxy(?:\/|$)/i.test(tpl);
+    for (const code of systemCodes.slice(0, 30)) {
+      addSys(code);
+      const expanded = tpl.replace(/:[a-zA-Z_][a-zA-Z0-9_]*/, code);
+      add(expanded.startsWith('/') ? expanded : `/${expanded}`);
+      if (!hasProxySuffix) {
+        add(`/${code}-proxy`);
+      }
+    }
+    for (const obs of observedProxyPrefixes) {
+      if (prefixTemplateMatchesConcrete(tpl, obs) || isBareSingleWildcardPrefix(tpl)) {
+        add(obs);
+        const pm = obs.match(/^\/([a-zA-Z0-9_-]+)-proxy$/i);
+        if (pm) addSys(pm[1]);
+      }
+    }
+  }
+
+  for (const b of baseList || []) add(b);
+  return { prefixCandidates: out, systemKeyCandidates: sysCandidates };
 }
 
 function extractAnchoredPrefixAnchor(rawPath = '') {
@@ -775,6 +667,9 @@ function normalizeContentType(raw) {
  * Merge raw capability candidates from bundle AST, source repo, OpenAPI, and runtime capture
  * into a unified, deduplicated Capability Graph IR (including unresolved dynamic-prefix queue
  * and automatic runtime resolution when live traffic reveals concrete prefixes).
+ * @param {any[]} candidates
+ * @param {Record<string, any>} [meta]
+ * @returns {Record<string, any>}
  */
 export function mergeCapabilities(candidates, meta = {}) {
   const byKey = new Map();
@@ -804,16 +699,21 @@ export function mergeCapabilities(candidates, meta = {}) {
         const k = (eqIdx === -1 ? pair : pair.slice(0, eqIdx)).trim();
         const v = eqIdx === -1 ? '' : pair.slice(eqIdx + 1).trim();
         if (k && !k.includes('${') && !k.includes(':')) {
-          inlineQueryParams[k] = { type: 'string', required: false, example: v || undefined };
+          inlineQueryParams[k] = { type: 'string', required: false, example: v ? sanitizeExampleValue(k, v) : undefined };
         }
       }
       cleanRawPath = rawWithQs.slice(0, qIdx);
     }
 
     const templateNoQs = String(item.pathTemplate || cleanRawPath).split('?')[0];
-    const dedupeKey = `${method} ${templateNoQs} ${item.prefixTemplate || ''}`;
+    const itemOrigin = typeof item.origin === 'string' && /^https?:\/\//i.test(item.origin) ? item.origin : '';
+    const dedupeKey = `${itemOrigin}|${method} ${templateNoQs} ${item.prefixTemplate || ''}`;
     const queryParams = mergeParamMaps(inlineQueryParams, item.queryParams || {});
-    const bodyParams = { ...(item.bodyParams || {}) };
+    const bodyParams = mergeParamMaps({}, item.bodyParams || {});
+    const incomingSources = [
+      ...(Array.isArray(item.sources) ? item.sources : []),
+      ...(item.sourceFile ? [item.sourceFile] : [])
+    ].filter(Boolean);
     const evidence = new Set(item.evidence || ['bundle']);
     const schemaSources = [...new Set(item.schemaSources || [])];
     const safetyInfo = classifySafetyDetailed({
@@ -846,19 +746,25 @@ export function mergeCapabilities(candidates, meta = {}) {
         pathTemplate: templateNoQs,
         prefixTemplate: item.prefixTemplate || undefined,
         origin: typeof item.origin === 'string' && /^https?:\/\//i.test(item.origin) ? item.origin : undefined,
+        systemKeyHint: item.systemKeyHint || undefined,
         unresolvedPrefix: true,
+        expr: item.expr || templateNoQs,
+        chunk: item.chunk || item.sourceFile || undefined,
+        span: item.span || undefined,
         reason: item.reason || 'Request prefix could not be statically resolved',
         candidatePrefixes,
+        prefixCandidates: candidatePrefixes,
         symbolName: item.symbolName || undefined,
         safety: safetyInfo.safety,
         safetyConflict: safetyInfo.safetyConflict,
         safetyNeedsReview: safetyInfo.safetyNeedsReview,
+        safetyAxes: safetyInfo.safetyAxes,
         safetyEvidence: safetyInfo.safetyEvidence,
         queryParams,
         bodyParams,
         evidence: [...evidence],
         extractionKind: item.extractionKind || 'object-literal',
-        sources: item.sourceFile ? [item.sourceFile] : [],
+        sources: [...new Set(incomingSources)],
         confidence: confInfo.confidence,
         confidenceEvidence: confInfo.confidenceEvidence,
         schemaSources
@@ -868,10 +774,14 @@ export function mergeCapabilities(candidates, meta = {}) {
     } else {
       existing.queryParams = mergeParamMaps(existing.queryParams, queryParams);
       existing.bodyParams = mergeParamMaps(existing.bodyParams, bodyParams);
-      if (item.sourceFile && !existing.sources.includes(item.sourceFile)) {
-        existing.sources.push(item.sourceFile);
+      for (const s of incomingSources) {
+        if (!existing.sources.includes(s)) existing.sources.push(s);
       }
+      if (!existing.expr && item.expr) existing.expr = item.expr;
+      if (!existing.chunk && (item.chunk || item.sourceFile)) existing.chunk = item.chunk || item.sourceFile;
+      if (!existing.span && item.span) existing.span = item.span;
       existing.candidatePrefixes = [...new Set([...existing.candidatePrefixes, ...candidatePrefixes])];
+      existing.prefixCandidates = existing.candidatePrefixes;
     }
   }
 
@@ -923,7 +833,24 @@ export function mergeCapabilities(candidates, meta = {}) {
     if (!norm) continue;
 
     const operationName = cand.operationName || '';
-    const key = canonicalEndpointKey(method, norm.pathTemplate, operationName);
+    const candOrigin = norm.origin || (typeof cand.origin === 'string' && /^https?:\/\//i.test(cand.origin) ? cand.origin : '');
+    let defaultOrigin = '';
+    if (meta.baseUrl) {
+      try {
+        defaultOrigin = new URL(meta.baseUrl).origin;
+      } catch {
+        defaultOrigin = '';
+      }
+    }
+    let keyHost = '';
+    if (candOrigin && defaultOrigin && candOrigin !== defaultOrigin) {
+      try {
+        keyHost = new URL(candOrigin).host;
+      } catch {
+        keyHost = '';
+      }
+    }
+    const key = canonicalEndpointKey(method, norm.pathTemplate, operationName, keyHost);
     const existing = byKey.get(key);
 
     const chooseBetterPath = (a, b) => {
@@ -956,13 +883,18 @@ export function mergeCapabilities(candidates, meta = {}) {
         symbolName,
         operationName,
         graphqlType: cand.graphqlType || '',
-        evidence: [...evidence]
+        evidence: [...evidence],
+        span: cand.span
       });
       const extractionKind =
         cand.extractionKind ||
         (evidence.has('openapi') ? 'openapi' : evidence.has('runtime') ? 'runtime' : 'wrapper-call');
       const methodExplicit = cand.methodExplicit !== undefined ? Boolean(cand.methodExplicit) : true;
-      const bodyParams = cand.bodyParams ? { ...cand.bodyParams } : {};
+      const bodyParams = mergeParamMaps({}, cand.bodyParams || {});
+      const incomingCapSources = [
+        ...(Array.isArray(cand.sources) ? cand.sources : []),
+        ...(cand.sourceFile ? [cand.sourceFile] : [])
+      ].filter(Boolean);
       const hasParams =
         Object.keys(pathParams).length > 0 || Object.keys(queryParams).length > 0 || Object.keys(bodyParams).length > 0;
       const confInfo = computeConfidenceDetailed(evidence, {
@@ -994,6 +926,7 @@ export function mergeCapabilities(candidates, meta = {}) {
         safety: safetyInfo.safety,
         safetyConflict: safetyInfo.safetyConflict,
         safetyNeedsReview: safetyInfo.safetyNeedsReview,
+        safetyAxes: safetyInfo.safetyAxes,
         safetyEvidence: safetyInfo.safetyEvidence,
         mode: cand.mode || 'pure-http',
         symbolName: symbolName || undefined,
@@ -1006,10 +939,17 @@ export function mergeCapabilities(candidates, meta = {}) {
         evidence: [...evidence],
         extractionKind,
         methodExplicit,
-        sources: cand.sourceFile ? [cand.sourceFile] : [],
+        sources: [...new Set(incomingCapSources)],
         confidence: confInfo.confidence,
         confidenceEvidence: confInfo.confidenceEvidence,
         schemaSources: [...incomingSchemaSources],
+        readiness: cand.readiness || undefined,
+        access: cand.access || undefined,
+        span: cand.span || undefined,
+        systemKeyHint: cand.systemKeyHint || undefined,
+        resolvedFromUnresolved: cand.resolvedFromUnresolved || undefined,
+        paramAliases: cand.paramAliases ? { ...cand.paramAliases } : undefined,
+        pageClientHook: cand.pageClientHook || undefined,
         sampleResponse: cand.sampleResponse || undefined
       };
       capObj.schemaCompleteness = computeSchemaCompleteness(capObj).schemaCompleteness;
@@ -1017,6 +957,16 @@ export function mergeCapabilities(candidates, meta = {}) {
     } else {
       const evidence = new Set([...existing.evidence, ...(cand.evidence || [])]);
       existing.pathTemplate = chooseBetterPath(existing.pathTemplate, norm.pathTemplate);
+      if (cand.readiness && (!existing.readiness || cand.readiness === 'FORBIDDEN' || (cand.evidence || []).includes('runtime'))) {
+        existing.readiness = cand.readiness;
+      }
+      if (cand.access && (!existing.access || cand.access.source === 'runtime-403' || cand.access.source === 'read-probe-403')) {
+        existing.access = cand.access;
+      }
+      if (cand.span && !existing.span) existing.span = cand.span;
+      if (cand.systemKeyHint && !existing.systemKeyHint) {
+        existing.systemKeyHint = cand.systemKeyHint;
+      }
       if (!existing.origin && (norm.origin || cand.origin)) {
         const maybeOrigin = norm.origin || cand.origin;
         if (typeof maybeOrigin === 'string' && /^https?:\/\//i.test(maybeOrigin)) existing.origin = maybeOrigin;
@@ -1069,9 +1019,20 @@ export function mergeCapabilities(candidates, meta = {}) {
           operationName: existing.operationName || ''
         });
       }
-      if (cand.sampleResponse && !existing.sampleResponse) existing.sampleResponse = cand.sampleResponse;
-      if (cand.sourceFile && !existing.sources.includes(cand.sourceFile)) {
-        existing.sources.push(cand.sourceFile);
+      if (cand.sampleResponse && (!existing.sampleResponse || (!existing.sampleResponse.dataKeys && cand.sampleResponse.dataKeys))) {
+        existing.sampleResponse = cand.sampleResponse;
+      }
+      for (const s of [...(Array.isArray(cand.sources) ? cand.sources : []), ...(cand.sourceFile ? [cand.sourceFile] : [])]) {
+        if (s && !existing.sources.includes(s)) existing.sources.push(s);
+      }
+      if (cand.resolvedFromUnresolved && !existing.resolvedFromUnresolved) {
+        existing.resolvedFromUnresolved = cand.resolvedFromUnresolved;
+      }
+      if (cand.paramAliases) {
+        existing.paramAliases = { ...(existing.paramAliases || {}), ...cand.paramAliases };
+      }
+      if (cand.pageClientHook && !existing.pageClientHook) {
+        existing.pageClientHook = cand.pageClientHook;
       }
       existing.evidence = [...evidence];
       existing.extractionKind = pickStrongerExtractionKind(existing.extractionKind, cand.extractionKind);
@@ -1084,11 +1045,13 @@ export function mergeCapabilities(candidates, meta = {}) {
         symbolName: existing.symbolName || '',
         operationName: existing.operationName || '',
         graphqlType: existing.graphqlType || '',
-        evidence: existing.evidence
+        evidence: existing.evidence,
+        span: existing.span || cand.span || undefined
       });
       existing.safety = safetyInfo.safety;
       existing.safetyConflict = safetyInfo.safetyConflict;
       existing.safetyNeedsReview = safetyInfo.safetyNeedsReview;
+      existing.safetyAxes = safetyInfo.safetyAxes;
       existing.safetyEvidence = safetyInfo.safetyEvidence;
 
       const hasParams =
@@ -1158,11 +1121,13 @@ export function mergeCapabilities(candidates, meta = {}) {
         symbolName: matchedRuntime.symbolName || '',
         operationName: matchedRuntime.operationName || '',
         graphqlType: matchedRuntime.graphqlType || '',
-        evidence: matchedRuntime.evidence
+        evidence: matchedRuntime.evidence,
+        span: matchedRuntime.span || uEntry.span
       });
       matchedRuntime.safety = safetyInfo.safety;
       matchedRuntime.safetyConflict = safetyInfo.safetyConflict;
       matchedRuntime.safetyNeedsReview = safetyInfo.safetyNeedsReview;
+      matchedRuntime.safetyAxes = safetyInfo.safetyAxes;
       matchedRuntime.safetyEvidence = safetyInfo.safetyEvidence;
 
       const hasParams =
@@ -1234,16 +1199,62 @@ export function mergeCapabilities(candidates, meta = {}) {
     }
   }
 
+  // Helper: resolve a dynamic prefixTemplate (e.g. "/:systemKey-proxy" or "/:env/api")
+  // against explicit prefix mappings by exact key, variable name (e.g. {"systemKey":"space-proxy"} or {"systemKey":"space"}), or "*" wildcard.
+  const ensureLeadingSlash = (p) => {
+    const s = String(p || '').trim().replace(/\/+$/, '');
+    if (!s) return '';
+    if (/^https?:\/\//i.test(s)) return s;
+    return s.startsWith('/') ? s : `/${s}`;
+  };
+  const resolveExplicitForTemplate = (tpl) => {
+    if (tpl && explicitResolvedPrefixes[tpl]) {
+      return ensureLeadingSlash(explicitResolvedPrefixes[tpl]);
+    }
+    if (tpl && tpl.includes(':')) {
+      const m = tpl.match(/^\/:([a-zA-Z_][a-zA-Z0-9_]*)([^/]*)(.*)$/);
+      if (m) {
+        const [, varName, segSuffix, rest] = m;
+        const mapped = explicitResolvedPrefixes[varName] || explicitResolvedPrefixes[`:${varName}`];
+        if (mapped) {
+          const cleanVal = String(mapped).trim().replace(/^\/+|\/+$/g, '');
+          if (cleanVal) {
+            if (segSuffix && cleanVal.toLowerCase().endsWith(segSuffix.toLowerCase())) {
+              return ensureLeadingSlash(`${cleanVal}${rest}`);
+            }
+            return ensureLeadingSlash(`${cleanVal}${segSuffix}${rest}`);
+          }
+        }
+      }
+    }
+    if (explicitResolvedPrefixes['*']) {
+      return ensureLeadingSlash(explicitResolvedPrefixes['*']);
+    }
+    return '';
+  };
+
+  let defaultOriginForPass2 = '';
+  if (meta.baseUrl) {
+    try {
+      defaultOriginForPass2 = new URL(meta.baseUrl).origin;
+    } catch {
+      defaultOriginForPass2 = '';
+    }
+  }
+
   // Pass 2: Cascade learned concrete prefixes across remaining sibling unresolved entries
   for (const [uKey, uEntry] of [...unresolvedByKey.entries()]) {
     const anchor = isBareSingleWildcardPrefix(uEntry.prefixTemplate)
       ? extractAnchoredPrefixAnchor(uEntry.rawPath)
       : '';
     const anchoredHit = anchor ? anchoredPrefixMap.get(`${uEntry.prefixTemplate}|${anchor}`) : '';
-    const learnedPrefix =
-      (uEntry.prefixTemplate && learnedPrefixMap.get(uEntry.prefixTemplate)) ||
-      anchoredHit ||
-      (learnedPrefixMap.get('*') || '');
+    const explicitHit = resolveExplicitForTemplate(uEntry.prefixTemplate);
+    const learnedPrefix = ensureLeadingSlash(
+      explicitHit ||
+        (uEntry.prefixTemplate && learnedPrefixMap.get(uEntry.prefixTemplate)) ||
+        anchoredHit ||
+        ''
+    );
     if (!learnedPrefix) continue;
     if (anchoredHit && uEntry.prefixTemplate && !learnedPrefixMap.has(`${uEntry.prefixTemplate}${anchor}`)) {
       learnedPrefixMap.set(`${uEntry.prefixTemplate}${anchor}`, `${anchoredHit}${anchor}`);
@@ -1254,11 +1265,18 @@ export function mergeCapabilities(candidates, meta = {}) {
     const norm = normalizeUrlTemplate(concreteUrl);
     if (!norm) continue;
 
-    const key = canonicalEndpointKey(uEntry.method, norm.pathTemplate, '');
+    const uOrigin = norm.origin || (typeof uEntry.origin === 'string' && /^https?:\/\//i.test(uEntry.origin) ? uEntry.origin : '');
+    let uKeyHost = '';
+    if (uOrigin && defaultOriginForPass2 && uOrigin !== defaultOriginForPass2) {
+      try {
+        uKeyHost = new URL(uOrigin).host;
+      } catch {
+        uKeyHost = '';
+      }
+    }
+    const key = canonicalEndpointKey(uEntry.method, norm.pathTemplate, '', uKeyHost);
     const existingCap = byKey.get(key);
-    const sourceTag = explicitResolvedPrefixes[uEntry.prefixTemplate || '*']
-      ? 'explicit-prefix'
-      : 'runtime-prefix-cascade';
+    const sourceTag = explicitHit ? 'explicit-prefix' : 'runtime-prefix-cascade';
 
     if (existingCap) {
       existingCap.queryParams = mergeParamMaps(uEntry.queryParams || {}, existingCap.queryParams || {});
@@ -1266,6 +1284,7 @@ export function mergeCapabilities(candidates, meta = {}) {
       existingCap.evidence = [...new Set([...(existingCap.evidence || []), ...(uEntry.evidence || [])])];
       existingCap.sources = [...new Set([...(existingCap.sources || []), ...(uEntry.sources || [])])];
       existingCap.schemaSources = [...new Set([...(existingCap.schemaSources || []), ...(uEntry.schemaSources || [])])];
+      if (!existingCap.span && uEntry.span) existingCap.span = uEntry.span;
       existingCap.schemaCompleteness = computeSchemaCompleteness(existingCap).schemaCompleteness;
       existingCap.resolvedFromUnresolved = {
         rawPath: uEntry.rawPath,
@@ -1281,7 +1300,8 @@ export function mergeCapabilities(candidates, meta = {}) {
         method: uEntry.method,
         pathTemplate: norm.pathTemplate,
         symbolName: uEntry.symbolName || '',
-        evidence: [...evidenceSet]
+        evidence: [...evidenceSet],
+        span: uEntry.span
       });
       const hasParams =
         Object.keys(pathParams).length > 0 ||
@@ -1302,19 +1322,20 @@ export function mergeCapabilities(candidates, meta = {}) {
         canonicalKey: key,
         method: uEntry.method,
         pathTemplate: norm.pathTemplate,
-        origin: uEntry.origin || undefined,
+        origin: uOrigin || undefined,
         protocol: 'http',
         safety: safetyInfo.safety,
         safetyConflict: safetyInfo.safetyConflict,
         safetyNeedsReview: safetyInfo.safetyNeedsReview,
+        safetyAxes: safetyInfo.safetyAxes,
         safetyEvidence: safetyInfo.safetyEvidence,
         mode: 'pure-http',
         symbolName: uEntry.symbolName || undefined,
         description: '',
         requiresCsrf: false,
         pathParams,
-        queryParams: { ...(uEntry.queryParams || {}) },
-        bodyParams: { ...(uEntry.bodyParams || {}) },
+        queryParams: mergeParamMaps({}, uEntry.queryParams || {}),
+        bodyParams: mergeParamMaps({}, uEntry.bodyParams || {}),
         headers: {},
         evidence: [...evidenceSet],
         extractionKind: uEntry.extractionKind || 'object-literal',
@@ -1323,6 +1344,8 @@ export function mergeCapabilities(candidates, meta = {}) {
         confidence: confInfo.confidence,
         confidenceEvidence: confInfo.confidenceEvidence,
         schemaSources: [...(uEntry.schemaSources || [])],
+        span: uEntry.span || undefined,
+        systemKeyHint: uEntry.systemKeyHint || undefined,
         resolvedFromUnresolved: {
           rawPath: uEntry.rawPath,
           prefixTemplate: uEntry.prefixTemplate || undefined,
@@ -1367,15 +1390,117 @@ export function mergeCapabilities(candidates, meta = {}) {
     reason: meta.authReason || ''
   });
 
+  // Enrich every capability & unresolved entry with v0.6.0 Join Keys + 4-tier evidenceTier
+  const principalSystems = meta.session?.principal?.systems || meta.systems || [];
+  const observedProxyPrefixes = [
+    ...new Set(
+      capabilities
+        .map((c) => {
+          const pm = String(c.pathTemplate || '').match(/^(\/[a-zA-Z0-9_-]+-proxy)(?=\/|$)/i);
+          return pm ? pm[1] : '';
+        })
+        .filter(Boolean)
+    )
+  ];
+
+  const extractHost = (urlLike) => {
+    try {
+      return urlLike ? new URL(urlLike).host : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const defaultHost = extractHost(meta.baseUrl);
+
+  for (const cap of capabilities) {
+    if (!cap.safetyAxes) {
+      const si = classifySafetyDetailed({
+        method: cap.method,
+        pathTemplate: cap.pathTemplate,
+        symbolName: cap.symbolName || '',
+        operationName: cap.operationName || '',
+        graphqlType: cap.graphqlType || '',
+        evidence: cap.evidence || []
+      });
+      cap.safetyAxes = si.safetyAxes;
+    }
+    cap.evidenceTier = computeEvidenceTier(cap, { authCaptured: Boolean(authHints.authCaptured) });
+    cap.resolvedPathTemplate = cap.pathTemplate;
+    cap.host = extractHost(cap.origin) || defaultHost;
+    const sysInfo = inferSystemKeyInfo(cap.pathTemplate, {
+      origin: cap.origin || meta.baseUrl || '',
+      systems: principalSystems,
+      resolvedFromUnresolved: cap.resolvedFromUnresolved || null
+    });
+    if (sysInfo.systemKeyHint && !cap.systemKeyHint) cap.systemKeyHint = sysInfo.systemKeyHint;
+    if (sysInfo.systemKeyCandidates) {
+      cap.systemKeyCandidates = [...new Set([...(cap.systemKeyHint ? [cap.systemKeyHint] : []), ...sysInfo.systemKeyCandidates])];
+    } else if (cap.systemKeyHint) {
+      cap.systemKeyCandidates = [cap.systemKeyHint];
+    }
+    if (sysInfo.prefixCandidates) cap.prefixCandidates = sysInfo.prefixCandidates;
+  }
+
+  for (const u of unresolved) {
+    const expanded = expandPrefixCandidatesForUnresolved(u.prefixTemplate, {
+      systems: principalSystems,
+      observedProxyPrefixes,
+      baseList: u.candidatePrefixes || []
+    });
+    u.prefixCandidates = expanded.prefixCandidates;
+    u.candidatePrefixes = expanded.prefixCandidates;
+    if (expanded.systemKeyCandidates.length > 0) {
+      u.systemKeyCandidates = expanded.systemKeyCandidates;
+      u.systemKeyHint = expanded.systemKeyCandidates[0];
+    }
+    u.evidenceTier = 'discovered';
+  }
+
+  const permissionGates = dedupePermissionGates(meta.permissionGates || []);
+  const permissionAudit =
+    Array.isArray(meta.expectedPermissionCodes) && meta.expectedPermissionCodes.length > 0
+      ? auditPermissionGates(permissionGates, meta.expectedPermissionCodes)
+      : undefined;
+
   const schemaCompletenessCounts = {
     full: capabilities.filter((c) => c.schemaCompleteness === 'full').length,
     partial: capabilities.filter((c) => c.schemaCompleteness === 'partial').length,
     none: capabilities.filter((c) => c.schemaCompleteness === 'none').length
   };
+  const evidenceTierCounts = {
+    discovered: capabilities.filter((c) => c.evidenceTier === 'discovered').length,
+    authenticated_reachable: capabilities.filter((c) => c.evidenceTier === 'authenticated_reachable').length,
+    pruned_403: capabilities.filter((c) => c.evidenceTier === 'pruned_403').length,
+    runtime_verified: capabilities.filter((c) => c.evidenceTier === 'runtime_verified').length
+  };
+  const generatedAt = new Date().toISOString();
+  const hostsManifest =
+    Array.isArray(meta.hosts) && meta.hosts.length > 0
+      ? meta.hosts
+      : meta.baseUrl
+        ? [{ host: defaultHost || meta.baseUrl, url: meta.baseUrl, role: 'portal' }]
+        : [];
+
+  const hasRuntimeCaps = capabilities.some((c) => c.evidence.includes('runtime') || c.evidence.includes('har'));
+  const inferredRunMode =
+    meta.captureMode || (authHints.authCaptured ? 'authenticated' : hasRuntimeCaps ? 'runtime-unauthenticated' : 'cold-static');
 
   return {
-    schemaVersion: '0.5.1',
-    generatedAt: new Date().toISOString(),
+    schemaVersion: '0.6.0',
+    generatedAt,
+    runManifest: {
+      schemaVersion: '0.6.0',
+      generatedAt,
+      elapsedMs: typeof meta.elapsedMs === 'number' && Number.isFinite(meta.elapsedMs) ? Math.round(meta.elapsedMs) : undefined,
+      mode: inferredRunMode,
+      authCaptured: Boolean(authHints.authCaptured),
+      principalUsername: meta.session?.principal?.username || undefined,
+      hosts: hostsManifest,
+      bundleHash: meta.bundleHash || '',
+      chunkCount: meta.chunkCount || 0,
+      chunkHashes: meta.chunkHashes && Object.keys(meta.chunkHashes).length > 0 ? meta.chunkHashes : undefined,
+      probeBreakdown: meta.probeBreakdown || undefined
+    },
     target: {
       baseUrl: meta.baseUrl || '',
       apiBaseUrls: aggregatedBaseUrls,
@@ -1398,14 +1523,19 @@ export function mergeCapabilities(candidates, meta = {}) {
       read: capabilities.filter((c) => c.safety === 'READ' || c.safety === 'READ_POST').length,
       write: capabilities.filter((c) => c.safety === 'WRITE' || c.safety === 'DANGEROUS_WRITE').length,
       dangerousWrite: capabilities.filter((c) => c.safety === 'DANGEROUS_WRITE').length,
+      requiresHuman: capabilities.filter((c) => Boolean(c.safetyAxes?.requiresHuman)).length,
       safetyConflicts: capabilities.filter((c) => c.safetyConflict).length,
       graphql: capabilities.filter((c) => c.protocol === 'graphql').length,
       withRepoEvidence: capabilities.filter((c) => c.evidence.includes('repo')).length,
-      withRuntimeEvidence: capabilities.filter((c) => c.evidence.includes('runtime')).length,
+      withRuntimeEvidence: capabilities.filter((c) => c.evidence.includes('runtime') || c.evidence.includes('har')).length,
+      permissionGates: new Set(permissionGates.map((g) => g.code)).size,
+      evidenceTiers: evidenceTierCounts,
       schemaCompleteness: schemaCompletenessCounts
     },
     capabilities,
-    unresolved
+    unresolved,
+    permissionGates,
+    ...(permissionAudit ? { permissionAudit } : {})
   };
 }
 
@@ -1418,6 +1548,9 @@ export function resolveUnresolvedWithRuntimeTraffic(ir, runtimeCandidates = [], 
   return mergeCapabilities([...existingCandidates, ...(runtimeCandidates || [])], {
     ...(ir?.target || {}),
     unresolved: ir?.unresolved || [],
+    permissionGates: ir?.permissionGates || [],
+    hosts: ir?.runManifest?.hosts || undefined,
+    chunkHashes: ir?.runManifest?.chunkHashes || undefined,
     resolvedPrefixes: {
       ...(ir?.target?.resolvedPrefixes || {}),
       ...(explicitPrefixes || {})

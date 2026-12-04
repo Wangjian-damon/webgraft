@@ -101,6 +101,7 @@ function lightStem(word) {
 
 function extractRawTokens(text) {
   const s = String(text || '');
+  /** @type {string[]} */
   const latin =
     s
       .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
@@ -484,7 +485,9 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
     }
 
     if (score > 10) {
-      const access = evaluateCapabilityAccess(cap, activePrincipal);
+      const access = evaluateCapabilityAccess(cap, activePrincipal, {
+        authCaptured: Boolean(ir.target?.authHints?.authCaptured || activePrincipal)
+      });
       const resolutionPlan = buildResolutionPlan(ir, cap, missingRequired);
       const lowSpecificity = bm25Score === 0 && specificMatchedConcepts.length === 0 && directLatinHits === 0;
       const feasibility = lowSpecificity
@@ -505,6 +508,11 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
             missingRequired,
             resolutionPlan
           });
+      const blockedForExec =
+        access.status === 'OUT_OF_SCOPE' ||
+        access.status === 'DISCOVERED_UNVERIFIED' ||
+        access.status === 'AUTH_REQUIRED' ||
+        feasibility?.canComplete === false;
       scored.push({
         capabilityId: cap.id,
         businessTitle: cap.businessTitle || human.title,
@@ -521,6 +529,7 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
         outOfScope: access.status === 'OUT_OF_SCOPE',
         outOfScopeReason: access.status === 'OUT_OF_SCOPE' ? access.reason : undefined,
         requiresHumanApproval: capIsWrite,
+        recommendedTool: blockedForExec ? null : capIsWrite ? 'run_write' : 'run_read',
         description: cap.description || undefined,
         matchedConcepts,
         specificMatchedConcepts,
@@ -577,6 +586,8 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
 
   return {
     query: queryText,
+    status: topFeasibility?.verdict || 'UNKNOWN',
+    recommendedTool: best ? best.recommendedTool : null,
     writeIntentDetected: wantsWrite || undefined,
     detectedConcepts: [...userConcepts],
     feasibility: topFeasibility,
@@ -589,12 +600,16 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
         : '已接入系统里未命中高置信度确定性路由。请先核对 compactIndex 中是否存在语义匹配的能力（若有，可直接调用 describe_capability 确认参数后执行）；若确实无相关能力，请参考 feasibility.unblockOptions 向用户说明原因并主动提供替代帮助。'
       : best.outOfScope
         ? `当前任务卡在权限边界：「${best.businessTitle}」（${best.outOfScopeReason || '无权限'}）。请勿弹出审批！优先执行 feasibility.unblockOptions.prepAction 拉取详情，然后直接告诉用户「做不了的原因 + 现在能怎么办（含可直接发给有权限同事的转交摘要 / 切号方案）」。`
-        : best.resolutionPlan
-          ? `任务可完成：按 feasibility.logicalSteps 先自动调用 ${best.resolutionPlan.lookupCapabilityId} 查出目标记录，再推进「${best.businessTitle}」。`
-          : best.requiresHumanApproval
-            ? `任务可完成：向用户简明说明逻辑方案并调用 run_write，由系统弹出确认卡经本人确认后办理「${best.businessTitle}」。`
-            : best.missingRequired.length > 0
-              ? `任务可完成，只需一句话向用户澄清缺失信息：${best.missingRequired.join('、')}。`
-              : `任务可直接完成：立即执行「${best.businessTitle}」并只交付业务结论。`
+        : best.access === 'DISCOVERED_UNVERIFIED' || best.feasibility?.unverifiedColdScan
+          ? `未验证，不可直接执行：「${best.businessTitle}」仅来自未登录冷扫描（evidenceTier=discovered），尚未确认当前账号权限边界。请先调用 connect_app(login="headed" | "attach") 或导入 HAR 完成验权，切勿直接调用 run_read / run_write。`
+          : best.access === 'AUTH_REQUIRED' || best.feasibility?.verdict === 'BLOCKED_AUTH'
+            ? `需要先登录：请先完成登录连接或刷新会话，再推进「${best.businessTitle}」。`
+            : best.resolutionPlan
+              ? `任务可完成：按 feasibility.logicalSteps 先自动调用 ${best.resolutionPlan.lookupCapabilityId} 查出目标记录，再推进「${best.businessTitle}」。`
+              : best.requiresHumanApproval
+                ? `任务可完成：向用户简明说明逻辑方案并调用 run_write，由系统弹出确认卡经本人确认后办理「${best.businessTitle}」。`
+                : best.missingRequired.length > 0
+                  ? `任务可完成，只需一句话向用户澄清缺失信息：${best.missingRequired.join('、')}。`
+                  : `任务可直接完成：立即执行「${best.businessTitle}」并只交付业务结论。`
   };
 }

@@ -68,18 +68,54 @@ export function renderCapabilitiesPlaybook(ir, { portalName = 'portal' } = {}) {
   lines.push('## Capabilities by Domain', '');
   for (const [domain, caps] of groups) {
     lines.push(`### ${domain} (${caps.length})`, '');
-    lines.push('| Capability ID | Method & Endpoint | Safety | Schema | Readiness | Parameters | Notes |');
-    lines.push('|---|---|---|---|---|---|---|');
+    lines.push('| Capability ID | Method & Endpoint | Safety | Evidence Tier | Schema | Readiness | Parameters | Notes |');
+    lines.push('|---|---|---|---|---|---|---|---|');
     for (const c of caps) {
       const ep = c.operationName ? `\`${c.method} ${c.pathTemplate} #${c.operationName}\`` : `\`${c.method} ${c.pathTemplate}\``;
       const conflictTag = c.safetyConflict ? ' ⚠️CONFLICT' : '';
+      const unverifiedDanger =
+        (c.safety === 'DANGEROUS_WRITE' || (isMutatingSafety(c.safety) && c.safetyAxes?.blastRadius === 'high')) &&
+        (c.evidenceTier || 'discovered') === 'discovered';
       const safetyBadge =
         (c.safety === 'DANGEROUS_WRITE' ? '🔴 DANGEROUS_WRITE' : c.safety === 'WRITE' ? '🟡 WRITE' : '🟢 ' + c.safety) + conflictTag;
+      const noteParts = [];
+      if (unverifiedDanger) noteParts.push('未验证，不可执行');
+      if (c.systemKeyHint) noteParts.push(`system:${c.systemKeyHint}`);
+      if (c.description) noteParts.push(c.description);
       lines.push(
-        `| \`${c.id}\` | ${ep} | ${safetyBadge} | \`${c.schemaCompleteness || 'unknown'}\` | \`${readinessLabel(c)}\` | \`${formatParamsBrief(c)}\` | ${(c.description || '').replace(/\|/g, '/')} |`
+        `| \`${c.id}\` | ${ep} | ${safetyBadge} | \`${c.evidenceTier || 'discovered'}\` | \`${c.schemaCompleteness || 'unknown'}\` | \`${readinessLabel(c)}\` | \`${formatParamsBrief(c)}\` | ${noteParts.join(' · ').replace(/\|/g, '/')} |`
       );
     }
     lines.push('');
+  }
+
+  if (Array.isArray(ir.permissionGates) && ir.permissionGates.length > 0) {
+    lines.push(`## Discovered Frontend Permission Gates (${ir.permissionGates.length})`, '');
+    lines.push('| Permission Code | Kind | Route / Element | Source |');
+    lines.push('|---|---|---|---|');
+    for (const g of ir.permissionGates.slice(0, 80)) {
+      const loc = g.evidence?.chunk
+        ? `${g.evidence.chunk}${g.evidence.span?.line ? `:${g.evidence.span.line}` : ''}`
+        : '—';
+      lines.push(
+        `| \`${g.code}\` | \`${g.kind}\` | \`${g.route || g.element || '—'}\` | \`${loc}\` |`
+      );
+    }
+    lines.push('');
+  }
+  if (ir.permissionAudit) {
+    const a = ir.permissionAudit;
+    const normNote =
+      a.normalizedMatchedCount > 0
+        ? ` (${a.exactMatchedCount} exact, ${a.normalizedMatchedCount} normalized)`
+        : '';
+    lines.push(
+      `### Permission Gate Audit (${a.matchedCount}/${a.expectedCount} matched${normNote} · recall ${Math.round((a.recall || 0) * 100)}%)`,
+      ''
+    );
+    if (Array.isArray(a.missed) && a.missed.length > 0) {
+      lines.push(`- **Missed (tried but not found)**: ${a.missed.map((k) => `\`${k}\``).join(', ')}`, '');
+    }
   }
 
   if (Array.isArray(ir.unresolved) && ir.unresolved.length > 0) {

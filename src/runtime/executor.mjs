@@ -45,11 +45,20 @@ export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
   const forbiddenCodes = new Set(envelopeCfg.forbiddenCodes || [403]);
   const successCodes = new Set(envelopeCfg.successCodes || [0, 200]);
 
+  if (httpStatus === 0) {
+    return { kind: 'NETWORK_ERROR', detail: String(jsonBody?.error || 'Network or DNS error') };
+  }
   if (httpStatus === 401) return { kind: 'AUTH_EXPIRED', detail: 'HTTP 401 Unauthorized' };
+  if (httpStatus === 429) {
+    const msg = String(jsonBody?.msg || jsonBody?.message || (typeof jsonBody === 'string' ? jsonBody.slice(0, 200) : ''));
+    return { kind: 'ANTI_BOT_OR_RATE_LIMIT', detail: msg || 'HTTP 429 Too Many Requests / Anti-Bot' };
+  }
   if (httpStatus === 403) {
     const msg = String(jsonBody?.msg || jsonBody?.message || jsonBody?.errors?.[0]?.message || (typeof jsonBody === 'string' ? jsonBody.slice(0, 200) : ''));
     if (/csrf/i.test(msg)) return { kind: 'CSRF_INVALID', detail: msg };
-    if (SIGNATURE_OR_WAF_RE.test(msg)) return { kind: 'BROWSER_CONTEXT_REQUIRED', detail: msg };
+    if (SIGNATURE_OR_WAF_RE.test(msg) || /captcha|cloudflare|turnstile|bot|challenge|waf/i.test(msg)) {
+      return { kind: 'BROWSER_CONTEXT_REQUIRED', detail: msg };
+    }
     return { kind: 'FORBIDDEN', detail: msg || 'HTTP 403 Forbidden' };
   }
   if (httpStatus === 404) return { kind: 'ENDPOINT_DRIFT', detail: jsonBody?.msg || 'HTTP 404 Not Found' };
@@ -60,6 +69,12 @@ export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
       return { kind: 'SCHEMA_DRIFT', detail: msg };
     }
     return { kind: 'CLIENT_ERROR', detail: msg || 'HTTP 400 Bad Request' };
+  }
+  if (httpStatus === 405) {
+    return { kind: 'METHOD_NOT_ALLOWED', detail: String(jsonBody?.msg || jsonBody?.message || 'HTTP 405 Method Not Allowed') };
+  }
+  if (httpStatus >= 400 && httpStatus < 500) {
+    return { kind: 'CLIENT_ERROR', detail: String(jsonBody?.msg || jsonBody?.message || `HTTP ${httpStatus}`) };
   }
   if (httpStatus >= 500) return { kind: 'SERVER_ERROR', detail: `HTTP ${httpStatus}` };
 
@@ -738,11 +753,22 @@ export async function executeCapability({
       });
     }
 
-    const res = await fetch(spec.url, {
-      method: spec.method,
-      headers,
-      body: spec.body
-    });
+    let res;
+    try {
+      res = await fetch(spec.url, {
+        method: spec.method,
+        headers,
+        body: spec.body
+      });
+    } catch (err) {
+      const code = err?.cause?.code || err?.code || '';
+      const msg = err?.cause?.message || err?.message || String(err || 'fetch failed');
+      return {
+        status: 0,
+        contentType: '',
+        data: { error: code ? `${code}: ${msg}` : msg }
+      };
+    }
     const respCt = (res.headers.get('content-type') || '').toLowerCase();
     const disp = res.headers.get('content-disposition') || '';
     const isAttachment = /\battachment\b/i.test(disp);
@@ -1392,7 +1418,13 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
       });
       cap.verified = res.ok;
       cap.lastLatencyMs = res.latencyMs;
-      cap.readiness = res.ok ? 'VERIFIED_READY' : res.anomaly?.kind === 'AUTH_EXPIRED' ? 'AUTH_REQUIRED' : 'FAILED';
+      cap.readiness = res.ok
+        ? 'VERIFIED_READY'
+        : res.anomaly?.kind === 'AUTH_EXPIRED'
+          ? 'AUTH_REQUIRED'
+          : res.anomaly?.kind === 'FORBIDDEN'
+            ? 'FORBIDDEN'
+            : 'FAILED';
       checks.push({
         id: cap.id,
         method: cap.method,
@@ -1423,7 +1455,13 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
         });
         cap.verified = res.ok;
         cap.lastLatencyMs = res.latencyMs;
-        cap.readiness = res.ok ? 'VERIFIED_READY' : res.anomaly?.kind === 'AUTH_EXPIRED' ? 'AUTH_REQUIRED' : 'NEEDS_PARAMS';
+        cap.readiness = res.ok
+          ? 'VERIFIED_READY'
+          : res.anomaly?.kind === 'AUTH_EXPIRED'
+            ? 'AUTH_REQUIRED'
+            : res.anomaly?.kind === 'FORBIDDEN'
+              ? 'FORBIDDEN'
+              : 'NEEDS_PARAMS';
         checks.push({
           id: cap.id,
           method: cap.method,
@@ -1443,7 +1481,60 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
   if (discoveredPrincipal && session) {
     session.principal = mergePrincipals(session.principal, discoveredPrincipal);
   }
-  applyPersonalScopeToIr(ir, discoveredPrincipal);
+  const effectivePrincipal = session?.principal || discoveredPrincipal || ir.personalProfile || null;
+  applyPersonalScopeToIr(ir, effectivePrincipal);
+
+  const probeBreakdown = {
+    ok: 0,
+    http401: 0,
+    http403: 0,
+    http404: 0,
+    antiBot: 0,
+    otherError: 0,
+    otherErrorBreakdown: {
+      http400: 0,
+      http405: 0,
+      http5xx: 0,
+      networkOrDns: 0,
+      envelopeError: 0,
+      other: 0
+    }
+  };
+  for (const chk of checks) {
+    if (chk.ok) {
+      probeBreakdown.ok += 1;
+    } else if (chk.httpStatus === 401 || chk.anomaly === 'AUTH_EXPIRED') {
+      probeBreakdown.http401 += 1;
+    } else if (
+      chk.httpStatus === 429 ||
+      chk.anomaly === 'ANTI_BOT_OR_RATE_LIMIT' ||
+      chk.anomaly === 'BROWSER_CONTEXT_REQUIRED'
+    ) {
+      probeBreakdown.antiBot += 1;
+    } else if (chk.httpStatus === 403 || chk.anomaly === 'FORBIDDEN') {
+      probeBreakdown.http403 += 1;
+    } else if (chk.httpStatus === 404 || chk.anomaly === 'ENDPOINT_DRIFT') {
+      probeBreakdown.http404 += 1;
+    } else {
+      probeBreakdown.otherError += 1;
+      if (chk.httpStatus === 0 || chk.anomaly === 'NETWORK_ERROR') {
+        probeBreakdown.otherErrorBreakdown.networkOrDns += 1;
+      } else if (chk.httpStatus === 400) {
+        probeBreakdown.otherErrorBreakdown.http400 += 1;
+      } else if (chk.httpStatus === 405 || chk.anomaly === 'METHOD_NOT_ALLOWED') {
+        probeBreakdown.otherErrorBreakdown.http405 += 1;
+      } else if (chk.httpStatus >= 500 || chk.anomaly === 'SERVER_ERROR') {
+        probeBreakdown.otherErrorBreakdown.http5xx += 1;
+      } else if (chk.anomaly === 'BUSINESS_ERROR') {
+        probeBreakdown.otherErrorBreakdown.envelopeError += 1;
+      } else {
+        probeBreakdown.otherErrorBreakdown.other += 1;
+      }
+    }
+  }
+  if (ir.runManifest && typeof ir.runManifest === 'object') {
+    ir.runManifest.probeBreakdown = probeBreakdown;
+  }
 
   const readinessSummary = {
     VERIFIED_READY: 0,
@@ -1465,6 +1556,7 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
     failed: checks.filter((c) => !c.ok).length,
     principal: discoveredPrincipal || undefined,
     readinessSummary,
+    probeBreakdown,
     actionHint:
       readinessSummary.AUTH_REQUIRED > 0
         ? 'Some capabilities require login. Run: webgraft capture <portal-url> --headed'

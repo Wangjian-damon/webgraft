@@ -4,5 +4,7 @@ node_modules/
 capabilities.json
 CAPABILITIES.md
 HANDOFF.md
+INTRANET-PROMPT-*.md
 .DS_Store
 coverage/
+*.tgz

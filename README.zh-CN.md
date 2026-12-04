@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#快速开始)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#实测基准与真实生产站盲测)
-[![Tests](https://img.shields.io/badge/Tests-15%2F15%20passing-22c55e.svg)](#快速开始)
+[![Tests](https://img.shields.io/badge/Tests-22%2F22%20passing-22c55e.svg)](#快速开始)
 [![CI](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-1%20(oxc--parser)-38bdf8.svg)](#快速开始)
 
@@ -15,7 +15,7 @@
   <img src="./docs/assets/webgraft-demo.gif" alt="WebGraft vs 传统浏览器 Agent：200倍纯 HTTP 提速、不可伪造原生确认弹窗与 12ms 发版自愈" width="100%" />
 </p>
 
-**WebGraft** 通过仅 **6 个超薄工具（约 590 tokens）** 的全局 MCP Bridge，隐形寄生在你日常使用的 **Claude Code、Cursor、Antigravity、DSH 或 OpenClaw** 中：利用 **前端 JS Bundle AST（`oxc-parser`）+ 可选源码/OpenAPI + 员工真实登录态与角色权限**，把杂乱的企业后台编译成你的个人能力边界；围绕 **“这事能不能办成？办不成我能怎么办？”** 给出最优解法，写操作强制经过 **Fail-Closed 原生桌面确认（中英自动适配）+ 写后回读核验**，系统静默发版改接口还能 **毫秒级 Bundle-Diff 自动自愈**。
+**WebGraft** 通过仅 **7 个超薄工具（约 1,100 tokens）** 的全局 MCP Bridge，隐形寄生在你日常使用的 **Claude Code、Cursor、Antigravity、DSH 或 OpenClaw** 中：利用 **前端 JS Bundle AST（`oxc-parser`）+ 可选源码/OpenAPI/HAR + 员工真实登录态与角色权限**，把杂乱的企业后台编译成你的个人能力边界；围绕 **“这事能不能办成？办不成我能怎么办？”** 给出最优解法，写操作强制经过 **Fail-Closed 原生桌面确认（中英自动适配）+ 写后回读核验**，系统静默发版改接口还能 **毫秒级 Bundle-Diff 自动自愈**。
 
 ---
 
@@ -48,10 +48,18 @@
 4. **Bundle-Diff 发版自愈 + 动态前缀运行时自动消解**
    - 当企业后台静默发版修改接口路径或参数名（如 `/api/v1/orders` → `/api/v2/orders`、`keyword` → `searchTerm`），捕获 `404`/`400` 后自动重拉前端分包做 AST 图谱对比、重映射参数、持久化新 IR 并重试，全程 **~6–13ms、0 次界面点击**。
    - 静态冷扫描遇到动态网关前缀（如 `/${env}/api/v1/resource-ql`）时诚实落入 `ir.unresolved`，登录抓包捕获真实流量后自动直连匹配并**级联消解同前缀未解路径**（`runtime-direct` + `runtime-prefix-cascade`）。
-5. **真实企业登录、全协议与异构领域通用路由（v0.3）**
+5. **真实企业登录、全协议与异构领域通用路由（v0.3–v0.5）**
    - **多跳 SSO / OAuth / MFA 登录守护**：跳转 IdP / MFA 中间页绝不提前误关窗；自动提取 `localStorage`/`sessionStorage` JWT（含 Pinia/Vuex 存储）并放行同根域跨子域 API 网关（`admin.corp.com` → `api.corp.com`）。
    - **传统协议 + 常驻池化 Tier-2 自动降级**：原生支持 `application/x-www-form-urlencoded`、`multipart/form-data` 文件上传、安全二进制/CSV 导出，并在遭遇前端签名（如 `x-sign`/WAF）403 时自动平滑降级到**常驻复用的浏览器页面上下文**。
    - **领域无关 BM25 路由 + 紧凑 LLM 索引**：不限于 ERP，开箱适配外呼、工单、HR、财务、运维等异构系统；低置信度自动附带按域分组的 `compactIndex` 交给宿主 LLM 精准选路。
+   - **零依赖原生 CDP + 动态脚本 AST 收割**：本地直连 RFC6455 WebSocket 规避 `>4MB` 压缩上限，非暂停式附加应对 `about:srcdoc` 微前端 iframe（断连自动降级 page-level 重连），并动态收割子应用懒分包与低代码页面 Schema。
+6. **面向能力图 Join 的发现契约（`schemaVersion: "0.6.0"`）**
+   - **前端 RBAC 权限码提取与对照审计（`--check-permissions`）**：从权限函数调用、React/压缩组件属性（含 `buttonKey` / `permissionKey` 及同级 `customPath` 路由）、Vue 指令、路由 `meta` 及常量表中提取 `permissionGates`（带 `chunk / source / span`），与期望权限码对照输出精确/归一化召回率与显式 `missed[]`（绝不静默丢弃）。
+   - **Join Key 与诚实 `unresolved` 队列**：每条能力附带 `host`、`resolvedPathTemplate`、`systemKeyHint`、`systemKeyCandidates` 与 `prefixCandidates`；动态前缀（如 ``/${systemKey}-proxy/acf-ql``）保留完整 `expr / chunk / span / reason` 供下游系统 join。
+   - **四档 `evidenceTier` 与冷扫描不抢跑**：按 `discovered` → `authenticated_reachable` → `pruned_403` → `runtime_verified` 分级。冷扫描（`authCaptured: false`）绝不宣称「可办」，高危写显式标注「未验证，不可执行」。注：`authenticated_reachable` 档仅在登录态且运行 `--verify`（MCP 传 `verify: true`）后产生。
+   - **三轴可审计 `safetyAxes`**：拆分为 `httpSemantics`、`dataSensitivity`、`blastRadius` 与 `requiresHuman` 并附可追溯 `rules[]`（启发式提示，不替代人工确认与后端 RBAC 门禁）。
+   - **HAR 1.2 离线确定性导入（`webgraft import har` / MCP `harvest_app mode="har"`）**：绕开 CDP 波动直接从 DevTools HAR 提取确定性证据（2xx→`runtime_verified`、403→`pruned_403`、401/5xx 保持 `discovered`，过滤 `OPTIONS`/3xx/三方域并脱敏敏感示例）。默认纯离线不发线上请求，需同时探活其余只读接口时加 `--verify`。
+   - **多 Host `--site` 配置扫描与 Manifest-Aware `diff`**：一次扫描门户 + 登录域 + 多个子系统（支持 per-host `timeoutMs`/`retries`、不可达隔离及 `runManifest.hosts[].elapsedMs`），`diff` 清晰归因每次新增/移除/证据升档与权限码变化。
 
 ---
 
@@ -66,7 +74,7 @@
 | 无头 Chrome DOM 执行（不含大模型等待） | **585.6 ms / 次** |
 | **WebGraft 纯 HTTP MCP（0 Chrome、\$0 Token）** | **1.68 ms / 次（提速 348.5×）** |
 | **模拟线上破坏性升级（v1 → v2：路径迁移 + `keyword → searchTerm`）** | **5.8–13 ms 自动完成 Bundle-Diff 自愈**（0 次界面点击） |
-| 全局多系统 MCP 上下文占用 | **6 个工具（约 590 tokens）**——接 10 个后台、500 个接口也恒定不膨胀 |
+| 全局多系统 MCP 上下文占用 | **7 个工具（约 1,100 tokens）**——接 10 个后台、500 个接口也恒定不膨胀 |
 
 ### 2. 7 大真实公开生产级 Web 应用冷盲测（`npm run blind-test`，零源码、零点击）
 
@@ -89,7 +97,7 @@
 
 ## 快速开始
 
-要求 **Node.js >= 22**（使用原生 `fetch` 与原生 `WebSocket` CDP；核心仅依赖 1 个包 `oxc-parser`）。
+要求 **Node.js >= 22**（使用原生 `fetch` 与零依赖原生 RFC 6455 CDP WebSocket；核心仅依赖 1 个运行时包 `oxc-parser`）。
 
 ### 1. 接入 Claude Code / Cursor / DSH / OpenClaw（零新界面）
 
@@ -119,9 +127,44 @@ npx webgraft connect https://erp.company.internal --name my-erp --attach 9222 --
 npx webgraft apps
 npx webgraft ask "查一下待审批的订单" --execute
 
+# v0.6.0 发现与对接工作流（多 Host 配置、权限码审计、HAR 离线导入、Manifest Diff）
+# 1) 多 Host 站点扫描 + 权限码对照审计：
+npx webgraft analyze --site ./site-profile.json --check-permissions ./expected-perms.json --out ./cold.json
+
+# 2) 登录态增量收割（支持 --page-level 轻量模式与对比冷扫描 diff）：
+npx webgraft harvest my-erp --attach 9222 --wait-ms 20000 --diff ./cold.json --verify
+
+# 3) HAR 1.2 离线确定性导入（Chrome DevTools Network 勾选 Preserve log，依次浏览业务页含 2xx 与 403 请求，右键 Save all as HAR）：
+npx webgraft import har ./portal-session.har --name my-erp --base-url https://erp.company.internal --diff ./cold.json
+#    （默认离线不发线上请求；如需顺带探活未点击的只读接口以获得 authenticated_reachable，追加 --verify）
+#    MCP 等价调用：harvest_app({ mode: "har", harPath: "/绝对路径/portal-session.har", diffFromPath: "/绝对路径/cold.json" })
+
+# 4) 用内置契约校验器检查任意 IR 文件是否严格符合 v0.6.0 契约（含冷扫描诚实度与敏感示例脱敏检查）：
+npx webgraft validate ./cold.json --strict
+
 # 本地零依赖体验完整对话演示
 npm run demo:chat
 ```
+
+`site-profile.json` 示例：
+```json
+{
+  "name": "corp-portal-suite",
+  "timeoutMs": 12000,
+  "retries": 1,
+  "hosts": [
+    { "url": "https://portal.company.internal", "role": "portal" },
+    { "url": "https://login.company.internal", "role": "auth", "timeoutMs": 8000 },
+    { "url": "https://space.company.internal", "role": "subsystem", "systemKey": "space" }
+  ],
+  "prefixes": { "systemKey": "space-proxy" },
+  "expectedPermissions": "./expected-perms.json"
+}
+```
+
+- **`prefixes` 解析语义**：`site-profile.json` 顶层 `prefixes`（及 CLI `--prefix k=v`）仅作用于 `unresolved` 中带动态 `prefixTemplate` 的条目（如 `/:systemKey-proxy/acf-ql`），按以下优先级匹配并展开：(1) 完整模板键（`"/:systemKey-proxy": "/space-proxy"`）、(2) 模板变量名（`"systemKey": "space"` 或 `"space-proxy"`）、(3) 通配回退（`"*": "/default-proxy"`）。已有静态完整路径的能力不受影响，所有映射结果会同步记录到 `target.resolvedPrefixes`。
+
+> **HAR 敏感数据安全与 Principal 捕获提示**：导出的 `.har` 文件包含真实 Cookie 与认证 Token。请**仅在本机处理**，严禁提交至 Git 仓库，导入完成后及时删除 `.har` 文件；如需清空已保存的登录态，直接删除 `~/.webgraft/apps/<appId>/session.json`（`0600` 权限）即可。若需离线恢复完整 `principal`（用户名、角色、菜单、已授权子系统），导出前请勾选 **Preserve log** 并刷新一次门户首页（确保包含 `/api/v1/home`、`/me` 等初始化接口响应体），再选择 **Save all as HAR with content**；缺失时导入输出会明确返回 `principalCaptured: false` 与 `principalNote` 告警。
 
 ---
 

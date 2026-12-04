@@ -4,26 +4,36 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startEnterpriseErpFixture } from '../fixtures/enterprise-erp/server.mjs';
 import { startHeterogeneousPortalFixture } from '../fixtures/heterogeneous-portal/server.mjs';
-import { analyzeLiveUrl, analyzeLocalDirectory } from '../src/extract/bundle-loader.mjs';
-import { buildAuthHints, classifySafetyDetailed, mergeCapabilities, resolveUnresolvedWithRuntimeTraffic } from '../src/ir/schema.mjs';
+import { analyzeLiveUrl, analyzeLocalDirectory, analyzeSiteProfile } from '../src/extract/bundle-loader.mjs';
+import {
+  auditPermissionGates,
+  buildAuthHints,
+  classifySafetyDetailed,
+  mergeCapabilities,
+  resolveUnresolvedWithRuntimeTraffic
+} from '../src/ir/schema.mjs';
+import { importHarObject } from '../src/runtime/har-importer.mjs';
 import {
   CdpConnection,
   captureSessionViaCdp,
   connectRawWebSocket,
   createPageFetchPool,
+  discoverBrowserExecutable,
   extractLowcodeDataSourceCandidates,
   extractStorageTokens,
   isAllowedApiOrigin,
   isAuthTransitionUrl
 } from '../src/cdp/browser.mjs';
 import { executeCapability, findCompanionReadDetailCap, validatePreFlight, verifyReadCapabilities } from '../src/runtime/executor.mjs';
+import { mergeSessions, redactSession } from '../src/runtime/session-store.mjs';
+import { loadRegisteredApp, saveRegisteredApp } from '../src/runtime/registry.mjs';
 import { createMcpHandler } from '../src/mcp/server.mjs';
 import { extractFromCode } from '../src/extract/ast-extractor.mjs';
 import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
 import { diffCapabilityGraphs } from '../src/runtime/diff.mjs';
 import { runInitSetup } from '../src/init/setup.mjs';
 import { buildCompactCapabilityIndex, matchUserIntent } from '../src/runtime/intent-router.mjs';
-import { applyPersonalScopeToIr, extractPrincipalFromPayload } from '../src/runtime/capability-graph.mjs';
+import { applyPersonalScopeToIr, buildPersonalCapabilityGraph, extractPrincipalFromPayload } from '../src/runtime/capability-graph.mjs';
 import { startApprovalConsoleServer } from '../src/runtime/approval-server.mjs';
 import { renderCapabilitiesPlaybook } from '../src/runtime/playbook.mjs';
 import { formatApprovalDialogText } from '../src/runtime/approval.mjs';
@@ -238,12 +248,13 @@ test('End-to-end PoC: Triple-source extraction, CDP RBAC capture, pure-HTTP exec
     assert.equal(expiredRes.httpStatus, 200, 'Enterprise endpoint returns HTTP 200 with envelope code=401');
     assert.equal(expiredRes.anomaly?.kind, 'AUTH_EXPIRED');
 
-    // 9. Zero-UI Bridge 6-tool MCP protocol verification (connect_app, list_apps, match_intent, describe_capability, run_read, run_write)
+    // 9. Zero-UI Bridge 7-tool MCP protocol verification (connect_app, harvest_app, list_apps, match_intent, describe_capability, run_read, run_write)
     const mcp = createMcpHandler({ ir, session: adminCapture.session, portalName: 'acme-erp' });
     const toolsReply = await mcp.handleRequest({ id: 1, method: 'tools/list' });
-    assert.equal(toolsReply.result.tools.length, 6);
+    assert.equal(toolsReply.result.tools.length, 7);
+    assert.ok(toolsReply.result.tools.some((t) => t.name === 'harvest_app'));
     const toolsChars = JSON.stringify(toolsReply.result.tools).length;
-    assert.ok(toolsChars < 3400, `Expected lean MCP tool schema (<850 tokens), got ${toolsChars} chars`);
+    assert.ok(toolsChars < 4800, `Expected lean MCP tool schema (<1200 tokens), got ${toolsChars} chars`);
 
     const resourcesReply = await mcp.handleRequest({ id: 10, method: 'resources/read', params: { uri: 'webgraft://apps/acme-erp/playbook' } });
     assert.match(resourcesReply.result.contents[0].text, /acme-erp — Grafted Capability Playbook/);
@@ -1552,10 +1563,10 @@ test('v0.4 Portal-A Intranet Field Regressions: P0 write-intent isolation, BM25=
   assert.equal(resetPwd.feasibility.canComplete, false);
   assert.ok(Array.isArray(resetPwd.compactIndex) && resetPwd.compactIndex.length === 1);
 
-  // P0b: When common.pwd (WRITE) DOES exist, "修改 common 密码" and "重置用户密码" MUST route to WRITE with NEEDS_CONFIRMATION!
+  // P0b: When common.pwd (WRITE) DOES exist on an authenticated IR, "修改 common 密码" and "重置用户密码" MUST route to WRITE with NEEDS_CONFIRMATION!
   const withPwdIr = mergeCapabilities(
     [...portalAIr.capabilities.map((c) => ({ ...c, url: c.pathTemplate })), { method: 'POST', url: '/api/v1/common/pwd', evidence: ['bundle'] }],
-    { baseUrl: 'https://portal-a.internal' }
+    { baseUrl: 'https://portal-a.internal', session: { cookies: [{ name: 'sid', value: 'ok' }], principal: portalAIr.personalProfile } }
   );
   const modPwd = matchUserIntent(withPwdIr, '修改 common 密码');
   assert.equal(modPwd.recommended?.pathTemplate, '/api/v1/common/pwd');
@@ -1782,7 +1793,7 @@ test('v0.5 Zero-race iframe capture, runtime dynamic Script AST harvesting (lowc
         { method: 'POST', url: '/api/v1/common/pwd', evidence: ['bundle'] },
         { method: 'GET', url: '/api/v1/account/envs', evidence: ['bundle'] }
       ],
-      { baseUrl: 'https://portal-a.internal' }
+      { baseUrl: 'https://portal-a.internal', session: { cookies: [{ name: 'sid', value: 'ok' }] } }
     );
     const resetMatch = matchUserIntent(pwdIr, '重置用户密码');
     assert.equal(resetMatch.recommended?.pathTemplate, '/api/v1/common/pwd', 'Reset user password must rank common.pwd #1 above verify_pay_pwd');
@@ -2073,6 +2084,1111 @@ test('v0.5.1 Regressions: uncompressed >5MB CDP WS + abrupt 1006 rejection, qian
     await new Promise((r) => rsbuildServer.close(r));
   }
 });
+
+test('D3 Hardening + Portrait & MCP harvest_app: CDP command timeout, detached-session rejection, non-pausing srcdoc attach without duplicate traffic, full principal preservation & enriched Personal Capability Portrait', async () => {
+  const crypto = await import('node:crypto');
+  const http = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const listen = (srv) =>
+    new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${srv.address().port}`)));
+
+  // 1. CdpConnection per-command timeout & rejectPendingForSession (prevents D3 getCookies/getResponseBody permanent hang)
+  const silentWsServer = http.createServer();
+  const openSockets = new Set();
+  silentWsServer.on('upgrade', (req, socket) => {
+    openSockets.add(socket);
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    // Intentionally never reply to simulate a stalled CDP target!
+  });
+  const silentWsHttp = await listen(silentWsServer);
+  const silentWsUrl = silentWsHttp.replace(/^http:/, 'ws:');
+  try {
+    const rawWs = await connectRawWebSocket(silentWsUrl);
+    const cdp = new CdpConnection(rawWs);
+
+    // Command with short timeout MUST reject promptly instead of hanging forever
+    const t0 = Date.now();
+    await assert.rejects(
+      () => cdp.send('Network.getCookies', {}, 'sid-stall', { timeoutMs: 120 }),
+      /CDP command timed out after 120ms: Network\.getCookies/
+    );
+    assert.ok(Date.now() - t0 < 1000, 'Timeout rejection must fire promptly');
+
+    // Pending command on detached session MUST reject immediately while leaving sibling session pending
+    const pDetached = cdp.send('Network.getResponseBody', { requestId: 'r1' }, 'sid-a', { timeoutMs: 5000 });
+    const pSibling = cdp.send('Network.getResponseBody', { requestId: 'r2' }, 'sid-b', { timeoutMs: 150 });
+    const rejectedCount = cdp.rejectPendingForSession('sid-a', 'target-detached');
+    assert.equal(rejectedCount, 1);
+    await assert.rejects(() => pDetached, /CDP session sid-a closed before Network\.getResponseBody replied/);
+    await assert.rejects(() => pSibling, /CDP command timed out after 150ms/);
+    cdp.close();
+  } finally {
+    for (const s of openSockets) s.destroy();
+    await new Promise((r) => silentWsServer.close(r));
+  }
+
+  // 2. Real Chrome --attach D3 repro: about:srcdoc sandbox iframes + attach/detach churn MUST NOT stall post-srcdoc XHRs or duplicate traffic!
+  const portalServer = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><head><script src="/shell.js"></script></head><body><h1>Lowcode Portal Shell</h1></body></html>`);
+      return;
+    }
+    if (req.url === '/conf/timeout-new') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><head><script src="/shell.js"></script></head><body>
+        <h1>Lowcode Portal D3 Repro</h1>
+        <script>
+          (async () => {
+            await fetch('/api/v1/common/auth/support-envs');
+            await fetch('/api/v1/acf/public/config');
+            await fetch('/api/v1/common/auth/env-token');
+            // Spawn both same-origin and sandboxed about:srcdoc iframes with attach/detach churn
+            for (let i = 0; i < 3; i++) {
+              const f = document.createElement('iframe');
+              f.sandbox = 'allow-scripts';
+              f.srcdoc = '<!doctype html><html><body><script>window.__sb=' + i + ';</' + 'script></body></html>';
+              document.body.appendChild(f);
+              setTimeout(() => f.remove(), 40 + i * 20);
+            }
+            const fSame = document.createElement('iframe');
+            fSame.srcdoc = '<!doctype html><html><body><script>fetch("/space-proxy/api/v1/address/list?city=shanghai").catch(()=>{});</' + 'script></body></html>';
+            document.body.appendChild(fSame);
+
+            // Business XHRs AFTER about:srcdoc startup — MUST ALL BE CAPTURED!
+            setTimeout(async () => {
+              await fetch('/api/v1/home');
+              await fetch('/api/v1/common/trAgent');
+              await fetch('/api/v1/common/page-schema');
+              await fetch('/schedule/gateway/audit-task/break_point/config');
+              await fetch('/api/v1/common/initial-data', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ pageCode: 'timeout-new', env: 'test' })
+              });
+              const s = document.createElement('script');
+              s.src = '/lowcode-assets/timeout-subapp.js';
+              document.body.appendChild(s);
+            }, 120);
+          })();
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (req.url === '/shell.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(`export function getSupportEnvs() { return fetch('/api/v1/common/auth/support-envs'); }`);
+      return;
+    }
+    if (req.url === '/lowcode-assets/timeout-subapp.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end(`export function updateTimeoutRule(ruleId, timeoutMs) { return fetch('/space-proxy/api/v1/timeout/save', { method: 'POST', body: JSON.stringify({ ruleId, timeoutMs }) }); }`);
+      return;
+    }
+    if (req.url === '/api/v1/home') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          code: 0,
+          data: {
+            user: {
+              userName: 'ops_lead',
+              displayName: '运营负责人',
+              merchantCode: 'MCH_8899',
+              permissionLevel: 4,
+              isSuper: false,
+              roles: ['ops_manager'],
+              permissions: ['timeout:read', 'space:read'],
+              menus: ['空间地址码', '超时配置', '短信流水']
+            },
+            system: [
+              { code: 'space', name: '空间中心' },
+              { code: 'schedule', name: '调度中心' }
+            ]
+          }
+        })
+      );
+      return;
+    }
+    if (req.url.startsWith('/space-proxy/api/v1/address/list')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, data: { total: 1, list: [{ addressCode: 'SH-01', city: 'shanghai' }] } }));
+      return;
+    }
+    if (req.url === '/api/v1/common/initial-data') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, data: { items: [{ id: 'rule-1', timeoutSec: 30 }] } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ code: 0, ok: true, path: req.url }));
+  });
+
+  const portalOrigin = await listen(portalServer);
+  const chromeExe = await discoverBrowserExecutable();
+  const chromeProfile = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-d3-chrome-'));
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-d3-home-'));
+  const chromeArgs = [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-first-run',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${chromeProfile}`,
+    ...(process.platform === 'linux' && process.env.CI === 'true' ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+    'about:blank'
+  ];
+  const chromeProc = spawn(chromeExe, chromeArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  try {
+    const debugPort = await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('Chrome debug port timeout')), 10000);
+      chromeProc.stderr.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const m = buf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number(m[1]));
+        }
+      });
+    });
+
+    const cap = await captureSessionViaCdp(portalOrigin, {
+      attachPort: debugPort,
+      navigateUrl: `${portalOrigin}/conf/timeout-new`,
+      waitMs: 1200,
+      settleMs: 300
+    });
+
+    const capturedUrls = cap.runtimeCandidates.map((c) => c.url);
+    assert.ok(capturedUrls.includes('/api/v1/common/auth/env-token'), 'Must capture pre-srcdoc env-token');
+    assert.ok(capturedUrls.includes('/api/v1/home'), 'Must capture /api/v1/home AFTER about:srcdoc startup');
+    assert.ok(capturedUrls.includes('/api/v1/common/page-schema'), 'Must capture page-schema AFTER about:srcdoc');
+    assert.ok(capturedUrls.includes('/schedule/gateway/audit-task/break_point/config'), 'Must capture audit-task AFTER about:srcdoc');
+    assert.ok(capturedUrls.includes('/api/v1/common/initial-data'), 'Must capture POST initial-data AFTER about:srcdoc');
+    assert.ok(capturedUrls.includes('/space-proxy/api/v1/address/list'), 'Must capture /space-proxy XHR from same-origin srcdoc iframe');
+
+    // Verify ZERO 2x session duplication!
+    const homeCount = capturedUrls.filter((u) => u === '/api/v1/home').length;
+    assert.equal(homeCount, 1, `Expected /api/v1/home once (no duplicate session traffic), got ${homeCount}`);
+
+    // Verify post-capture script AST harvesting worked without flooding live CDP with script bodies
+    assert.ok(
+      cap.runtimeScriptCandidates.some((c) => c.url === '/space-proxy/api/v1/timeout/save'),
+      'Lazy sub-app script must be harvested via post-capture fetch'
+    );
+
+    // Verify richer sampleResponse shape (dataKeys + isList)
+    const spaceCand = cap.runtimeCandidates.find((c) => c.url === '/space-proxy/api/v1/address/list');
+    assert.equal(spaceCand?.sampleResponse?.isList, true);
+    assert.ok(spaceCand?.sampleResponse?.dataKeys?.includes('addressCode'));
+
+    // Verify full principal is preserved by redactSession AND mergeSessions!
+    const redacted = redactSession(cap.session);
+    assert.equal(redacted.principal?.username, 'ops_lead');
+    assert.equal(redacted.principal?.merchantCode, 'MCH_8899');
+    assert.equal(redacted.principal?.permissionLevel, 4);
+    assert.equal(redacted.principal?.detectedFrom, '/api/v1/home');
+    assert.equal(redacted.principal?.menus?.length, 3);
+    assert.equal(redacted.principal?.systems?.length, 2);
+
+    // Merging a subsequent thinner harvest for the SAME user MUST preserve menus/systems/merchantCode!
+    const mergedSameUser = mergeSessions(cap.session, {
+      origin: portalOrigin,
+      cookies: cap.session.cookies,
+      principal: { username: 'ops_lead', roles: ['ops_manager'], permissions: ['extra:perm'] }
+    });
+    assert.equal(mergedSameUser.principal.systems.length, 2, 'Same-user harvest must preserve rich systems portrait');
+    assert.equal(mergedSameUser.principal.menus.length, 3, 'Same-user harvest must preserve menus portrait');
+    assert.equal(mergedSameUser.principal.merchantCode, 'MCH_8899');
+    assert.ok(mergedSameUser.principal.permissions.includes('extra:perm'));
+
+    // Merging a DIFFERENT user MUST cleanly replace principal (zero role bleed!)
+    const switchedUser = mergeSessions(cap.session, {
+      origin: portalOrigin,
+      cookies: [],
+      principal: { username: 'viewer_only', roles: ['viewer'], permissions: [] }
+    });
+    assert.equal(switchedUser.principal.username, 'viewer_only');
+    assert.equal(switchedUser.principal.systems, undefined);
+    assert.equal(switchedUser.principal.merchantCode, undefined);
+
+    // 3. MCP harvest_app tool + enriched Personal Capability Portrait
+    const mcp = createMcpHandler({
+      homeDir,
+      cdpCaptureHook: async () => cap
+    });
+    const conn = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'connect_app', arguments: { url: portalOrigin, name: 'portal-d3', login: 'none', verify: false } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(conn.ok, true);
+    assert.equal(conn.stats.total, 1, 'Cold scan only sees shell.js support-envs');
+
+    const harvested = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'harvest_app',
+            arguments: { appId: 'portal-d3', mode: 'attach', attachPort: debugPort, navigateUrl: `${portalOrigin}/conf/timeout-new`, waitMs: 1200 }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(harvested.ok, true);
+    assert.ok(harvested.delta.addedCapabilities >= 5, `Expected >=5 newly harvested capabilities, got ${harvested.delta.addedCapabilities}`);
+    assert.equal(harvested.personalCapabilityGraph.identity[0].username, 'ops_lead');
+    assert.equal(harvested.personalCapabilityGraph.identity[0].merchantCode, 'MCH_8899');
+    assert.equal(harvested.personalCapabilityGraph.identity[0].systems.length, 2);
+    assert.equal(harvested.personalCapabilityGraph.identity[0].menuCount, 3);
+    assert.equal(harvested.personalCapabilityGraph.summary.reachableSystems, 2);
+    assert.ok(harvested.personalCapabilityGraph.summary.schemaCovered >= 2);
+    assert.match(harvested.personalCapabilityGraph.graphMarkdown, /可触达 2 个子系统/);
+
+    // Verify describe_capability returns captured sampleResponse shape for the host Agent
+    const spaceCapId = harvested.personalCapabilityGraph.canQuery.find((c) => c.capabilityId.includes('address'))?.capabilityId;
+    assert.ok(spaceCapId, 'Harvested /space-proxy address capability should appear in canQuery');
+    const desc = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'describe_capability', arguments: { appId: 'portal-d3', capabilityId: spaceCapId } }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(desc.sampleResponse?.isList, true);
+    assert.ok(desc.sampleResponse?.dataKeys?.includes('addressCode'));
+    await mcp.close();
+  } finally {
+    try {
+      chromeProc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    await Promise.all([
+      new Promise((r) => portalServer.close(r)),
+      fs.rm(chromeProfile, { recursive: true, force: true }).catch(() => {}),
+      fs.rm(homeDir, { recursive: true, force: true }).catch(() => {})
+    ]);
+  }
+});
+
+test('v0.6.0 Hub-Ready Discovery Contracts: AST permissionGates + audit, join keys + ${systemKey}-proxy unresolved span, 4-tier evidenceTier & cold-scan non-overclaiming, 3-axis safetyAxes, HAR import & multi-host site profile + manifest diff', async () => {
+  const http = await import('node:http');
+  const listen = (srv) =>
+    new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${srv.address().port}`)));
+
+  // 1. AST permissionGates extraction + ${systemKey}-proxy unresolved preservation with expr/chunk/span
+  const spaceBundle = `
+    const SPACE_PERMS = {
+      PROD_EDIT: 'BUSINESS_PRODUCTION_EDIT',
+      MERCHANT_ADD: 'orgMerchant_add',
+      ADDR_DELETE: 'space:address:delete'
+    };
+    const routes = [
+      { path: '/space/production', meta: { auth: 'SPACE_PROD_VIEW', menuCode: 'menu_space_prod' }, component: () => null }
+    ];
+    export function SpacePage(user) {
+      const canEdit = hasPermission(SPACE_PERMS.PROD_EDIT);
+      const canAdd = user.permissions.includes('orgMerchant_add');
+      const vnode = withDirectives(h('button'), [[resolveDirective('hasPermi'), ['SPACE_BTN_EXPORT']]]);
+      const el = jsx(Access, { code: 'SPACE_ACCESS_PANEL' });
+      return { canEdit, canAdd, vnode, el };
+    }
+    export function queryAcfQl(systemKey, payload) {
+      return fetch(\`/\${systemKey}-proxy/api/v1/acf-ql\`, { method: 'POST', body: JSON.stringify(payload) });
+    }
+    export function deleteXbot(id) {
+      return fetch('/api/v1/xbot/' + id, { method: 'DELETE' });
+    }
+    export function resetPwd(newPwd) {
+      return fetch('/api/v1/common/pwd', { method: 'POST', body: JSON.stringify({ newPwd }) });
+    }
+    export function verifyPayPwd(payPwd) {
+      return fetch('/gateway/ums/ums/user/verify_pay_pwd', { method: 'POST', body: JSON.stringify({ payPwd }) });
+    }
+  `;
+
+  const ext = extractFromCode(spaceBundle, 'static/js/space.chunk.js');
+  const gateCodes = new Set(ext.permissionGates.map((g) => g.code));
+  assert.ok(gateCodes.has('BUSINESS_PRODUCTION_EDIT'), 'Must extract constant-resolved hasPermission gate');
+  assert.ok(gateCodes.has('orgMerchant_add'), 'Must extract permissions.includes gate');
+  assert.ok(gateCodes.has('space:address:delete'), 'Must extract permission constant table key');
+  assert.ok(gateCodes.has('SPACE_PROD_VIEW'), 'Must extract route meta.auth gate');
+  assert.ok(gateCodes.has('SPACE_BTN_EXPORT'), 'Must extract Vue withDirectives gate');
+  assert.ok(gateCodes.has('SPACE_ACCESS_PANEL'), 'Must extract React jsx(Access, { code }) gate');
+  for (const g of ext.permissionGates) {
+    assert.equal(g.evidence.chunk, 'static/js/space.chunk.js');
+    assert.ok(g.evidence.span?.line >= 1, 'Every permissionGate must include line/col span');
+  }
+
+  // Verify ${systemKey}-proxy is preserved cleanly (NOT stripped!) with expr + chunk + span
+  const acfQlUnres = ext.unresolved.find((u) => u.rawPath === '/api/v1/acf-ql');
+  assert.ok(acfQlUnres, 'Dynamic /${systemKey}-proxy/api/v1/acf-ql must enter unresolved with preserved tail');
+  assert.equal(acfQlUnres.prefixTemplate, '/:systemKey-proxy', 'Must preserve -proxy suffix in prefixTemplate');
+  assert.match(acfQlUnres.expr, /\$\{systemKey\}-proxy\/api\/v1\/acf-ql/);
+  assert.equal(acfQlUnres.chunk, 'static/js/space.chunk.js');
+  assert.ok(acfQlUnres.span?.line >= 1);
+
+  // 2. Cold unauthenticated scan: evidenceTier='discovered', MUST NOT overclaim "可办", DANGEROUS_WRITE marked "未验证，不可执行"
+  const coldIr = mergeCapabilities(ext.capabilities, {
+    baseUrl: 'https://portal-a.internal',
+    unresolved: ext.unresolved,
+    permissionGates: ext.permissionGates,
+    expectedPermissionCodes: ['BUSINESS_PRODUCTION_EDIT', 'orgMerchant_add', 'UNSEEN_PERMISSION_KEY_48']
+  });
+  assert.equal(coldIr.schemaVersion, '0.6.0');
+  assert.equal(coldIr.runManifest.mode, 'cold-static');
+  assert.equal(coldIr.runManifest.authCaptured, false);
+  assert.equal(coldIr.stats.evidenceTiers.discovered, coldIr.capabilities.length);
+  assert.equal(coldIr.permissionAudit.expectedCount, 3);
+  assert.equal(coldIr.permissionAudit.matchedCount, 2);
+  assert.deepEqual(coldIr.permissionAudit.missed, ['UNSEEN_PERMISSION_KEY_48']);
+
+  const coldGraph = buildPersonalCapabilityGraph([{ meta: { appId: 'portal-a', name: 'portal-a' }, ir: coldIr }]);
+  assert.equal(coldGraph.graphTier, 'discovered');
+  assert.equal(coldGraph.canAct.length, 0, 'Cold unauthenticated scan must NEVER report executable canAct items');
+  assert.ok(coldGraph.discoveredOnly.length >= 3);
+  assert.ok(!coldGraph.graphMarkdown.includes('我能直接办'), 'Cold scan summary must NEVER claim 我能直接办');
+  assert.ok(!coldGraph.graphMarkdown.includes('可办'), 'Cold scan summary must NEVER contain 可办');
+  assert.match(coldGraph.graphMarkdown, /未验证，不可执行/);
+  const coldPlaybook = renderCapabilitiesPlaybook(coldIr, { portalName: 'portal-a' });
+  assert.match(coldPlaybook, /Discovered Frontend Permission Gates/);
+  assert.match(coldPlaybook, /未验证，不可执行/);
+
+  // 3. 3-axis auditable safetyAxes: common.pwd requiresHuman + high blastRadius; verify_pay_pwd NOT DANGEROUS_WRITE!
+  const pwdCap = coldIr.capabilities.find((c) => c.pathTemplate === '/api/v1/common/pwd');
+  const verifyPayCap = coldIr.capabilities.find((c) => c.pathTemplate === '/gateway/ums/ums/user/verify_pay_pwd');
+  const delCap = coldIr.capabilities.find((c) => c.pathTemplate === '/api/v1/xbot/:id');
+
+  assert.equal(pwdCap.safetyAxes.dataSensitivity, 'credential');
+  assert.equal(pwdCap.safetyAxes.blastRadius, 'high');
+  assert.equal(pwdCap.safetyAxes.requiresHuman, true);
+  assert.ok(pwdCap.safetyAxes.rules.some((r) => r.token === 'pwd' && r.axis === 'dataSensitivity'));
+
+  assert.notEqual(verifyPayCap.safety, 'DANGEROUS_WRITE', 'verify_pay_pwd MUST NOT be classified as DANGEROUS_WRITE');
+  assert.equal(verifyPayCap.safety, 'READ_POST');
+  assert.equal(verifyPayCap.safetyAxes.dataSensitivity, 'credential');
+  assert.equal(verifyPayCap.safetyAxes.blastRadius, 'none');
+  assert.equal(verifyPayCap.safetyAxes.requiresHuman, false);
+  assert.equal(verifyPayCap.systemKeyHint, 'ums');
+  assert.ok(verifyPayCap.safetyAxes.rules.some((r) => r.token === 'verify'));
+
+  assert.equal(delCap.safety, 'DANGEROUS_WRITE');
+  assert.equal(delCap.safetyAxes.httpSemantics, 'delete');
+  assert.equal(delCap.safetyAxes.blastRadius, 'high');
+  assert.equal(delCap.safetyAxes.requiresHuman, true);
+
+  // 4. HAR 1.2 import channel -> runtime_verified + pruned_403 + full principal + prefixCandidates expansion + unharvestedSystems portrait!
+  const harPayload = {
+    log: {
+      version: '1.2',
+      entries: [
+        {
+          _resourceType: 'xhr',
+          request: {
+            method: 'GET',
+            url: 'https://portal-a.internal/api/v1/home',
+            headers: [{ name: 'cookie', value: 'sid=har-cookie-123' }, { name: 'x-csrf-token', value: 'csrf-har-99' }],
+            cookies: [{ name: 'sid', value: 'har-cookie-123' }]
+          },
+          response: {
+            status: 200,
+            headers: [{ name: 'content-type', value: 'application/json' }],
+            content: {
+              mimeType: 'application/json',
+              text: JSON.stringify({
+                code: 0,
+                data: {
+                  user: { userName: 'alice_ops', merchantCode: 'MCH_01', permissionLevel: 3, roles: ['operator'], menus: ['空间地址码', '超时配置'] },
+                  system: [
+                    { code: 'space', name: '空间中心' },
+                    { code: 'schedule', name: '调度中心' },
+                    { code: 'sms', name: '短信中心' }
+                  ]
+                }
+              })
+            }
+          }
+        },
+        {
+          _resourceType: 'xhr',
+          request: { method: 'GET', url: 'https://portal-a.internal/space-proxy/api/v1/address/list?city=bj', headers: [] },
+          response: {
+            status: 200,
+            headers: [{ name: 'content-type', value: 'application/json' }],
+            content: {
+              mimeType: 'application/json',
+              text: JSON.stringify({ code: 0, data: { list: [{ id: 1, code: 'BJ-01' }] } })
+            }
+          }
+        },
+        {
+          _resourceType: 'xhr',
+          request: { method: 'POST', url: 'https://portal-a.internal/api/v1/common/initial-data', headers: [{ name: 'content-type', value: 'application/json' }], postData: { mimeType: 'application/json', text: JSON.stringify({ pageCode: 'timeout-new' }) } },
+          response: {
+            status: 200,
+            headers: [{ name: 'content-type', value: 'application/json' }],
+            content: { mimeType: 'application/json', text: JSON.stringify({ code: 0, data: { ok: true } }) }
+          }
+        },
+        {
+          _resourceType: 'xhr',
+          request: { method: 'DELETE', url: 'https://portal-a.internal/api/v1/xbot/99', headers: [] },
+          response: {
+            status: 403,
+            headers: [{ name: 'content-type', value: 'application/json' }],
+            content: { mimeType: 'application/json', text: JSON.stringify({ code: 403, message: 'Forbidden' }) }
+          }
+        },
+        {
+          _resourceType: 'script',
+          request: { method: 'GET', url: 'https://portal-a.internal/static/js/har-sub.js', headers: [] },
+          response: {
+            status: 200,
+            headers: [{ name: 'content-type', value: 'application/javascript' }],
+            content: {
+              mimeType: 'application/javascript',
+              text: `export function checkSub(){ return hasPermission('HAR_SUB_PERM'); } export function fetchSub(){ return fetch('/space-proxy/api/v1/config/detail'); }`
+            }
+          }
+        }
+      ]
+    }
+  };
+
+  const harRes = importHarObject(harPayload, { baseUrl: 'https://portal-a.internal' });
+  assert.equal(harRes.trafficCount, 4);
+  assert.equal(harRes.session.principal.username, 'alice_ops');
+  assert.equal(harRes.session.principal.systems.length, 3);
+  assert.equal(harRes.session.csrfToken, 'csrf-har-99');
+  assert.ok(harRes.runtimeScriptPermissionGates.some((g) => g.code === 'HAR_SUB_PERM'));
+
+  const enrichedIr = mergeCapabilities(
+    [...ext.capabilities, ...harRes.runtimeCandidates, ...harRes.runtimeScriptCandidates],
+    {
+      baseUrl: 'https://portal-a.internal',
+      captureMode: 'har-import',
+      unresolved: [...ext.unresolved, ...harRes.runtimeScriptUnresolved],
+      permissionGates: [...ext.permissionGates, ...harRes.runtimeScriptPermissionGates],
+      session: harRes.session
+    }
+  );
+  // 403 entry from HAR -> pruned_403! 200 entries from HAR -> runtime_verified!
+  const xbotAfter = enrichedIr.capabilities.find((c) => c.pathTemplate === '/api/v1/xbot/:id');
+  const spaceAfter = enrichedIr.capabilities.find((c) => c.pathTemplate === '/space-proxy/api/v1/address/list');
+  assert.equal(xbotAfter.evidenceTier, 'pruned_403', 'HAR 403 response must promote capability to pruned_403');
+  assert.equal(spaceAfter.evidenceTier, 'runtime_verified', 'HAR 200 traffic must promote capability to runtime_verified');
+  assert.equal(spaceAfter.systemKeyHint, 'space');
+  assert.equal(spaceAfter.resolvedPathTemplate, '/space-proxy/api/v1/address/list');
+
+  // Verify unresolved /acf-ql expanded or cascaded cleanly via space-proxy!
+  const resolvedAcfQl = enrichedIr.capabilities.find((c) => c.pathTemplate === '/space-proxy/api/v1/acf-ql');
+  assert.ok(resolvedAcfQl, 'Observed /space-proxy prefix in HAR must cascade-resolve /:systemKey-proxy/api/v1/acf-ql');
+  assert.equal(resolvedAcfQl.systemKeyHint, 'space');
+
+  // Verify domains + unharvestedSystems portrait (space is harvested; schedule & sms are unharvested!)
+  const authGraph = buildPersonalCapabilityGraph([{ meta: { appId: 'portal-a', name: 'portal-a' }, ir: enrichedIr, session: harRes.session }]);
+  assert.equal(authGraph.graphTier, 'runtime_verified');
+  assert.ok(authGraph.domains.length >= 2, 'Portrait must aggregate capabilities into domains');
+  const unharvCodes = authGraph.unharvestedSystems.map((s) => s.code);
+  assert.ok(!unharvCodes.includes('space'), 'space has captured APIs and must not be marked unharvested');
+  assert.ok(unharvCodes.includes('schedule') && unharvCodes.includes('sms'), 'Authorized systems with 0 APIs must surface in unharvestedSystems');
+
+  // Verify manifest-aware diff explains coldIr -> enrichedIr cleanly!
+  const diff = diffCapabilityGraphs(coldIr, enrichedIr);
+  assert.ok(diff.summary.added >= 3);
+  assert.ok(diff.evidenceTierChanged.some((e) => e.path === '/api/v1/xbot/:id' && e.from === 'discovered' && e.to === 'pruned_403'));
+  assert.ok(diff.permissionGatesDelta.addedCodes.includes('HAR_SUB_PERM'));
+  assert.ok(diff.added.some((a) => a.path === '/space-proxy/api/v1/acf-ql' && a.reason === 'resolved-from-unresolved'));
+
+  // 5. Multi-host --site profile (3 reachable local hosts + 1 unreachable host gracefully isolated in runManifest.hosts[])
+  const makeHostServer = (jsBody) =>
+    http.createServer((req, res) => {
+      if (req.url === '/') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('<!doctype html><html><head><script src="/app.js"></script></head><body>ok</body></html>');
+        return;
+      }
+      if (req.url === '/app.js') {
+        res.writeHead(200, { 'content-type': 'application/javascript' });
+        res.end(jsBody);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+  const s1 = makeHostServer(`export function getHome(){ return fetch('/api/v1/home'); }`);
+  const s2 = makeHostServer(`export function listSpace(){ hasPermission('SPACE_LIST'); return fetch('/space-proxy/api/v1/list'); }`);
+  const s3 = makeHostServer(`export function listTasks(){ hasPermission('TASK_LIST'); return fetch('/schedule/gateway/tasks'); }`);
+  const [o1, o2, o3] = await Promise.all([listen(s1), listen(s2), listen(s3)]);
+  try {
+    const siteRes = await analyzeSiteProfile({
+      name: 'acf-multi-host',
+      hosts: [
+        { url: o1, role: 'portal' },
+        { url: o2, role: 'subsystem', systemKey: 'space' },
+        { url: o3, role: 'subsystem', systemKey: 'schedule' },
+        { url: 'http://127.0.0.1:1', role: 'subsystem', systemKey: 'offline-sub' }
+      ]
+    });
+    assert.equal(siteRes.hosts.filter((h) => h.status === 'ok').length, 3, 'Must scan all 3 reachable hosts');
+    assert.equal(siteRes.hosts.filter((h) => h.status === 'unreachable').length, 1, 'Must isolate unreachable host gracefully');
+    const siteIr = mergeCapabilities(siteRes.capabilities, {
+      baseUrl: siteRes.baseUrl,
+      apiBaseUrls: siteRes.baseUrls,
+      permissionGates: siteRes.permissionGates,
+      hosts: siteRes.hosts,
+      chunkHashes: siteRes.chunkHashes,
+      bundleHash: siteRes.bundleHash,
+      chunkCount: siteRes.chunkCount,
+      session: harRes.session
+    });
+    assert.equal(siteIr.runManifest.hosts.length, 4);
+    assert.equal(siteIr.runManifest.principalUsername, 'alice_ops');
+    assert.ok(siteIr.capabilities.some((c) => c.pathTemplate === '/api/v1/home'));
+    assert.ok(siteIr.capabilities.some((c) => c.pathTemplate === '/space-proxy/api/v1/list' && c.systemKeyHint === 'space'));
+    assert.ok(siteIr.capabilities.some((c) => c.pathTemplate === '/schedule/gateway/tasks' && c.systemKeyHint === 'schedule'));
+    assert.ok(siteIr.permissionGates.some((g) => g.code === 'SPACE_LIST'));
+    assert.ok(siteIr.permissionGates.some((g) => g.code === 'TASK_LIST'));
+
+    // Also test MCP harvest_app mode="har" end-to-end with a real temp .har file!
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-v06-mcp-'));
+    try {
+      const harFile = path.join(tmpDir, 'session.har');
+      await fs.writeFile(harFile, JSON.stringify(harPayload), 'utf8');
+      const mcp = createMcpHandler({ homeDir: tmpDir });
+      const hRes = JSON.parse(
+        (
+          await mcp.handleRequest({
+            id: 1,
+            method: 'tools/call',
+            params: {
+              name: 'harvest_app',
+              arguments: { appId: 'portal-har', url: 'https://portal-a.internal', mode: 'har', harPath: harFile }
+            }
+          })
+        ).result.content[0].text
+      );
+      assert.equal(hRes.ok, true);
+      assert.ok(hRes.harvested.trafficCount >= 4);
+      assert.equal(hRes.personalCapabilityGraph.graphTier, 'runtime_verified');
+      await mcp.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  } finally {
+    await Promise.all([
+      new Promise((r) => s1.close(r)),
+      new Promise((r) => s2.close(r)),
+      new Promise((r) => s3.close(r))
+    ]);
+  }
+});
+
+test('v0.6.0 Two-Axis Review Hardening Regressions: minified permissionGates, payOrder fail-closed, cold-scan loopholes, multi-host collision, account-switch isolation, HAR hygiene & probeBreakdown', async () => {
+  const http = await import('node:http');
+  const listen = (srv) =>
+    new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${srv.address().port}`)));
+
+  // 1. Minified Webpack/Babel/Vue3 permissionGates + relative route meta + zero false positives + 1-segment *-proxy unresolved
+  const minifiedPermBundle = `
+    export function runMinified(a, r, m, v, h, systemKey) {
+      if ((0, a.hasPermission)('PERM_MIN_CALL')) {
+        fetch(\`/\${systemKey}-proxy/acf-ql\`, { method: 'POST', body: JSON.stringify({ q: 1 }) });
+      }
+      const el = (0, r.jsx)(m.Auth, { code: 'PERM_MIN_JSX' });
+      const btn = (0, v.withDirectives)(h('button'), [[(0, v.resolveDirective)('permission'), 'PERM_MIN_VDIR']]);
+      // Noise that MUST NOT produce false positives:
+      isButton('primary');
+      hasAction('edit');
+      const cfg = { auth: { token: 'abc', loading: true } };
+      const t = cfg.auth['token'];
+      return { el, btn, t };
+    }
+    export const childRoutes = [
+      { path: 'detail/:id', meta: { auth: 'PERM_REL_ROUTE' }, component: () => null }
+    ];
+  `;
+  const minExt = extractFromCode(minifiedPermBundle, 'minified.js', { evidenceTag: 'bundle' });
+  const minCodes = new Set(minExt.permissionGates.map((g) => g.code));
+  assert.ok(minCodes.has('PERM_MIN_CALL'), 'Minified (0, a.hasPermission) call must extract permission gate');
+  assert.ok(minCodes.has('PERM_MIN_JSX'), 'Minified (0, r.jsx)(m.Auth, { code }) must extract permission gate');
+  assert.ok(minCodes.has('PERM_MIN_VDIR'), 'Minified Vue3 withDirectives/resolveDirective must extract permission gate');
+  assert.ok(minCodes.has('PERM_REL_ROUTE'), 'Relative nested route meta.auth must extract permission gate');
+  const relGate = minExt.permissionGates.find((g) => g.code === 'PERM_REL_ROUTE');
+  assert.equal(relGate.route, 'detail/:id');
+  assert.ok(!minCodes.has('primary'), 'isButton("primary") must not false-positive as permissionGate');
+  assert.ok(!minCodes.has('edit'), 'hasAction("edit") must not false-positive as permissionGate');
+  assert.ok(!minCodes.has('token'), 'cfg.auth["token"] must not false-positive as permissionGate');
+  assert.ok(
+    minExt.unresolved.some((u) => /\$\{systemKey\}-proxy\/acf-ql/.test(u.expr || '') && u.chunk === 'minified.js' && u.span?.line >= 1),
+    '1-segment /${systemKey}-proxy/acf-ql must be preserved in unresolved queue with expr, chunk & span'
+  );
+
+  // Lowcode schema with compound dynamic prefix {{systemKey}}-proxy/api/v1/acf-ql
+  const lcRes = extractLowcodeDataSourceCandidates(
+    {
+      dataSource: {
+        list: [
+          {
+            id: 'ds_acf_ql',
+            options: { method: 'POST', uri: '{{systemKey}}-proxy/api/v1/acf-ql', params: { query: 'menus' } }
+          }
+        ]
+      }
+    },
+    'https://portal-a.internal/page-schema.json'
+  );
+  assert.ok(
+    lcRes.unresolved.some((u) => u.rawPath.includes('/acf-ql') && /-proxy/.test(u.prefixTemplate || '')),
+    'Lowcode {{systemKey}}-proxy/api/v1/acf-ql must be preserved in unresolved with -proxy prefixTemplate'
+  );
+
+  // 2. Safety classifier: payOrder fail-closed + compound-word dataSensitivity + rule span/completeness
+  const payOrderSafety = classifySafetyDetailed({
+    method: 'POST',
+    pathTemplate: '/api/v1/order/info/payOrder',
+    span: { line: 42, col: 8 }
+  });
+  assert.equal(payOrderSafety.safety, 'DANGEROUS_WRITE', 'POST /order/info/payOrder must be DANGEROUS_WRITE, never READ_POST');
+  assert.equal(payOrderSafety.safetyAxes.requiresHuman, true);
+  assert.equal(payOrderSafety.safetyAxes.dataSensitivity, 'financial');
+  assert.ok(payOrderSafety.safetyAxes.rules.some((r) => r.axis === 'requiresHuman'));
+  assert.ok(payOrderSafety.safetyAxes.rules.every((r) => r.span?.line === 42), 'All safetyAxes rules must carry source span');
+
+  const otpSafety = classifySafetyDetailed({ method: 'POST', pathTemplate: '/api/v1/user/verify_code' });
+  assert.equal(otpSafety.safetyAxes.dataSensitivity, 'credential', 'verify_code must match credential via bigram expansion');
+  const piiSafety = classifySafetyDetailed({ method: 'POST', pathTemplate: '/api/v1/user/id_card' });
+  assert.equal(piiSafety.safetyAxes.dataSensitivity, 'identity', 'id_card must match identity via bigram expansion');
+  const credSafety = classifySafetyDetailed({ method: 'POST', pathTemplate: '/api/v1/admin/api_key' });
+  assert.equal(credSafety.safetyAxes.dataSensitivity, 'credential', 'api_key must match credential via bigram expansion');
+  const readSafety = classifySafetyDetailed({ method: 'GET', pathTemplate: '/api/v1/items/list' });
+  assert.ok(readSafety.safetyAxes.rules.some((r) => r.axis === 'dataSensitivity' && r.id === 'data_sensitivity_none'));
+  assert.ok(readSafety.safetyAxes.rules.some((r) => r.axis === 'blastRadius' && r.id === 'blast_radius_none_read'));
+
+  // 3. Cold-scan public-200 loophole closure + sticky authCaptured=false fix + cold-scan intent routing
+  const coldIr = mergeCapabilities(
+    [
+      { method: 'GET', url: '/api/v1/public/config', readiness: 'VERIFIED_READY', evidence: ['bundle'] },
+      { method: 'POST', url: '/api/v1/orders/batch_sync', evidence: ['bundle'] },
+      { method: 'DELETE', url: '/api/v1/xbot/:id', evidence: ['bundle'] }
+    ],
+    {
+      baseUrl: 'https://portal-a.internal',
+      permissionGates: minExt.permissionGates,
+      expectedPermissionCodes: ['PERM_MIN_CALL', 'PERM_MISSING_KEY']
+    }
+  );
+  assert.equal(coldIr.target.authHints.authCaptured, false);
+  const coldGraph = buildPersonalCapabilityGraph([{ meta: { appId: 'p', name: 'p' }, ir: coldIr, session: null }]);
+  assert.equal(coldGraph.graphTier, 'discovered', 'Public VERIFIED_READY GET on cold scan must NOT upgrade graphTier');
+  assert.equal(coldGraph.summary.canAct, 0);
+  assert.doesNotMatch(coldGraph.graphMarkdown, /### 我的个人能力图谱/);
+  assert.doesNotMatch(coldGraph.graphMarkdown, /可办/);
+  const batchDisc = coldGraph.discoveredOnly.find((d) => /batch_sync/.test(d.capabilityId));
+  const delDisc = coldGraph.discoveredOnly.find((d) => /xbot/.test(d.capabilityId));
+  assert.equal(batchDisc.executable, false, 'Unverified high-blastRadius write must have executable=false');
+  assert.match(batchDisc.reason, /未验证，不可执行/);
+  assert.equal(delDisc.executable, false, 'Unverified DANGEROUS_WRITE must have executable=false');
+
+  const coldReadMatch = matchUserIntent(coldIr, '查询 public config 配置');
+  assert.equal(coldReadMatch.status, 'NEEDS_AUTH');
+  assert.equal(coldReadMatch.feasibility.verdict, 'NEEDS_AUTH', 'Cold-scan READ must not claim CAN_COMPLETE_NOW');
+  assert.equal(coldReadMatch.feasibility.canComplete, false);
+  assert.equal(coldReadMatch.recommendedTool, null);
+  const coldWriteMatch = matchUserIntent(coldIr, '删除 xbot 记录');
+  assert.equal(coldWriteMatch.status, 'NEEDS_AUTH');
+  assert.equal(coldWriteMatch.feasibility.verdict, 'NEEDS_AUTH');
+  assert.equal(coldWriteMatch.feasibility.canComplete, false);
+  assert.equal(coldWriteMatch.feasibility.unverifiedColdScan, true);
+  assert.equal(coldWriteMatch.recommendedTool, null);
+
+  // Playbook surfaces permissionAudit missed keys + unverified high-blastRadius write notice
+  const coldPlaybook = renderCapabilitiesPlaybook(coldIr, { portalName: 'portal-a' });
+  assert.match(coldPlaybook, /Permission Gate Audit/);
+  assert.match(coldPlaybook, /PERM_MISSING_KEY/);
+  assert.match(coldPlaybook, /batch_sync[\s\S]*未验证，不可执行/);
+
+  // Sticky authCaptured=false fix: buildAuthHints must check live session BEFORE explicitAuthHints!
+  const authHintsAfterMerge = buildAuthHints({
+    session: { cookies: [{ name: 'sid', value: 'secret' }], bearerToken: 'tok-1' },
+    explicitAuthHints: coldIr.target.authHints
+  });
+  assert.equal(authHintsAfterMerge.authCaptured, true, 'Live session must override stale authCaptured=false');
+
+  // 4. Account switch in mergeSessions wipes previous user credentials
+  const aliceSess = {
+    cookies: [{ name: 'sid', value: 'alice-sid', domain: 'portal-a.internal', path: '/' }],
+    bearerToken: 'alice-jwt',
+    csrfToken: 'alice-csrf',
+    extraHeaders: { 'x-token': 'alice-xtok' },
+    principal: { username: 'alice', roles: ['admin'], systems: [{ code: 'space', name: '空间', entry: '/space' }] }
+  };
+  const bobSess = {
+    cookies: [{ name: 'sid', value: 'bob-sid', domain: 'portal-a.internal', path: '/' }],
+    principal: { username: 'bob', roles: ['viewer'] }
+  };
+  const switched = mergeSessions(aliceSess, bobSess);
+  assert.equal(switched.principal.username, 'bob');
+  assert.ok(!switched.bearerToken, 'Account switch must drop previous user bearerToken');
+  assert.ok(!switched.csrfToken, 'Account switch must drop previous user csrfToken');
+  assert.equal(switched.extraHeaders?.['x-token'], undefined, 'Account switch must drop previous user extraHeaders');
+  assert.deepEqual(switched.cookies.map((c) => c.value), ['bob-sid']);
+
+  // 5. HAR importer hygiene: skip OPTIONS/302/0, join HTTP/2 cookies, redact secrets, isolate third-party, honest status grading + MCP standalone HAR
+  const dirtyHar = {
+    log: {
+      version: '1.2',
+      entries: [
+        {
+          request: { method: 'OPTIONS', url: 'https://portal-a.internal/api/v1/orders', headers: [] },
+          response: { status: 204, headers: [], content: {} }
+        },
+        {
+          request: { method: 'GET', url: 'https://portal-a.internal/api/v1/redirect-me', headers: [] },
+          response: { status: 302, headers: [{ name: 'location', value: '/login' }], content: {} }
+        },
+        {
+          request: { method: 'GET', url: 'https://portal-a.internal/api/v1/aborted', headers: [] },
+          response: { status: 0, headers: [], content: {} }
+        },
+        {
+          request: {
+            method: 'POST',
+            url: 'https://portal-a.internal/api/v1/user/login',
+            headers: [
+              { name: 'cookie', value: 'c1=v1' },
+              { name: 'cookie', value: 'c2=v2' },
+              { name: 'content-type', value: 'application/json' }
+            ],
+            postData: {
+              mimeType: 'application/json',
+              text: JSON.stringify({ username: 'alice', password: 'SuperSecretPassword!', access_token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig' })
+            }
+          },
+          response: {
+            status: 200,
+            headers: [{ name: 'content-type', value: 'application/json' }],
+            content: { mimeType: 'application/json', text: JSON.stringify({ code: 0, ok: true }) }
+          }
+        },
+        {
+          request: { method: 'GET', url: 'https://portal-a.internal/api/v1/unauth-endpoint', headers: [] },
+          response: { status: 401, headers: [{ name: 'content-type', value: 'application/json' }], content: { text: '{"code":401}' } }
+        },
+        {
+          request: { method: 'GET', url: 'https://portal-a.internal/api/v1/broken-endpoint', headers: [] },
+          response: { status: 500, headers: [{ name: 'content-type', value: 'application/json' }], content: { text: '{"code":500}' } }
+        },
+        {
+          request: {
+            method: 'GET',
+            url: 'https://analytics.thirdparty.example/collect',
+            headers: [
+              { name: 'cookie', value: 'ga=thirdparty' },
+              { name: 'authorization', value: 'Bearer thirdparty-secret' }
+            ]
+          },
+          response: { status: 200, headers: [{ name: 'content-type', value: 'application/json' }], content: { text: '{"ok":true}' } }
+        },
+        {
+          _resourceType: 'script',
+          request: { method: 'GET', url: 'https://analytics.thirdparty.example/tracker.js', headers: [] },
+          response: {
+            status: 200,
+            headers: [{ name: 'content-type', value: 'application/javascript' }],
+            content: { text: `export function track(){ return fetch('/api/v1/thirdparty/leak'); }` }
+          }
+        }
+      ]
+    }
+  };
+  const dirtyHarRes = importHarObject(dirtyHar, { baseUrl: 'https://portal-a.internal' });
+  const paths = dirtyHarRes.runtimeCandidates.map((c) => (c.url.startsWith('http') ? new URL(c.url).pathname : c.url.split('?')[0]));
+  assert.ok(!paths.includes('/api/v1/orders'), 'OPTIONS preflight must be skipped');
+  assert.ok(!paths.includes('/api/v1/redirect-me'), '302 redirect must be skipped');
+  assert.ok(!paths.includes('/api/v1/aborted'), 'status 0 aborted request must be skipped');
+  assert.ok(!paths.includes('/collect'), 'Third-party origin API must be isolated by default');
+  assert.ok(
+    !dirtyHarRes.runtimeScriptCandidates.some((c) => c.url.includes('/thirdparty/leak')),
+    'Third-party script AST must not be harvested by default'
+  );
+  assert.ok(!dirtyHarRes.session.bearerToken, 'Third-party bearer token must not bleed into target session');
+  const cookieNames = dirtyHarRes.session.cookies.map((c) => c.name).sort();
+  assert.deepEqual(cookieNames, ['c1', 'c2'], 'Duplicate HTTP/2 cookie headers must be joined, and third-party cookie excluded');
+  const loginCand = dirtyHarRes.runtimeCandidates.find((c) => c.url.includes('/api/v1/user/login'));
+  assert.equal(loginCand.bodyParams.password.example, '<redacted>', 'Password example must be redacted');
+  assert.equal(loginCand.bodyParams.access_token.example, '<redacted>', 'Token example must be redacted');
+  const dirtyIr = mergeCapabilities(dirtyHarRes.runtimeCandidates, {
+    baseUrl: 'https://portal-a.internal',
+    captureMode: 'har-import',
+    session: dirtyHarRes.session
+  });
+  const cap401 = dirtyIr.capabilities.find((c) => c.pathTemplate === '/api/v1/unauth-endpoint');
+  const cap500 = dirtyIr.capabilities.find((c) => c.pathTemplate === '/api/v1/broken-endpoint');
+  assert.equal(cap401.evidenceTier, 'discovered', 'HAR 401 must NOT be promoted to runtime_verified');
+  assert.equal(cap500.evidenceTier, 'discovered', 'HAR 500 must NOT be promoted to runtime_verified');
+
+  // 6. Multi-host --site same-path non-collision + diff host-prefixed chunkHashes matching
+  const makeSamePathHost = (tag) =>
+    http.createServer((req, res) => {
+      if (req.url === '/') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('<!doctype html><html><head><script src="/app.js"></script></head><body>ok</body></html>');
+        return;
+      }
+      if (req.url === '/app.js') {
+        res.writeHead(200, { 'content-type': 'application/javascript' });
+        res.end(`export function list_${tag}(){ return fetch('/api/v1/list'); }`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  const hA = makeSamePathHost('alpha');
+  const hB = makeSamePathHost('beta');
+  // Also start a probe-breakdown test server returning 429, WAF 403, RBAC 403, 404
+  const probeSrv = http.createServer((req, res) => {
+    if (req.url === '/api/v1/rate-limited') {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'Too Many Requests' }));
+      return;
+    }
+    if (req.url === '/api/v1/waf-blocked') {
+      res.writeHead(403, { 'content-type': 'text/html' });
+      res.end('<html><body>Cloudflare Access Denied - please complete captcha challenge</body></html>');
+      return;
+    }
+    if (req.url === '/api/v1/rbac-denied') {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 403, message: 'No permission for this menu' }));
+      return;
+    }
+    if (req.url === '/api/v1/gone') {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'Not Found' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const [originA, originB, probeOrigin] = await Promise.all([listen(hA), listen(hB), listen(probeSrv)]);
+  const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-review-reg-'));
+  try {
+    const multiSite = await analyzeSiteProfile({
+      name: 'same-path-site',
+      hosts: [
+        { url: originA, role: 'portal' },
+        { url: originB, role: 'subsystem', systemKey: 'beta' }
+      ]
+    });
+    const multiIr = mergeCapabilities(multiSite.capabilities, {
+      baseUrl: multiSite.baseUrl,
+      apiBaseUrls: multiSite.baseUrls,
+      hosts: multiSite.hosts,
+      chunkHashes: multiSite.chunkHashes
+    });
+    const listCaps = multiIr.capabilities.filter((c) => c.pathTemplate === '/api/v1/list');
+    assert.equal(listCaps.length, 2, 'Same /api/v1/list on 2 distinct hosts must NOT collide');
+    assert.equal(new Set(listCaps.map((c) => c.host)).size, 2);
+
+    // diffCapabilityGraphs matches host-prefixed chunkHashes against bare cap.sources
+    const oldDiffIr = {
+      capabilities: [{ id: 'a.list', canonicalKey: 'GET /api/v1/list', method: 'GET', pathTemplate: '/api/v1/list', sources: ['app.js'] }],
+      runManifest: { chunkHashes: { 'host-a/app.js': 'hash-v1' } }
+    };
+    const newDiffIr = {
+      capabilities: [
+        { id: 'a.listV2', canonicalKey: 'GET /api/v1/list-v2', method: 'GET', pathTemplate: '/api/v1/list-v2', sources: ['app.js'] },
+        { id: 'a.extra', canonicalKey: 'GET /api/v1/extra', method: 'GET', pathTemplate: '/api/v1/extra', sources: ['chunk2.js'] }
+      ],
+      runManifest: { chunkHashes: { 'host-a/app.js': 'hash-v2', 'host-a/chunk2.js': 'hash-new' } }
+    };
+    const hostChunkDiff = diffCapabilityGraphs(oldDiffIr, newDiffIr);
+    assert.equal(
+      hostChunkDiff.added.find((a) => a.path === '/api/v1/list-v2')?.reason,
+      'chunk-changed',
+      'Host-prefixed changed chunkHashes must match bare cap.sources'
+    );
+    assert.equal(
+      hostChunkDiff.added.find((a) => a.path === '/api/v1/extra')?.reason,
+      'new-chunk',
+      'Host-prefixed added chunkHashes must match bare cap.sources'
+    );
+
+    // 7. probeBreakdown + principal preservation + unharvestedSystems[].entry + registry meta.principal
+    const fullPrincipal = extractPrincipalFromPayload('/api/v1/home', {
+      code: 0,
+      data: {
+        user: { userName: 'alice_ops', merchantCode: 'M888', permissionLevel: 3, isSuper: false },
+        system: [
+          { code: 'space', name: '空间服务', entry: 'https://portal-a.internal/space' },
+          { code: 'sms', name: '短信中心', url: 'https://portal-a.internal/sms' }
+        ],
+        authorized_menu: ['空间管理', '短信流水']
+      }
+    });
+    assert.equal(fullPrincipal.systems[0].entry, 'https://portal-a.internal/space');
+    assert.equal(fullPrincipal.systems[1].entry, 'https://portal-a.internal/sms');
+
+    const probeIr = mergeCapabilities(
+      [
+        { method: 'GET', url: '/api/v1/rate-limited', evidence: ['bundle'] },
+        { method: 'GET', url: '/api/v1/waf-blocked', evidence: ['bundle'] },
+        { method: 'GET', url: '/api/v1/rbac-denied', evidence: ['bundle'] },
+        { method: 'GET', url: '/api/v1/gone', evidence: ['bundle'] }
+      ],
+      { baseUrl: probeOrigin, session: { cookies: [{ name: 'sid', value: 'ok' }], principal: fullPrincipal } }
+    );
+    const vRep = await verifyReadCapabilities({
+      ir: probeIr,
+      session: { cookies: [{ name: 'sid', value: 'ok' }], principal: fullPrincipal }
+    });
+    assert.equal(vRep.probeBreakdown.antiBot, 2, '429 + WAF captcha 403 must be counted in probeBreakdown.antiBot');
+    assert.equal(vRep.probeBreakdown.http403, 1, 'Regular RBAC 403 must be counted in probeBreakdown.http403');
+    assert.equal(vRep.probeBreakdown.http404, 1, '404 must be counted in probeBreakdown.http404');
+    assert.equal(probeIr.personalProfile.merchantCode, 'M888', 'verifyReadCapabilities must preserve /api/v1/home principal');
+
+    const portraitWithEntry = buildPersonalCapabilityGraph([
+      { meta: { appId: 'probe', name: 'probe' }, ir: probeIr, session: { principal: fullPrincipal } }
+    ]);
+    const smsUnharv = portraitWithEntry.unharvestedSystems.find((s) => s.code === 'sms');
+    assert.equal(smsUnharv?.entry, 'https://portal-a.internal/sms', 'unharvestedSystems must preserve entry URL');
+
+    // Registry meta.principal persistence
+    await saveRegisteredApp({
+      homeDir: tmpHome,
+      appId: 'full-principal-app',
+      name: 'full-principal-app',
+      ir: probeIr,
+      session: { cookies: [{ name: 'sid', value: 'ok' }], principal: fullPrincipal }
+    });
+    const reloaded = await loadRegisteredApp({ homeDir: tmpHome, appId: 'full-principal-app' });
+    assert.equal(reloaded.meta.principal.merchantCode, 'M888');
+    assert.equal(reloaded.meta.principal.permissionLevel, 3);
+    assert.equal(reloaded.meta.principal.systems.length, 2);
+    assert.deepEqual(reloaded.meta.principal.menus, ['空间管理', '短信流水']);
+
+    // Standalone MCP harvest_app with harPath ONLY (no appId, no url) + verifySkipped + diffFromPath + expectedPermissions
+    const harFile = path.join(tmpHome, 'standalone.har');
+    const prevIrFile = path.join(tmpHome, 'prev-ir.json');
+    const permsFile = path.join(tmpHome, 'expected-perms.json');
+    const siteProfileFile = path.join(tmpHome, 'site-profile.json');
+    await fs.writeFile(harFile, JSON.stringify(dirtyHar), 'utf8');
+    await fs.writeFile(prevIrFile, JSON.stringify(coldIr), 'utf8');
+    await fs.writeFile(permsFile, JSON.stringify(['PERM_MIN_CALL', 'org_merchant_add', 'MISSING_KEY']), 'utf8');
+    await fs.writeFile(
+      siteProfileFile,
+      JSON.stringify({
+        name: 'mcp-site-suite',
+        timeoutMs: 3000,
+        retries: 1,
+        hosts: [
+          { url: originA, role: 'portal', timeoutMs: 2500 },
+          { url: originB, role: 'subsystem', systemKey: 'beta' },
+          { url: 'http://127.0.0.1:1', role: 'subsystem', systemKey: 'down', timeoutMs: 300, retries: 1 }
+        ],
+        expectedPermissions: './expected-perms.json'
+      }),
+      'utf8'
+    );
+
+    // Normalized vs exact permissionAudit + source attribution
+    const normAudit = auditPermissionGates(
+      [
+        { code: 'PERM_MIN_CALL', kind: 'call', evidence: { chunk: 'a.js', source: 'static' } },
+        { code: 'orgMerchant_add', kind: 'call', evidence: { chunk: 'b.js', source: 'har' } }
+      ],
+      ['PERM_MIN_CALL', 'org_merchant_add', 'MISSING_KEY']
+    );
+    assert.equal(normAudit.expectedCount, 3);
+    assert.equal(normAudit.matchedCount, 2);
+    assert.equal(normAudit.exactMatchedCount, 1);
+    assert.equal(normAudit.normalizedMatchedCount, 1);
+    assert.equal(normAudit.exactRecall, 0.333);
+    assert.equal(normAudit.recall, 0.667);
+    assert.deepEqual(normAudit.missed, ['MISSING_KEY']);
+    const normHit = normAudit.matched.find((m) => m.code === 'org_merchant_add');
+    assert.equal(normHit.matchType, 'normalized');
+    assert.equal(normHit.matchedCode, 'orgMerchant_add');
+    assert.deepEqual(normHit.sources, ['har']);
+
+    const mcp = createMcpHandler({ homeDir: tmpHome });
+    // MCP connect_app with siteProfilePath + diffFromPath (no url required!)
+    const mcpSiteConn = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'connect_app',
+            arguments: { siteProfilePath: siteProfileFile, diffFromPath: prevIrFile, verify: false }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(mcpSiteConn.ok, true, 'MCP connect_app with siteProfilePath must succeed');
+    assert.equal(mcpSiteConn.schemaVersion, '0.6.0');
+    assert.equal(typeof mcpSiteConn.runManifest.elapsedMs, 'number', 'runManifest.elapsedMs must be recorded');
+    assert.equal(mcpSiteConn.runManifest.hosts.length, 3);
+    assert.ok(mcpSiteConn.runManifest.hosts.every((h) => typeof h.elapsedMs === 'number'), 'Every host in runManifest must record elapsedMs');
+    const downHost = mcpSiteConn.runManifest.hosts.find((h) => h.systemKey === 'down');
+    assert.equal(downHost.status, 'unreachable');
+    assert.equal(downHost.attempts, 2, 'Per-host retries=1 must execute 2 total attempts');
+    assert.equal(mcpSiteConn.permissionAudit.expectedCount, 3, 'Relative expectedPermissions file in site-profile.json must load');
+    assert.ok(mcpSiteConn.diff && typeof mcpSiteConn.diff.summary.added === 'number', 'MCP connect_app diffFromPath must return diff');
+
+    // MCP harvest_app mode="har" with harPath + expectedPermissions + diffFromPath -> verifySkipped + runManifest.elapsedMs
+    const standaloneHar = JSON.parse(
+      (
+        await mcp.handleRequest({
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'harvest_app',
+            arguments: { mode: 'har', harPath: harFile, expectedPermissions: permsFile, diffFromPath: prevIrFile }
+          }
+        })
+      ).result.content[0].text
+    );
+    assert.equal(standaloneHar.ok, true, 'MCP harvest_app mode="har" must work with harPath alone');
+    assert.equal(standaloneHar.schemaVersion, '0.6.0');
+    assert.equal(typeof standaloneHar.runManifest.elapsedMs, 'number');
+    assert.equal(standaloneHar.verifySkipped, true, 'Offline HAR import without verify=true must flag verifySkipped');
+    assert.match(standaloneHar.verifyNote, /Offline HAR import/);
+    assert.equal(standaloneHar.permissionAudit.expectedCount, 3);
+    assert.ok(standaloneHar.diff && standaloneHar.diff.manifestComparison.newMode === 'har-import');
+    assert.ok(standaloneHar.harvested.trafficCount >= 3);
+    await mcp.close();
+  } finally {
+    await Promise.all([
+      new Promise((r) => hA.close(r)),
+      new Promise((r) => hB.close(r)),
+      new Promise((r) => probeSrv.close(r)),
+      fs.rm(tmpHome, { recursive: true, force: true }).catch(() => {})
+    ]);
+  }
+});
+
 
 
 

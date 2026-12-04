@@ -1,6 +1,6 @@
 {
   "name": "webgraft",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Turn authorized internal web portals and legacy ERPs into a permission-scoped Personal Capability Graph & 100x pure-HTTP MCP bridge inside your AI Agent — with fail-closed human confirmation, task feasibility unblocking, and Bundle-Diff self-healing.",
   "type": "module",
   "license": "MIT",
@@ -42,6 +42,10 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint:check": "node scripts/lint-check.mjs",
+    "test:pack": "node scripts/verify-pack.mjs",
+    "check": "npm run lint:check && npm run typecheck && npm test && npm run test:pack",
     "bench": "node scripts/benchmark.mjs",
     "demo": "node scripts/demo-showhn.mjs",
     "demo:chat": "node scripts/demo-chat.mjs",
@@ -50,5 +54,9 @@
   },
   "dependencies": {
     "oxc-parser": "^0.160.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^5.9.3"
   }
 }

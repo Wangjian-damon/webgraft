@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#quick-start)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#verified-benchmarks--real-world-blind-tests)
-[![Tests](https://img.shields.io/badge/Tests-15%2F15%20passing-22c55e.svg)](#quick-start)
+[![Tests](https://img.shields.io/badge/Tests-22%2F22%20passing-22c55e.svg)](#quick-start)
 [![CI](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-1%20(oxc--parser)-38bdf8.svg)](#quick-start)
 
@@ -15,7 +15,7 @@
   <img src="./docs/assets/webgraft-demo.gif" alt="WebGraft vs Browser Agent: 200x+ Pure-HTTP speed, Fail-Closed OS Approval Modal, and 12ms Bundle-Diff Self-Heal" width="100%" />
 </p>
 
-**WebGraft** lives silently inside **Claude Code, Cursor, Antigravity, DSH, or OpenClaw** via an ultra-lean **6-tool MCP bridge (`~590` tokens)**. It compiles authorized web apps from **live JS bundles (`oxc-parser` AST) + optional repo/OpenAPI + inherited user session**, maps your **exact role & permission boundary**, evaluates **whether a task can be completed (and what you can do next if blocked)**, enforces **fail-closed native OS human confirmation (EN/ZH) + Post-Write Read-Back verification**, and **auto-heals in milliseconds via Bundle-Diff** when portals silently upgrade.
+**WebGraft** lives silently inside **Claude Code, Cursor, Antigravity, DSH, or OpenClaw** via an ultra-lean **7-tool MCP bridge (`~1,100` tokens)**. It compiles authorized web apps from **live JS bundles (`oxc-parser` AST) + optional repo/OpenAPI/HAR + inherited user session**, maps your **exact role & permission boundary**, evaluates **whether a task can be completed (and what you can do next if blocked)**, enforces **fail-closed native OS human confirmation (EN/ZH) + Post-Write Read-Back verification**, and **auto-heals in milliseconds via Bundle-Diff** when portals silently upgrade.
 
 ---
 
@@ -48,10 +48,18 @@
 4. **Bundle-Diff Self-Healing & Runtime Unresolved-Prefix Closure**
    - When an ERP silently ships breaking `v1 → v2` endpoint moves or parameter renames (`/api/v1/orders` → `/api/v2/orders`, `keyword` → `searchTerm`), WebGraft catches `404`/`400`, re-fetches live chunks, diffs the AST capability graph, remaps renamed parameters, persists the updated IR, and retries in **~6–13ms** with 0 UI clicks.
    - When cold static scans encounter dynamic gateway prefixes (`/${env}/api/v1/resource-ql`), WebGraft surfaces them honestly in `ir.unresolved` and **automatically resolves + cascades them** (`runtime-direct` + `runtime-prefix-cascade`) the moment live traffic is captured.
-5. **Real Enterprise Auth, Protocols & Domain-Agnostic Routing (v0.3)**
+5. **Real Enterprise Auth, Protocols & Domain-Agnostic Routing (v0.3–v0.5)**
    - **Multi-hop SSO / OAuth / MFA Guard**: Never closes headed login windows prematurely on intermediate IdP/MFA cookies; captures `localStorage` / `sessionStorage` JWTs (incl. Pinia/Vuex stores) and cross-origin sibling API gateways (`admin.corp.com` → `api.corp.com`).
    - **Non-JSON Enterprise Protocols + Pooled Tier-2 Fallback**: Native `application/x-www-form-urlencoded`, `multipart/form-data` file uploads, safe binary/CSV attachment exports, and automatic fallback to a **warm pooled browser page context** when endpoints enforce frontend `x-sign`/WAF checks.
    - **Domain-Agnostic BM25 Router + Compact LLM Index**: Routes arbitrary non-ERP domains (call centers, helpdesks, HR, finance, DevOps) in `<1ms` and surfaces a compact domain-grouped `compactIndex` whenever semantic LLM judgment is needed.
+   - **Zero-Dependency Raw CDP + Dynamic Script AST Harvesting**: Handles `>5MB` local CDP frames without Undici inflate caps, survives `about:srcdoc` micro-frontend iframes with automatic page-level fallback, and harvests lazy JS sub-app chunks & lowcode page-schemas live.
+6. **Hub-Ready Discovery Contracts (`schemaVersion: "0.6.0"`)**
+   - **Frontend RBAC `permissionGates` + Recall Audit (`--check-permissions`)**: Extracts permission gates (calls, React/minified component props such as `buttonKey`/`permissionKey` with `customPath`, Vue directives, route `meta`, constant maps) with `{ chunk, source, span }` provenance and audits them against an expected key list (reporting both `exact` and normalized separator/case matches plus explicit `missed[]`).
+   - **Capability-Graph Join Keys & Honest `unresolved`**: Every capability carries `host`, `resolvedPathTemplate`, `systemKeyHint`, `systemKeyCandidates`, and `prefixCandidates`; unresolved dynamic prefixes (e.g. ``/${systemKey}-proxy/acf-ql``) stay explicit with `expr / chunk / span / reason`.
+   - **4-Tier `evidenceTier` & Non-Overclaiming Cold Scans**: Grades every capability as `discovered` → `authenticated_reachable` → `pruned_403` → `runtime_verified`. Cold scans (`authCaptured: false`) never claim capabilities are actionable and explicitly mark unverified high-risk writes as non-executable. Note: `authenticated_reachable` requires an authenticated session **and** running `--verify` (`verify: true` in MCP).
+   - **Auditable 3-Axis `safetyAxes`**: Splits safety into `httpSemantics`, `dataSensitivity`, `blastRadius`, and `requiresHuman` with traceable `rules[]` (heuristic/advisory only — human approval & backend RBAC remain the gate).
+   - **Offline Deterministic HAR 1.2 Import (`webgraft import har` / MCP `harvest_app mode="har"`)**: Imports DevTools HAR files deterministically (filtering `OPTIONS`/3xx/third-party noise, redacting sensitive body examples, grading 2xx as `runtime_verified`, 403 as `pruned_403`, 401/5xx as `discovered`). Offline by default — pass `--verify` to probe remaining READ endpoints.
+   - **Multi-Host `--site` Profiles & Manifest-Aware `diff`**: Scans multiple hosts in one run (with per-host `timeoutMs`/`retries`, graceful `unreachable` isolation, and per-host `elapsedMs` in `runManifest.hosts[]`) and explains added/removed/moved endpoints, evidenceTier shifts, and permission-gate deltas across runs.
 
 ---
 
@@ -66,7 +74,7 @@ Same 3-step authenticated ERP workflow (REST list + POST search + GraphQL query)
 | Headless Chrome DOM workflow *(excl. LLM wait)* | **585.6 ms avg** |
 | **WebGraft Pure-HTTP MCP (0 Chrome, \$0 LLM)** | **1.68 ms avg (348.5× faster)** |
 | **Breaking Portal Upgrade (`v1 → v2`: URL moved + `keyword → searchTerm`)** | **Self-healed in 5.8–13 ms** via Bundle-Diff AST (0 UI clicks) |
-| Global Multi-App MCP Schema Footprint | **6 tools (~590 tokens total)** — stays constant even across 10 portals & 500 endpoints |
+| Global Multi-App MCP Schema Footprint | **7 tools (~1,100 tokens total)** — stays constant even across 10 portals & 500 endpoints |
 
 ### 2. Cold Blind Tests on 7 Live Production Web Apps (`npm run blind-test`, zero source code)
 
@@ -95,7 +103,7 @@ flowchart LR
   S2["2. Optional Source Repo / OpenAPI<br/>(TS, TSX, Vue SFC, Swagger)"] --> IR
   S3["3. Inherited Human Auth & Role<br/>(CDP Headed SSO / --attach 9222)"] --> IR
 
-  IR["Role-Scoped Personal Capability Graph<br/>~/.webgraft/apps/ (Zero Secrets in IR)"] --> MCP["Ultra-Thin 6-Tool MCP<br/>(~590 tokens) + Agent Skill"]
+  IR["Role-Scoped Personal Capability Graph<br/>~/.webgraft/apps/ (Zero Secrets in IR)"] --> MCP["Ultra-Thin 7-Tool MCP<br/>(~1,100 tokens) + Agent Skill"]
   IR --> CLI["Standalone CLI"]
   MCP --> PLAN["Task Feasibility &<br/>Unblock Advisor"]
   PLAN --> GATE["3-Layer Quality Gate<br/>Pre-Flight · Fail-Closed Modal · Read-Back"]
@@ -108,7 +116,7 @@ flowchart LR
 
 ## Quick Start
 
-Requires **Node.js >= 22** (uses native `fetch` & `WebSocket` CDP; single dependency `oxc-parser`).
+Requires **Node.js >= 22** (uses native `fetch` + zero-dependency raw RFC 6455 CDP WebSocket; single runtime dependency `oxc-parser`).
 
 ### 1. Connect inside Claude Code / Cursor / DSH / OpenClaw (Zero New UI)
 
@@ -138,9 +146,45 @@ npx webgraft connect https://erp.company.internal --name my-erp --attach 9222 --
 npx webgraft apps
 npx webgraft ask "list pending orders" --execute
 
+# v0.6.0 Discovery Workflows (Multi-Host Site Profile, Permission Audit, HAR Import, Manifest Diff)
+# 1) Multi-host site scan with per-host timeout/retries & expected permission-key audit:
+npx webgraft analyze --site ./site-profile.json --check-permissions ./expected-perms.json --out ./cold.json
+
+# 2) Incremental live harvest from logged-in Chrome (with --page-level fallback & diff vs cold scan):
+npx webgraft harvest my-erp --attach 9222 --wait-ms 20000 --diff ./cold.json --verify
+
+# 3) Deterministic offline HAR 1.2 import (DevTools Network -> Preserve log -> refresh home/bootstrap page & browse pages incl. 2xx + 403 -> Save all as HAR with content):
+npx webgraft import har ./portal-session.har --name my-erp --base-url https://erp.company.internal --diff ./cold.json
+#    (Add --verify to also live-probe uncaptured READ endpoints for authenticated_reachable;
+#     if the HAR omits home/identity response bodies, output flags principalCaptured=false + principalNote)
+#    MCP equivalent: harvest_app({ mode: "har", harPath: "/abs/path/to/portal-session.har", diffFromPath: "/abs/path/to/cold.json" })
+
+# 4) Verify any generated IR strictly against the v0.6.0 contract (structural, cold-scan & secret-redaction invariants):
+npx webgraft validate ./cold.json --strict
+
 # Run the local interactive demo without touching any real system
 npm run demo:chat
 ```
+
+Example `site-profile.json`:
+```json
+{
+  "name": "corp-portal-suite",
+  "timeoutMs": 12000,
+  "retries": 1,
+  "hosts": [
+    { "url": "https://portal.company.internal", "role": "portal" },
+    { "url": "https://login.company.internal", "role": "auth", "timeoutMs": 8000 },
+    { "url": "https://space.company.internal", "role": "subsystem", "systemKey": "space" }
+  ],
+  "prefixes": { "systemKey": "space-proxy" },
+  "expectedPermissions": "./expected-perms.json"
+}
+```
+
+- **`prefixes` resolution semantics**: Top-level `prefixes` (and CLI `--prefix k=v`) only resolve entries in `unresolved` that have a dynamic `prefixTemplate` (e.g. `/:systemKey-proxy/acf-ql`). Matching order is: (1) exact template key (`"/:systemKey-proxy": "/space-proxy"`), (2) template variable name (`"systemKey": "space"` or `"space-proxy"`), (3) wildcard fallback (`"*": "/default-proxy"`). Static capabilities without dynamic prefixes are unchanged, and applied mappings are recorded in `target.resolvedPrefixes`.
+
+> **HAR Sensitive-Data Hygiene & Principal Capture**: HAR files contain live cookies and auth tokens. Process `.har` files **locally only**, never commit them to Git, delete exported `.har` files after import, and remove `~/.webgraft/apps/<appId>/session.json` (`0600`) whenever you want to clear stored sessions. To populate `principal` (username, roles, menus, authorized systems), enable **Preserve log**, refresh the portal home/bootstrap endpoint (e.g. `/api/v1/home` or `/me`), and export with **Save all as HAR with content**.
 
 ---
 

@@ -4,7 +4,7 @@ import path from 'node:path';
 export function renderAgentSkillMarkdown({ portalName = 'webgraft', cliEntryPath }) {
   return `---
 name: ${portalName}
-description: Act as the user's invisible enterprise executive assistant via WebGraft MCP (connect_app, list_apps, match_intent, describe_capability, run_read, run_write). Keep the permission-scoped Personal Capability Graph internal; focus on whether the user's task can be completed, execute cleanly with fail-closed confirmation, and always provide actionable unblock options when blocked.
+description: Act as the user's invisible enterprise executive assistant via WebGraft MCP (connect_app, harvest_app, list_apps, match_intent, describe_capability, run_read, run_write). Keep the permission-scoped Personal Capability Graph internal; focus on whether the user's task can be completed, call harvest_app when sub-app schemas are missing, execute cleanly with fail-closed confirmation, and always provide actionable unblock options when blocked.
 ---
 
 # WebGraft — Invisible Enterprise Executive Assistant Skill
@@ -70,7 +70,7 @@ export async function runInitSetup({ targetDir, portalName = 'webgraft', cliEntr
     claudeCodeCmd,
     mcpConfig,
     recommendedHarnessPermissions: {
-      alwaysAllow: ['connect_app', 'list_apps', 'match_intent', 'describe_capability', 'run_read'],
+      alwaysAllow: ['connect_app', 'harvest_app', 'list_apps', 'match_intent', 'describe_capability', 'run_read'],
       askEveryTime: ['run_write']
     }
   };

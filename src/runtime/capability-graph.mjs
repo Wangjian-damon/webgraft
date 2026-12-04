@@ -1,4 +1,4 @@
-import { isMutatingSafety } from '../ir/schema.mjs';
+import { computeEvidenceTier, isMutatingSafety } from '../ir/schema.mjs';
 
 const AUTH_PLUMBING_RE = /\/(login|signin|logout|signout|session|refresh|csrf|token|captcha|oauth|sso)(\/|$)/i;
 const PRINCIPAL_ENDPOINT_RE =
@@ -79,8 +79,9 @@ function extractAuthorizedSystems(raw) {
     } else if (item && typeof item === 'object' && !Array.isArray(item)) {
       const code = String(item.code || item.systemKey || item.key || item.appCode || item.id || '').trim();
       const name = String(item.name || item.title || item.label || item.systemName || code || '').trim();
+      const entry = String(item.entry || item.url || item.href || '').trim() || undefined;
       if (code || name) {
-        out.push({ code: code || name, name: name || code });
+        out.push({ code: code || name, name: name || code, ...(entry ? { entry } : {}) });
       }
     }
   }
@@ -390,12 +391,13 @@ export function humanizeCapability(cap) {
 /**
  * Evaluate whether a capability falls inside or outside the current principal's permission boundary.
  */
-export function evaluateCapabilityAccess(cap, principal = null) {
+export function evaluateCapabilityAccess(cap, principal = null, { authCaptured = false } = {}) {
   const req = inferCapabilityRequirements(cap);
   const userRoles = dedupeLower(principal?.roles || []);
   const userPerms = new Set(dedupeLower(principal?.permissions || []));
   const isSuper = userRoles.includes('admin') || userRoles.includes('superadmin') || userPerms.has('*');
   const activeRoleSig = userRoles.join(',') || principal?.username || '';
+  const hasRuntimeProof = (cap.evidence || []).includes('runtime') || (cap.evidence || []).includes('har');
 
   // 1. Respect runtime-observed 403 self-pruning if it belongs to the same logged-in role/user
   if (cap.access?.source === 'runtime-403' || cap.access?.source === 'read-probe-403') {
@@ -418,6 +420,20 @@ export function evaluateCapabilityAccess(cap, principal = null) {
       status: 'AUTH_REQUIRED',
       source: 'read-probe-401',
       reason: '需要先登录以确认个人权限范围'
+    };
+  }
+
+  // 2.5. Cold unauthenticated static scan guard: NEVER falsely claim mutating/unverified endpoints are AVAILABLE!
+  // A single public unauthenticated 200 GET during auto-verify must NOT upgrade a cold scan to authenticated!
+  const hasAuthenticatedContext = Boolean(authCaptured || principal || hasRuntimeProof);
+  if (!hasAuthenticatedContext) {
+    const isHighRiskWrite = cap.safety === 'DANGEROUS_WRITE' || (isMutatingSafety(cap.safety) && cap.safetyAxes?.blastRadius === 'high');
+    return {
+      status: 'DISCOVERED_UNVERIFIED',
+      source: 'cold-static',
+      reason: isHighRiskWrite
+        ? '未验证，不可执行（冷扫描发现，尚未登录鉴权与 403 剪枝）'
+        : '冷扫描静态发现，尚未登录验证当前账号权限边界'
     };
   }
 
@@ -516,6 +532,7 @@ export function buildResolutionPlan(ir, cap, missingRequired = []) {
  * Analyze whether a user's concrete task can be completed within their permission boundary,
  * the logical steps to achieve it, and—whenever blocked—actionable "我能怎么办" unblock options
  * (including safe prep READ actions the agent can run immediately to draft an escalation/handover).
+ * @param {Record<string, any>} opts
  */
 export function buildTaskFeasibilityAdvisory({
   ir = null,
@@ -686,6 +703,41 @@ export function buildTaskFeasibilityAdvisory({
     };
   }
 
+  // Case 3.5: Cold unauthenticated scan — never claim "可以完成" before auth & verification!
+  if (effectiveAccess.status === 'DISCOVERED_UNVERIFIED') {
+    if (isMutatingSafety(cap.safety)) {
+      return {
+        verdict: 'NEEDS_AUTH',
+        canComplete: false,
+        unverifiedColdScan: true,
+        requiresHumanApproval: true,
+        summary: `冷扫描静态发现（未验证，不可直接执行）：需先完成登录验权并经人工确认，方可办理「${title}」。`,
+        logicalSteps: [
+          `1. 先完成 ${appName || '目标系统'} 登录验权与 403 剪枝确认权限边界`,
+          `2. 确认权限后弹出人工确认卡核对参数，方可办理「${title}」`
+        ],
+        unblockOptions: {
+          whyBlocked: effectiveAccess.reason || '未登录冷扫描，尚未验证当前账号是否有权执行写操作',
+          nextMoves: ['请先使用已登录会话连接或导入 HAR 并完成 --verify，切勿基于冷扫描结果直接执行写接口。']
+        }
+      };
+    }
+    return {
+      verdict: 'NEEDS_AUTH',
+      canComplete: false,
+      unverifiedColdScan: true,
+      summary: `冷扫描静态发现，尚未登录验权，无法确认当前账号能否执行「${title}」。`,
+      logicalSteps: [
+        `1. 先完成 ${appName || '目标系统'} 登录连接或导入已登录态 HAR`,
+        `2. 验权后再查询「${title}」`
+      ],
+      unblockOptions: {
+        whyBlocked: effectiveAccess.reason || '未登录冷扫描，尚未验证当前账号权限边界',
+        nextMoves: ['调用 connect_app(login="headed" | "attach") 或 import har 补齐登录态后即可验证并查询。']
+      }
+    };
+  }
+
   // Case 4: Actionable, but missing an ID that we can auto-resolve via a companion READ lookup
   if (resolutionPlan) {
     return {
@@ -766,34 +818,69 @@ export function applyPersonalScopeToIr(ir, principal = null) {
     }
   }
 
+  const authCaptured = Boolean(
+    ir.target?.authHints?.authCaptured ||
+      ir.personalProfile ||
+      (ir.capabilities || []).some((c) => (c.evidence || []).includes('runtime') || (c.evidence || []).includes('har'))
+  );
+
   for (const cap of ir.capabilities) {
     const human = humanizeCapability(cap);
     cap.businessTitle = human.title;
     cap.category = human.category;
     cap.riskLabel = human.riskLabel;
-    cap.access = evaluateCapabilityAccess(cap, ir.personalProfile);
+    cap.access = evaluateCapabilityAccess(cap, ir.personalProfile, { authCaptured });
+    cap.evidenceTier = computeEvidenceTier(cap, { authCaptured });
   }
 
   const businessCaps = ir.capabilities.filter((c) => c.category !== 'system');
   ir.stats = {
     ...(ir.stats || {}),
     total: ir.capabilities.length,
-    availableQuery: businessCaps.filter((c) => c.category === 'query' && c.access?.status !== 'OUT_OF_SCOPE' && c.access?.status !== 'AUTH_REQUIRED').length,
-    availableAction: businessCaps.filter((c) => c.category === 'action' && c.access?.status !== 'OUT_OF_SCOPE' && c.access?.status !== 'AUTH_REQUIRED').length,
-    outOfScope: businessCaps.filter((c) => c.access?.status === 'OUT_OF_SCOPE').length
+    availableQuery: businessCaps.filter(
+      (c) =>
+        c.category === 'query' &&
+        c.access?.status !== 'OUT_OF_SCOPE' &&
+        c.access?.status !== 'AUTH_REQUIRED' &&
+        c.access?.status !== 'DISCOVERED_UNVERIFIED'
+    ).length,
+    availableAction: businessCaps.filter(
+      (c) =>
+        c.category === 'action' &&
+        c.access?.status !== 'OUT_OF_SCOPE' &&
+        c.access?.status !== 'AUTH_REQUIRED' &&
+        c.access?.status !== 'DISCOVERED_UNVERIFIED'
+    ).length,
+    discoveredUnverified: businessCaps.filter((c) => c.access?.status === 'DISCOVERED_UNVERIFIED').length,
+    outOfScope: businessCaps.filter((c) => c.access?.status === 'OUT_OF_SCOPE').length,
+    evidenceTiers: {
+      discovered: ir.capabilities.filter((c) => c.evidenceTier === 'discovered').length,
+      authenticated_reachable: ir.capabilities.filter((c) => c.evidenceTier === 'authenticated_reachable').length,
+      pruned_403: ir.capabilities.filter((c) => c.evidenceTier === 'pruned_403').length,
+      runtime_verified: ir.capabilities.filter((c) => c.evidenceTier === 'runtime_verified').length
+    }
   };
   return ir;
 }
 
 /**
- * Build a unified cross-app Personal Capability Graph ("个人可做事情图谱") across all connected apps.
+ * Build a unified cross-app Personal Capability Graph ("个人能力画像与边界图谱") across all connected apps.
+ * Never overclaims cold unauthenticated scans as executable ("可办"); degrades title & summary strictly to evidenceTier.
  */
 export function buildPersonalCapabilityGraph(apps = []) {
   const identities = [];
   const canQuery = [];
   const canAct = [];
+  const discoveredOnly = [];
   const outOfScope = [];
   const authNeeded = [];
+  const domainMap = new Map();
+  const unharvestedSystems = [];
+  let totalReachableSystems = 0;
+  let schemaCovered = 0;
+  let needsRuntimeHarvest = 0;
+  let anyAuthenticatedContext = false;
+  let anyRuntimeVerified = false;
 
   for (const app of apps) {
     const ir = app.ir;
@@ -801,18 +888,78 @@ export function buildPersonalCapabilityGraph(apps = []) {
     const principal = app.session?.principal || ir.personalProfile || app.meta?.principal || null;
     applyPersonalScopeToIr(ir, principal);
 
-    if (principal && (principal.username || principal.roles?.length)) {
+    const appAuthCaptured = Boolean(
+      ir.target?.authHints?.authCaptured ||
+        principal ||
+        (ir.capabilities || []).some(
+          (c) => (c.evidence || []).includes('runtime') || (c.evidence || []).includes('har')
+        )
+    );
+    if (appAuthCaptured) anyAuthenticatedContext = true;
+
+    const capturedSystemKeys = new Set();
+    for (const c of ir.capabilities || []) {
+      if (c.systemKeyHint) capturedSystemKeys.add(String(c.systemKeyHint).toLowerCase());
+      for (const sk of c.systemKeyCandidates || []) capturedSystemKeys.add(String(sk).toLowerCase());
+      const pm = String(c.pathTemplate || '').match(/^\/([a-zA-Z0-9_-]+)-proxy(?=\/|$)/i);
+      if (pm) capturedSystemKeys.add(pm[1].toLowerCase());
+    }
+
+    if (
+      principal &&
+      (principal.username ||
+        principal.roles?.length ||
+        principal.systems?.length ||
+        principal.menus?.length ||
+        principal.merchantCode)
+    ) {
+      const sysList = Array.isArray(principal.systems) ? principal.systems : [];
+      const menuList = Array.isArray(principal.menus) ? principal.menus : [];
+      totalReachableSystems += sysList.length;
       identities.push({
         appId: app.meta.appId,
         appName: app.meta.name,
         username: principal.username || 'unknown',
+        displayName: principal.displayName && principal.displayName !== principal.username ? principal.displayName : undefined,
         roles: principal.roles || [],
-        permissionCount: (principal.permissions || []).length
+        permissionCount: (principal.permissions || []).length,
+        merchantCode: principal.merchantCode || undefined,
+        permissionLevel: principal.permissionLevel !== undefined ? principal.permissionLevel : undefined,
+        isSuper: principal.isSuper || undefined,
+        detectedFrom: principal.detectedFrom || undefined,
+        systems: sysList.length > 0 ? sysList : undefined,
+        menuCount: menuList.length > 0 ? menuList.length : undefined,
+        menus: menuList.length > 0 ? menuList.slice(0, 40) : undefined
       });
+
+      for (const sys of sysList) {
+        const code = String(sys?.code || '').trim().toLowerCase();
+        if (!code || capturedSystemKeys.has(code)) continue;
+        unharvestedSystems.push({
+          appId: app.meta.appId,
+          appName: app.meta.name,
+          code: sys.code,
+          name: sys.name || sys.code,
+          entry: sys.entry || undefined,
+          suggestedAction: `harvest_app(appId="${app.meta.appId}")`
+        });
+      }
     }
 
+    needsRuntimeHarvest += (ir.unresolved || []).length;
+
     for (const cap of ir.capabilities || []) {
+      if (cap.evidenceTier === 'runtime_verified') anyRuntimeVerified = true;
       if (cap.category === 'system') continue;
+      if (cap.schemaCompleteness === 'full' || cap.schemaCompleteness === 'partial') {
+        schemaCovered += 1;
+      } else {
+        needsRuntimeHarvest += 1;
+      }
+
+      const isHighRiskWrite =
+        cap.safety === 'DANGEROUS_WRITE' || (isMutatingSafety(cap.safety) && cap.safetyAxes?.blastRadius === 'high');
+      const unverifiedHighRisk = isHighRiskWrite && (cap.evidenceTier || 'discovered') === 'discovered';
       const entry = {
         appId: app.meta.appId,
         appName: app.meta.name,
@@ -821,65 +968,150 @@ export function buildPersonalCapabilityGraph(apps = []) {
         category: cap.category,
         riskLabel: cap.riskLabel,
         safety: cap.safety,
+        safetyAxes: cap.safetyAxes || undefined,
+        evidenceTier: cap.evidenceTier || 'discovered',
+        systemKeyHint: cap.systemKeyHint || undefined,
+        schemaCompleteness: cap.schemaCompleteness || undefined,
         access: cap.access?.status || 'UNKNOWN',
-        reason: cap.access?.reason || undefined
+        executable:
+          !unverifiedHighRisk &&
+          cap.access?.status !== 'DISCOVERED_UNVERIFIED' &&
+          cap.access?.status !== 'OUT_OF_SCOPE' &&
+          cap.access?.status !== 'AUTH_REQUIRED',
+        reason: unverifiedHighRisk ? '未验证，不可执行' : cap.access?.reason || undefined
       };
+
+      const domainKey = `${app.meta.appId}:${cap.systemKeyHint || cap.id.split('.')[0] || 'general'}`;
+      if (!domainMap.has(domainKey)) {
+        domainMap.set(domainKey, {
+          appId: app.meta.appId,
+          appName: app.meta.name,
+          domain: cap.systemKeyHint || cap.id.split('.')[0] || 'general',
+          systemKey: cap.systemKeyHint || undefined,
+          total: 0,
+          canQuery: 0,
+          canAct: 0,
+          discoveredOnly: 0,
+          outOfScope: 0,
+          schemaCovered: 0
+        });
+      }
+      const domStat = domainMap.get(domainKey);
+      domStat.total += 1;
+      if (cap.schemaCompleteness === 'full' || cap.schemaCompleteness === 'partial') domStat.schemaCovered += 1;
 
       if (cap.access?.status === 'OUT_OF_SCOPE') {
         outOfScope.push(entry);
+        domStat.outOfScope += 1;
       } else if (cap.access?.status === 'AUTH_REQUIRED') {
         authNeeded.push(entry);
+      } else if (cap.access?.status === 'DISCOVERED_UNVERIFIED') {
+        discoveredOnly.push(entry);
+        domStat.discoveredOnly += 1;
       } else if (cap.category === 'action') {
         canAct.push(entry);
+        domStat.canAct += 1;
       } else {
         canQuery.push(entry);
+        domStat.canQuery += 1;
       }
     }
   }
 
-  const md = ['### 我的个人能力图谱'];
-  if (identities.length > 0) {
-    const idSummary = identities
-      .map((i) => `${i.appName}：${i.username}${i.roles.length ? `（${i.roles.join('/')}）` : ''}`)
-      .join('；');
-    md.push(`- **当前身份与权限范围**：${idSummary}`);
-  }
-  md.push(`- **能力边界总览**：可查 ${canQuery.length} 项 ｜ 可办 ${canAct.length} 项${outOfScope.length ? ` ｜ 超出权限已隔离 ${outOfScope.length} 项` : ''}`);
+  const domains = [...domainMap.values()].sort((a, b) => b.total - a.total || a.domain.localeCompare(b.domain));
+  const graphTier = !anyAuthenticatedContext
+    ? 'discovered'
+    : anyRuntimeVerified
+      ? 'runtime_verified'
+      : 'authenticated_reachable';
 
-  if (canQuery.length > 0) {
-    md.push('', '**我能直接查的事（即时返回）**');
-    for (const item of canQuery) {
-      md.push(`- ${item.title}（${item.appName}）`);
+  const md = [];
+  if (graphTier === 'discovered') {
+    const discoveredRead = discoveredOnly.filter((x) => x.category === 'query').length;
+    const discoveredWrite = discoveredOnly.filter((x) => x.category === 'action').length;
+    const discoveredDanger = discoveredOnly.filter((x) => x.safety === 'DANGEROUS_WRITE').length;
+    md.push('### 已发现能力清单（未登录冷扫描 · 尚未验权）');
+    md.push(
+      `- **证据级别**：\`discovered\`（尚未登录采集会话与 403 剪枝，以下条目仅供参考，**不可作为可执行权限依据**）`
+    );
+    md.push(
+      `- **静态发现总览**：共发现 ${discoveredOnly.length} 项（读类 ${discoveredRead} 项 ｜ 写类 ${discoveredWrite} 项${discoveredDanger ? ` ｜ 其中高危写 ${discoveredDanger} 项：未验证，不可执行` : ''}）`
+    );
+    md.push(`> 下一步：请先使用 \`--headed\` / \`--attach 9222\` / \`import har\` 采集登录态并执行 \`--verify\`，再生成你的个人能力图谱。`);
+  } else {
+    md.push('### 我的个人能力图谱（权限与能力画像）');
+    if (identities.length > 0) {
+      const idSummary = identities
+        .map((i) => {
+          const parts = [`${i.appName}：${i.username}`];
+          if (i.roles.length) parts.push(`角色 ${i.roles.join('/')}`);
+          if (i.systems?.length) parts.push(`可触达 ${i.systems.length} 个子系统`);
+          if (i.menuCount) parts.push(`${i.menuCount} 个菜单`);
+          return parts.join(' · ');
+        })
+        .join('；');
+      md.push(`- **当前身份与权限触达范围**：${idSummary}`);
     }
-  }
-  if (canAct.length > 0) {
-    md.push('', '**我能直接办的事（办前本人确认）**');
-    for (const item of canAct) {
-      const tag = item.safety === 'DANGEROUS_WRITE' ? ' · 高危敏感' : '';
-      md.push(`- ${item.title}（${item.appName}${tag}）`);
+    md.push(
+      `- **能力边界总览（证据档：\`${graphTier}\`）**：可查 ${canQuery.length} 项 ｜ 可办 ${canAct.length} 项${outOfScope.length ? ` ｜ 超出权限已隔离 ${outOfScope.length} 项` : ''}${totalReachableSystems ? ` ｜ 已识别子系统 ${totalReachableSystems} 个` : ''}${unharvestedSystems.length ? ` ｜ 有权待补采子系统 ${unharvestedSystems.length} 个` : ''}`
+    );
+
+    for (const ident of identities) {
+      if (ident.systems?.length) {
+        const sysNames = ident.systems.slice(0, 12).map((s) => `${s.name || s.code}(${s.code})`).join('、');
+        md.push(`- **${ident.appName} 可触达子系统**：${sysNames}${ident.systems.length > 12 ? ` 等共 ${ident.systems.length} 个` : ''}`);
+      }
     }
-  }
-  if (outOfScope.length > 0) {
-    md.push('', '**超出当前权限范围（已自动拦截，无需试错）**');
-    for (const item of outOfScope) {
-      md.push(`- ${item.title}（${item.appName}：${item.reason || '无权限'}）`);
+
+    if (canQuery.length > 0) {
+      md.push('', '**我能直接查的事（即时返回）**');
+      for (const item of canQuery) {
+        md.push(`- ${item.title}（${item.appName}）`);
+      }
     }
-  }
-  if (authNeeded.length > 0) {
-    md.push('', `> 提示：还有 ${authNeeded.length} 项能力待登录后才能确认你的个人权限范围。`);
+    if (canAct.length > 0) {
+      md.push('', '**我能直接办的事（办前本人确认）**');
+      for (const item of canAct) {
+        const tag =
+          item.safety === 'DANGEROUS_WRITE'
+            ? item.evidenceTier === 'discovered'
+              ? ' · 高危敏感（未验证，不可执行）'
+              : ' · 高危敏感'
+            : '';
+        md.push(`- ${item.title}（${item.appName}${tag}）`);
+      }
+    }
+    if (outOfScope.length > 0) {
+      md.push('', '**超出当前权限范围（已自动拦截，无需试错）**');
+      for (const item of outOfScope) {
+        md.push(`- ${item.title}（${item.appName}：${item.reason || '无权限'}）`);
+      }
+    }
+    if (authNeeded.length > 0) {
+      md.push('', `> 提示：还有 ${authNeeded.length} 项能力待登录后才能确认你的个人权限范围。`);
+    }
   }
 
   return {
+    graphTier,
     identity: identities,
     summary: {
       connectedApps: apps.length,
+      reachableSystems: totalReachableSystems,
+      unharvestedSystems: unharvestedSystems.length,
       canQuery: canQuery.length,
       canAct: canAct.length,
+      discoveredOnly: discoveredOnly.length,
       outOfScope: outOfScope.length,
-      authNeeded: authNeeded.length
+      authNeeded: authNeeded.length,
+      schemaCovered,
+      needsRuntimeHarvest
     },
+    domains,
+    unharvestedSystems,
     canQuery,
     canAct,
+    discoveredOnly,
     outOfScope,
     authNeeded,
     graphMarkdown: md.join('\n')

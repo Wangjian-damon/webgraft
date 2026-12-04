@@ -1,43 +1,67 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
-import { analyzeLiveUrl, analyzeLocalDirectory } from '../extract/bundle-loader.mjs';
-import { findOpenApiInRepo, loadOpenApiSource } from '../extract/openapi-loader.mjs';
-import { mergeCapabilities } from '../ir/schema.mjs';
 import { captureSessionViaCdp, createPageFetchPool } from '../cdp/browser.mjs';
-import { executeCapability, verifyReadCapabilities } from '../runtime/executor.mjs';
-import { loadSession, redactSession, saveSession } from '../runtime/session-store.mjs';
+import { executeCapability } from '../runtime/executor.mjs';
+import { loadSession, mergeSessions, redactSession, saveSession } from '../runtime/session-store.mjs';
 import { renderCapabilitiesPlaybook } from '../runtime/playbook.mjs';
 import { canUseNativeOsDialog } from '../runtime/approval.mjs';
 import { applyPersonalScopeToIr, buildPersonalCapabilityGraph } from '../runtime/capability-graph.mjs';
 import {
-  getAppPaths,
   listRegisteredApps,
   loadRegisteredApp,
   matchIntentAcrossApps,
   resolveWebGraftHome,
-  saveRegisteredApp,
   slugifyAppId
 } from '../runtime/registry.mjs';
 import { buildCompactCapabilityIndex } from '../runtime/intent-router.mjs';
+import { runConnectWorkflow, runHarvestWorkflow } from '../core/workflows.mjs';
 
 const BRIDGE_TOOLS = [
   {
     name: 'connect_app',
-    description: 'Compile and register an authorized web app / ERP into ~/.webgraft/apps/ via JS bundle AST (+ optional repo/OpenAPI & auto-login capture).',
+    description: 'Compile and register a web app or multi-host site via JS bundle AST (+ optional repo/OpenAPI, permission audit & login capture).',
     inputSchema: {
       type: 'object',
-      required: ['url'],
       properties: {
-        url: { type: 'string', description: 'Portal URL or local dist/ path' },
-        extraUrls: { type: 'array', items: { type: 'string' }, description: 'Optional extra entry URLs (e.g. separate OSS login origin or sub-app)' },
-        name: { type: 'string', description: 'Short app ID (e.g. acme-erp)' },
+        url: { type: 'string', description: 'Portal URL or dist/ path (omit if siteProfilePath set)' },
+        siteProfilePath: { type: 'string', description: 'Multi-host site profile JSON path' },
+        extraUrls: { type: 'array', items: { type: 'string' }, description: 'Extra entry URLs' },
+        name: { type: 'string', description: 'Short app ID' },
         repoPath: { type: 'string' },
         openApiPath: { type: 'string' },
+        prefixes: { type: 'object', additionalProperties: { type: 'string' }, description: 'Prefix map' },
+        expectedPermissions: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Permission codes or file' },
+        diffFromPath: { type: 'string', description: 'Prior IR JSON path' },
         login: { type: 'string', enum: ['none', 'auto', 'headed', 'attach'] },
         attachPort: { type: 'number' },
-        waitMs: { type: 'number', description: 'Capture window in ms when harvesting business-page traffic via attach/headed' },
-        mergeExisting: { type: 'boolean', description: 'Preserve and merge previously captured runtime endpoints (default true)' },
+        waitMs: { type: 'number' },
+        forcePageLevel: { type: 'boolean' },
+        mergeExisting: { type: 'boolean' },
+        verify: { type: 'boolean' }
+      }
+    }
+  },
+  {
+    name: 'harvest_app',
+    description: 'Incrementally capture live XHR traffic, sub-app endpoints, schemas & principal via Chrome CDP or offline HAR 1.2.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        appId: { type: 'string' },
+        url: { type: 'string' },
+        name: { type: 'string' },
+        mode: { type: 'string', enum: ['attach', 'headed', 'har'] },
+        harPath: { type: 'string', description: 'Local .har path for offline import' },
+        attachPort: { type: 'number' },
+        waitMs: { type: 'number' },
+        navigateUrl: { type: 'string' },
+        extraUrls: { type: 'array', items: { type: 'string' } },
+        prefixes: { type: 'object', additionalProperties: { type: 'string' } },
+        expectedPermissions: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+        diffFromPath: { type: 'string' },
+        allowCrossOrigin: { type: 'boolean' },
+        forcePageLevel: { type: 'boolean' },
         verify: { type: 'boolean' }
       }
     }
@@ -181,198 +205,139 @@ export function createMcpHandler({
 
   async function handleConnectApp(args) {
     const target = String(args.url || '').trim();
-    if (!target) return { ok: false, error: 'MISSING_URL', message: 'connect_app requires url' };
-
-    const isUrl = /^https?:\/\//i.test(target);
-    const appId = slugifyAppId(args.name || target);
-    const paths = getAppPaths(effectiveHome, appId);
-    const existingApp = args.mergeExisting === false ? null : await loadRegisteredApp({ homeDir: effectiveHome, appId });
-    const t0 = performance.now();
-
-    const bundleRes = isUrl
-      ? await analyzeLiveUrl(target, { maxChunks: 100, allowCrossOrigin: true })
-      : await analyzeLocalDirectory(target, { evidenceTag: 'bundle' });
-
-    const allCandidates = [...bundleRes.capabilities];
-    const allUnresolved = [...(bundleRes.unresolved || [])];
-    const allPrefixHints = [...(bundleRes.prefixHints || [])];
-    const apiBaseUrls = new Set(bundleRes.baseUrls || []);
-    const existingResolvedPrefixes = existingApp?.ir?.target?.resolvedPrefixes
-      ? { ...existingApp.ir.target.resolvedPrefixes }
-      : undefined;
-
-    if (existingApp?.ir?.capabilities?.length) {
-      for (const prevCap of existingApp.ir.capabilities) {
-        if ((prevCap.evidence || []).includes('runtime') || prevCap.resolvedFromUnresolved) {
-          allCandidates.push({ ...prevCap, url: prevCap.pathTemplate });
-        }
-      }
-      if (existingApp.ir.unresolved?.length) {
-        allUnresolved.push(...existingApp.ir.unresolved);
-      }
-      for (const b of existingApp.ir.target?.apiBaseUrls || []) apiBaseUrls.add(b);
-    }
-    const staticAuthHeaders = new Set(bundleRes.staticAuthHints?.detectedHeaders || []);
-    const staticTokenKeys = new Set(bundleRes.staticAuthHints?.detectedTokenKeys || []);
-    let usesCredentials = Boolean(bundleRes.staticAuthHints?.usesCredentials);
-
-    if (Array.isArray(args.extraUrls)) {
-      for (const extraTarget of args.extraUrls) {
-        const extraStr = String(extraTarget || '').trim();
-        if (!extraStr) continue;
-        const extraIsUrl = /^https?:\/\//i.test(extraStr);
-        const extraRes = extraIsUrl
-          ? await analyzeLiveUrl(extraStr, { maxChunks: 100, allowCrossOrigin: true })
-          : await analyzeLocalDirectory(extraStr, { evidenceTag: 'bundle' });
-        const extraOrigin = extraIsUrl ? extraRes.baseUrl : '';
-        for (const c of extraRes.capabilities || []) {
-          allCandidates.push(
-            extraOrigin && extraOrigin !== bundleRes.baseUrl && !c.origin ? { ...c, origin: extraOrigin } : c
-          );
-        }
-        allUnresolved.push(...(extraRes.unresolved || []));
-        allPrefixHints.push(...(extraRes.prefixHints || []));
-        for (const b of extraRes.baseUrls || []) apiBaseUrls.add(b);
-        if (extraOrigin && extraOrigin !== bundleRes.baseUrl) apiBaseUrls.add(extraOrigin);
-        for (const h of extraRes.staticAuthHints?.detectedHeaders || []) staticAuthHeaders.add(h);
-        for (const k of extraRes.staticAuthHints?.detectedTokenKeys || []) staticTokenKeys.add(k);
-        if (extraRes.staticAuthHints?.usesCredentials) usesCredentials = true;
-      }
+    const siteProfilePath = args.siteProfilePath ? String(args.siteProfilePath).trim() : '';
+    if (!target && !siteProfilePath) {
+      return { ok: false, error: 'MISSING_URL', message: 'connect_app requires url or siteProfilePath' };
     }
 
-    if (args.repoPath) {
-      const repoRes = await analyzeLocalDirectory(path.resolve(String(args.repoPath)), { evidenceTag: 'repo' });
-      allCandidates.push(...repoRes.capabilities);
-      allUnresolved.push(...(repoRes.unresolved || []));
-      allPrefixHints.push(...(repoRes.prefixHints || []));
-      for (const b of repoRes.baseUrls || []) apiBaseUrls.add(b);
-      for (const h of repoRes.staticAuthHints?.detectedHeaders || []) staticAuthHeaders.add(h);
-      for (const k of repoRes.staticAuthHints?.detectedTokenKeys || []) staticTokenKeys.add(k);
-      if (repoRes.staticAuthHints?.usesCredentials) usesCredentials = true;
-      const autoOa = await findOpenApiInRepo(path.resolve(String(args.repoPath)));
-      allCandidates.push(...autoOa.capabilities);
-      for (const b of autoOa.baseUrls || []) apiBaseUrls.add(b);
-    }
-    if (args.openApiPath) {
-      const oaRes = await loadOpenApiSource(String(args.openApiPath));
-      allCandidates.push(...oaRes.capabilities);
-      for (const b of oaRes.baseUrls || []) apiBaseUrls.add(b);
-    }
-
-    const staticAuthHints = {
-      detectedHeaders: [...staticAuthHeaders],
-      usesCredentials,
-      detectedTokenKeys: [...staticTokenKeys]
-    };
-
-    let capturedSession = await loadSession(paths.sessionPath);
-    const loginMode = args.login || 'none';
-
-    async function runCapture(opts) {
-      const enrichedOpts = {
-        ...opts,
-        apiBaseUrls: [...apiBaseUrls],
-        tokenKeys: staticAuthHints.detectedTokenKeys,
-        staticAuthHeaders: staticAuthHints.detectedHeaders
-      };
-      const cap = cdpCaptureHook
-        ? await cdpCaptureHook(target, enrichedOpts)
-        : await captureSessionViaCdp(target, enrichedOpts);
-      // Freshly observed principal replaces old user identity (prevents role bleed on account switch);
-      // preserve previous principal only when an incremental capture didn't hit the user/home endpoint.
-      capturedSession = cap.session
-        ? {
-            ...(capturedSession || {}),
-            ...cap.session,
-            cookies: cap.session.cookies?.length ? cap.session.cookies : capturedSession?.cookies || [],
-            csrfToken: cap.session.csrfToken || capturedSession?.csrfToken || '',
-            bearerToken: cap.session.bearerToken || capturedSession?.bearerToken || '',
-            principal: cap.session.principal || capturedSession?.principal || undefined
-          }
-        : capturedSession;
-      allCandidates.push(...(cap.runtimeCandidates || []));
-      allCandidates.push(...(cap.runtimeScriptCandidates || []));
-      allUnresolved.push(...(cap.runtimeScriptUnresolved || []));
-      allPrefixHints.push(...(cap.runtimeScriptPrefixHints || []));
-      for (const b of cap.runtimeScriptBaseUrls || []) apiBaseUrls.add(b);
-      return cap;
-    }
-
-    if (isUrl && (loginMode === 'headed' || loginMode === 'attach')) {
-      await runCapture({
-        headed: loginMode === 'headed',
-        autoDetectAuth: loginMode === 'headed',
-        attachPort: loginMode === 'attach' ? Number(args.attachPort || 9222) : undefined,
-        waitMs: args.waitMs ? Number(args.waitMs) : undefined
-      });
-    }
-
-    let mergedIr = mergeCapabilities(allCandidates, {
-      baseUrl: isUrl ? bundleRes.baseUrl : '',
-      apiBaseUrls: [...apiBaseUrls],
-      unresolved: allUnresolved,
-      prefixHints: allPrefixHints,
-      resolvedPrefixes: existingResolvedPrefixes,
-      staticAuthHints,
-      session: capturedSession,
-      bundleHash: bundleRes.bundleHash,
-      chunkCount: bundleRes.chunkCount,
-      repoPath: args.repoPath ? path.resolve(String(args.repoPath)) : undefined
-    });
-
-    let verifyReport = null;
-    if (isUrl && args.verify !== false) {
-      verifyReport = await verifyReadCapabilities({ ir: mergedIr, session: capturedSession });
-      // Auto-auth flow: if login="auto" and portal returned AUTH_REQUIRED, pop headed login window with auto-close!
-      if (loginMode === 'auto' && verifyReport.readinessSummary.AUTH_REQUIRED > 0) {
-        await runCapture({ headed: true, autoDetectAuth: true });
-        mergedIr = mergeCapabilities(allCandidates, {
-          baseUrl: bundleRes.baseUrl,
-          apiBaseUrls: [...apiBaseUrls],
-          unresolved: allUnresolved,
-          prefixHints: allPrefixHints,
-          resolvedPrefixes: existingResolvedPrefixes,
-          staticAuthHints,
-          session: capturedSession,
-          bundleHash: bundleRes.bundleHash,
-          chunkCount: bundleRes.chunkCount,
-          repoPath: args.repoPath ? path.resolve(String(args.repoPath)) : undefined
-        });
-        verifyReport = await verifyReadCapabilities({ ir: mergedIr, session: capturedSession });
-      }
-    }
-
-    const saved = await saveRegisteredApp({
+    const res = await runConnectWorkflow({
       homeDir: effectiveHome,
-      appId,
-      name: args.name || appId,
-      ir: mergedIr,
-      session: capturedSession
+      target,
+      siteProfilePath,
+      name: args.name ? String(args.name) : '',
+      extraUrls: Array.isArray(args.extraUrls) ? args.extraUrls : [],
+      repoPath: args.repoPath ? String(args.repoPath) : '',
+      openApiPath: args.openApiPath ? String(args.openApiPath) : '',
+      prefixes: args.prefixes,
+      expectedPermissions: args.expectedPermissions,
+      diffFromPath: args.diffFromPath ? String(args.diffFromPath) : '',
+      mergeExisting: args.mergeExisting !== false,
+      loginMode: args.login || 'none',
+      attachPort: args.attachPort ? Number(args.attachPort) : undefined,
+      waitMs: args.waitMs ? Number(args.waitMs) : undefined,
+      forcePageLevel: Boolean(args.forcePageLevel),
+      allowCrossOrigin: true,
+      allowCrossOriginCapture: false,
+      verify: args.verify !== false,
+      cdpCaptureHook
     });
 
+    const { saved, ir: mergedIr, session: capturedSession, analyzed, captureNote, verifyReport, diff: diffReport, elapsedMs } = res;
     const personalCapabilityGraph = buildPersonalCapabilityGraph([
       { meta: saved.meta, ir: mergedIr, session: capturedSession }
     ]);
 
     return {
       ok: true,
+      schemaVersion: mergedIr.schemaVersion,
       appId: saved.meta.appId,
       name: saved.meta.name,
       baseUrl: mergedIr.target.baseUrl,
-      elapsedMs: Math.round(performance.now() - t0),
-      chunksAnalyzed: bundleRes.chunkCount,
+      elapsedMs,
+      chunksAnalyzed: analyzed.meta.chunkCount,
+      captureNote,
+      runManifest: mergedIr.runManifest,
       apiBaseUrls: mergedIr.target.apiBaseUrls,
       authHints: mergedIr.target.authHints,
       stats: mergedIr.stats,
+      permissionAudit: mergedIr.permissionAudit || undefined,
       unresolvedCount: (mergedIr.unresolved || []).length,
       session: redactSession(capturedSession),
       readiness: verifyReport?.readinessSummary || undefined,
+      probeBreakdown: verifyReport?.probeBreakdown || undefined,
+      diff: diffReport || undefined,
       personalCapabilityGraph,
       playbookResource: `webgraft://apps/${saved.meta.appId}/playbook`,
       guidance:
         verifyReport?.readinessSummary?.AUTH_REQUIRED > 0
           ? `Connected ${saved.meta.appId}, but login is required. Call connect_app with login="headed" or login="attach" to capture your session.`
           : `Connected ${saved.meta.appId}. The user's internal Personal Capability Graph is now ready (keep it internal unless the user explicitly asks to inspect permissions — simply confirm connection and ask what task they want completed).`
+    };
+  }
+
+  async function handleHarvestApp(args) {
+    let res;
+    try {
+      res = await runHarvestWorkflow({
+        homeDir: effectiveHome,
+        appId: args.appId ? String(args.appId) : '',
+        url: args.url ? String(args.url) : '',
+        name: args.name ? String(args.name) : '',
+        mode: args.mode || (args.harPath ? 'har' : 'attach'),
+        harPath: args.harPath ? String(args.harPath) : '',
+        attachPort: args.attachPort ? Number(args.attachPort) : 9222,
+        waitMs: args.waitMs ? Number(args.waitMs) : 10000,
+        navigateUrl: args.navigateUrl ? String(args.navigateUrl) : '',
+        extraUrls: Array.isArray(args.extraUrls) ? args.extraUrls : [],
+        prefixes: args.prefixes,
+        expectedPermissions: args.expectedPermissions,
+        diffFromPath: args.diffFromPath ? String(args.diffFromPath) : '',
+        forcePageLevel: Boolean(args.forcePageLevel),
+        allowCrossOrigin: Boolean(args.allowCrossOrigin),
+        verify: args.verify === true,
+        cdpCaptureHook
+      });
+    } catch (err) {
+      if (err?.code === 'MISSING_HAR_PATH' || err?.code === 'MISSING_TARGET' || err?.code === 'APP_NOT_FOUND') {
+        return { ok: false, error: err.code, message: err.message };
+      }
+      throw err;
+    }
+
+    const {
+      saved,
+      ir: mergedIr,
+      session: mergedSession,
+      captured,
+      delta,
+      verifyReport,
+      verifySkipped,
+      verifyNote,
+      principalCaptured,
+      principalNote,
+      diff: diffReport,
+      elapsedMs
+    } = res;
+    const appEntry = { meta: saved.meta, ir: mergedIr, session: mergedSession };
+    return {
+      ok: true,
+      schemaVersion: mergedIr.schemaVersion,
+      appId: saved.meta.appId,
+      name: saved.meta.name,
+      elapsedMs,
+      browserLevel: captured.browserLevel,
+      reconnected: captured.reconnected || undefined,
+      runManifest: mergedIr.runManifest,
+      delta,
+      harvested: {
+        trafficCount: captured.trafficCount,
+        runtimeScriptCount: captured.runtimeScriptCount,
+        runtimeScriptEndpoints: (captured.runtimeScriptCandidates || []).length,
+        runtimeScriptStats: captured.runtimeScriptStats || undefined,
+        permissionGatesExtracted: (captured.runtimeScriptPermissionGates || []).length
+      },
+      stats: mergedIr.stats,
+      permissionAudit: mergedIr.permissionAudit || undefined,
+      readiness: verifyReport?.readinessSummary || undefined,
+      probeBreakdown: verifyReport?.probeBreakdown || undefined,
+      verifySkipped,
+      verifyNote,
+      principalCaptured,
+      principalNote,
+      diff: diffReport || undefined,
+      session: redactSession(mergedSession),
+      personalCapabilityGraph: buildPersonalCapabilityGraph([appEntry]),
+      compactIndex: buildCompactCapabilityIndex([appEntry])
     };
   }
 
@@ -386,7 +351,7 @@ export function createMcpHandler({
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {}, resources: {}, prompts: {} },
-          serverInfo: { name: 'webgraft', version: '0.5.1' }
+          serverInfo: { name: 'webgraft', version: '0.6.0' }
         }
       };
     }
@@ -491,10 +456,13 @@ export function createMcpHandler({
     if (method === 'tools/call') {
       const toolName = params.name;
       const toolArgs = params.arguments || {};
+      /** @type {any} */
       let payload;
 
       if (toolName === 'connect_app') {
         payload = await handleConnectApp(toolArgs);
+      } else if (toolName === 'harvest_app') {
+        payload = await handleHarvestApp(toolArgs);
       } else if (toolName === 'list_apps') {
         const apps = await resolveAllApps();
         const personalCapabilityGraph = buildPersonalCapabilityGraph(apps);
@@ -530,6 +498,10 @@ export function createMcpHandler({
               id: cap.id,
               method: cap.method,
               pathTemplate: cap.pathTemplate,
+              resolvedPathTemplate: cap.resolvedPathTemplate || cap.pathTemplate,
+              prefixCandidates: cap.prefixCandidates || undefined,
+              systemKeyHint: cap.systemKeyHint || undefined,
+              host: cap.host || undefined,
               origin: cap.origin || undefined,
               contentType: cap.contentType || undefined,
               responseContentType: cap.responseContentType || undefined,
@@ -539,8 +511,10 @@ export function createMcpHandler({
               operationName: cap.operationName,
               resolvedFromUnresolved: cap.resolvedFromUnresolved || undefined,
               safety: cap.safety,
+              safetyAxes: cap.safetyAxes || undefined,
               safetyConflict: Boolean(cap.safetyConflict),
               safetyEvidence: cap.safetyEvidence || undefined,
+              evidenceTier: cap.evidenceTier || 'discovered',
               recommendedTool: cap.safety === 'READ' || cap.safety === 'READ_POST' ? 'run_read' : 'run_write',
               readiness: cap.readiness || undefined,
               requiresCsrf: cap.requiresCsrf,
@@ -552,7 +526,8 @@ export function createMcpHandler({
               description: cap.description,
               pathParams: cap.pathParams,
               queryParams: cap.queryParams,
-              bodyParams: cap.bodyParams
+              bodyParams: cap.bodyParams,
+              sampleResponse: cap.sampleResponse || undefined
             }
           : { error: 'NOT_FOUND', appId: toolArgs.appId || null, capabilityId: toolArgs.capabilityId };
       } else if (toolName === 'run_read') {
@@ -568,12 +543,14 @@ export function createMcpHandler({
                   ? await cdpCaptureHook(portalUrl, { headed: true, autoDetectAuth: true })
                   : await captureSessionViaCdp(portalUrl, { headed: true, autoDetectAuth: true });
                 if (capRes?.session) {
-                  if (app.paths?.sessionPath) await saveSession(app.paths.sessionPath, capRes.session);
-                  if (capRes.session.principal) {
-                    applyPersonalScopeToIr(app.ir, capRes.session.principal);
+                  const refreshedSession = mergeSessions(app.session, capRes.session);
+                  app.session = refreshedSession;
+                  if (app.paths?.sessionPath) await saveSession(app.paths.sessionPath, refreshedSession);
+                  if (refreshedSession.principal) {
+                    applyPersonalScopeToIr(app.ir, refreshedSession.principal);
                     if (app.paths?.irPath) await fs.writeFile(app.paths.irPath, JSON.stringify(app.ir, null, 2));
                   }
-                  return capRes.session;
+                  return refreshedSession;
                 }
               } catch {
                 // fall through cleanly to AUTH_EXPIRED
@@ -614,12 +591,14 @@ export function createMcpHandler({
                   ? await cdpCaptureHook(portalUrl, { headed: true, autoDetectAuth: true })
                   : await captureSessionViaCdp(portalUrl, { headed: true, autoDetectAuth: true });
                 if (capRes?.session) {
-                  if (app.paths?.sessionPath) await saveSession(app.paths.sessionPath, capRes.session);
-                  if (capRes.session.principal) {
-                    applyPersonalScopeToIr(app.ir, capRes.session.principal);
+                  const refreshedSession = mergeSessions(app.session, capRes.session);
+                  app.session = refreshedSession;
+                  if (app.paths?.sessionPath) await saveSession(app.paths.sessionPath, refreshedSession);
+                  if (refreshedSession.principal) {
+                    applyPersonalScopeToIr(app.ir, refreshedSession.principal);
                     if (app.paths?.irPath) await fs.writeFile(app.paths.irPath, JSON.stringify(app.ir, null, 2));
                   }
-                  return capRes.session;
+                  return refreshedSession;
                 }
               } catch {
                 // fall through cleanly to AUTH_EXPIRED

@@ -69,6 +69,7 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
 
   const capabilities = [];
   const unresolved = [];
+  const permissionGates = [];
   const routes = new Set();
   const baseUrls = new Set();
   const prefixHints = [];
@@ -76,6 +77,7 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
   const detectedTokenKeys = new Set();
   let usesCredentials = false;
   const hashParts = [];
+  const chunkHashes = {};
   let analyzedFiles = 0;
   let skippedLarge = 0;
 
@@ -87,10 +89,13 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
     }
     const rel = path.relative(root, abs).split(path.sep).join('/');
     const code = await fs.readFile(abs, 'utf8');
-    hashParts.push(`${rel}:${sha256(code)}`);
+    const h = sha256(code);
+    hashParts.push(`${rel}:${h}`);
+    chunkHashes[rel] = h;
     const res = extractFromCode(code, rel, { evidenceTag });
     capabilities.push(...res.capabilities);
     unresolved.push(...(res.unresolved || []));
+    permissionGates.push(...(res.permissionGates || []));
     for (const r of res.routes) routes.add(r);
     for (const b of res.baseUrls) baseUrls.add(b);
     for (const ph of res.prefixHints || []) prefixHints.push({ ...ph, sourceFile: rel });
@@ -103,6 +108,7 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
   return {
     capabilities,
     unresolved,
+    permissionGates,
     routes: [...routes],
     baseUrls: [...baseUrls],
     prefixHints,
@@ -112,6 +118,7 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
       detectedTokenKeys: [...detectedTokenKeys]
     },
     bundleHash: sha256(hashParts.join('\n')),
+    chunkHashes,
     chunkCount: analyzedFiles,
     skippedLarge
   };
@@ -163,7 +170,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const concurrency = options.concurrency ?? 12;
   const maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024;
   const headers = {
-    'user-agent': 'webgraft/0.1 (+authorized-analyzer)',
+    'user-agent': 'webgraft/0.6 (+authorized-analyzer)',
     ...(options.headers || {})
   };
 
@@ -182,6 +189,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const visited = new Set();
   const capabilities = [];
   const unresolved = [];
+  const permissionGates = [];
   const routes = new Set();
   const baseUrls = new Set();
   const prefixHints = [];
@@ -189,18 +197,23 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const detectedTokenKeys = new Set();
   let usesCredentials = false;
   const hashParts = [];
+  const chunkHashes = {};
   const analyzedUrls = [];
   let skippedVendor = 0;
 
   // Analyze inline <script> blocks in index.html (catches Webpack 4 / Vue CLI / RuoYi inline chunk hash maps!)
   const inlineScripts = extractInlineScriptsFromHtml(html);
   for (let i = 0; i < inlineScripts.length; i++) {
-    const extracted = extractFromCode(inlineScripts[i], `inline-script-${i}.js`, { evidenceTag: 'bundle' });
+    const inlineName = `inline-script-${i}.js`;
+    const inlineHash = sha256(inlineScripts[i]);
+    chunkHashes[inlineName] = inlineHash;
+    const extracted = extractFromCode(inlineScripts[i], inlineName, { evidenceTag: 'bundle' });
     capabilities.push(...extracted.capabilities);
     unresolved.push(...(extracted.unresolved || []));
+    permissionGates.push(...(extracted.permissionGates || []));
     for (const r of extracted.routes) routes.add(r);
     for (const b of extracted.baseUrls) baseUrls.add(b);
-    for (const ph of extracted.prefixHints || []) prefixHints.push({ ...ph, sourceFile: `inline-script-${i}.js` });
+    for (const ph of extracted.prefixHints || []) prefixHints.push({ ...ph, sourceFile: inlineName });
     for (const h of extracted.authHints?.detectedHeaders || []) detectedHeaders.add(h);
     for (const tk of extracted.authHints?.detectedTokenKeys || []) detectedTokenKeys.add(tk);
     if (extracted.authHints?.usesCredentials) usesCredentials = true;
@@ -229,7 +242,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
 
     let res;
     try {
-      res = await fetch(scriptUrl, { headers, signal: AbortSignal.timeout(8000) });
+      res = await fetch(scriptUrl, { headers, signal: AbortSignal.timeout(options.chunkTimeoutMs ?? options.timeoutMs ?? 8000) });
     } catch {
       return;
     }
@@ -239,12 +252,15 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     if (Buffer.byteLength(code, 'utf8') > maxChunkBytes) return;
 
     const shortName = parsedScript.pathname.replace(/^\/+/, '') || 'entry.js';
-    hashParts.push(`${shortName}:${sha256(code)}`);
+    const chunkHash = sha256(code);
+    hashParts.push(`${shortName}:${chunkHash}`);
+    chunkHashes[shortName] = chunkHash;
     analyzedUrls.push(scriptUrl);
 
     const extracted = extractFromCode(code, shortName, { evidenceTag: 'bundle' });
     capabilities.push(...extracted.capabilities);
     unresolved.push(...(extracted.unresolved || []));
+    permissionGates.push(...(extracted.permissionGates || []));
     for (const r of extracted.routes) routes.add(r);
     for (const b of extracted.baseUrls) baseUrls.add(b);
     for (const ph of extracted.prefixHints || []) prefixHints.push({ ...ph, sourceFile: shortName });
@@ -295,6 +311,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     finalPageUrl,
     capabilities,
     unresolved,
+    permissionGates,
     routes: [...routes],
     baseUrls: [...baseUrls],
     prefixHints,
@@ -304,8 +321,191 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
       detectedTokenKeys: [...detectedTokenKeys]
     },
     bundleHash: sha256(hashParts.join('\n')),
+    chunkHashes,
     chunkCount: analyzedUrls.length,
     analyzedUrls,
     skippedVendor
+  };
+}
+
+/**
+ * Scan a multi-host site profile (`hosts: [{ url, role, systemKey }]`), gracefully isolating
+ * DNS-unreachable hosts into `hostsManifest` while merging reachable hosts' capabilities,
+ * unresolved paths, permissionGates, and chunkHashes under one shared principal/profile.
+ */
+export async function analyzeSiteProfile(profile, options = {}) {
+  const rawHosts = Array.isArray(profile?.hosts) ? profile.hosts : [];
+  if (rawHosts.length === 0) {
+    throw new Error('Site profile requires a non-empty hosts[] array');
+  }
+
+  const capabilities = [];
+  const unresolved = [];
+  const permissionGates = [];
+  const routes = new Set();
+  const baseUrls = new Set();
+  const prefixHints = [];
+  const detectedHeaders = new Set();
+  const detectedTokenKeys = new Set();
+  let usesCredentials = false;
+  const chunkHashes = {};
+  const hashParts = [];
+  const hostsManifest = [];
+  let totalChunks = 0;
+  let primaryBaseUrl = '';
+
+  const defaultTimeoutMs = Number(profile?.timeoutMs ?? options.timeoutMs ?? 12000);
+  const defaultRetries = Math.max(0, Math.min(3, Number(profile?.retries ?? options.retries ?? 0) || 0));
+
+  for (const entry of rawHosts) {
+    const rawUrl = typeof entry === 'string' ? entry : String(entry?.url || '').trim();
+    if (!rawUrl) continue;
+    const role = typeof entry === 'object' && entry?.role ? String(entry.role) : hostsManifest.length === 0 ? 'portal' : 'subsystem';
+    const explicitSysKey = typeof entry === 'object' && entry?.systemKey ? String(entry.systemKey).trim().toLowerCase() : '';
+    const hostTimeoutMs =
+      typeof entry === 'object' && entry?.timeoutMs !== undefined ? Number(entry.timeoutMs) : defaultTimeoutMs;
+    const hostRetries =
+      typeof entry === 'object' && entry?.retries !== undefined
+        ? Math.max(0, Math.min(3, Number(entry.retries) || 0))
+        : defaultRetries;
+    let hostName = rawUrl;
+    try {
+      hostName = new URL(rawUrl).host;
+    } catch {
+      // keep raw
+    }
+
+    const hostT0 = performance.now();
+    let res = null;
+    let lastErr = null;
+    let attempts = 0;
+    for (let attempt = 0; attempt <= hostRetries; attempt++) {
+      attempts = attempt + 1;
+      try {
+        res = await analyzeLiveUrl(rawUrl, {
+          ...options,
+          timeoutMs: Number.isFinite(hostTimeoutMs) && hostTimeoutMs > 0 ? hostTimeoutMs : 12000,
+          allowCrossOrigin: options.allowCrossOrigin ?? true
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    const hostElapsedMs = Math.round(performance.now() - hostT0);
+
+    if (res) {
+      if (!primaryBaseUrl || role === 'portal') {
+        primaryBaseUrl = res.baseUrl;
+      }
+      baseUrls.add(res.baseUrl);
+      for (const b of res.baseUrls || []) baseUrls.add(b);
+      for (const c of res.capabilities || []) {
+        capabilities.push({
+          ...c,
+          origin: c.origin || res.baseUrl,
+          systemKeyHint: c.systemKeyHint || explicitSysKey || undefined
+        });
+      }
+      for (const u of res.unresolved || []) {
+        unresolved.push({
+          ...u,
+          origin: u.origin || res.baseUrl,
+          systemKeyHint: u.systemKeyHint || explicitSysKey || undefined
+        });
+      }
+      for (const g of res.permissionGates || []) {
+        permissionGates.push({ ...g, host: hostName });
+      }
+      for (const r of res.routes || []) routes.add(r);
+      for (const ph of res.prefixHints || []) prefixHints.push({ ...ph, host: hostName });
+      for (const h of res.staticAuthHints?.detectedHeaders || []) detectedHeaders.add(h);
+      for (const k of res.staticAuthHints?.detectedTokenKeys || []) detectedTokenKeys.add(k);
+      if (res.staticAuthHints?.usesCredentials) usesCredentials = true;
+      for (const [k, v] of Object.entries(res.chunkHashes || {})) {
+        const scopedKey = `${hostName}/${k}`;
+        chunkHashes[scopedKey] = v;
+        hashParts.push(`${scopedKey}:${v}`);
+      }
+      totalChunks += res.chunkCount || 0;
+      hostsManifest.push({
+        host: hostName,
+        url: rawUrl,
+        origin: res.baseUrl,
+        role,
+        systemKey: explicitSysKey || undefined,
+        status: 'ok',
+        elapsedMs: hostElapsedMs,
+        ...(attempts > 1 ? { attempts } : {}),
+        chunkCount: res.chunkCount || 0,
+        capabilitiesCount: (res.capabilities || []).length,
+        permissionGatesCount: (res.permissionGates || []).length
+      });
+    } else {
+      hostsManifest.push({
+        host: hostName,
+        url: rawUrl,
+        role,
+        systemKey: explicitSysKey || undefined,
+        status: 'unreachable',
+        elapsedMs: hostElapsedMs,
+        ...(attempts > 1 ? { attempts } : {}),
+        error: lastErr?.message || String(lastErr || 'unreachable')
+      });
+    }
+  }
+
+  let expectedPermissionCodes;
+  if (Array.isArray(profile?.expectedPermissions)) {
+    expectedPermissionCodes = profile.expectedPermissions.map((x) => String(x || '').trim()).filter(Boolean);
+  } else if (typeof profile?.expectedPermissions === 'string' && profile.expectedPermissions.trim()) {
+    const permPath = options.profileDir
+      ? path.resolve(options.profileDir, profile.expectedPermissions.trim())
+      : path.resolve(profile.expectedPermissions.trim());
+    try {
+      const raw = await fs.readFile(permPath, 'utf8');
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) expectedPermissionCodes = parsed.map((x) => String(x || '').trim()).filter(Boolean);
+        else if (Array.isArray(parsed?.permissions)) expectedPermissionCodes = parsed.permissions.map((x) => String(x || '').trim()).filter(Boolean);
+        else if (Array.isArray(parsed?.codes)) expectedPermissionCodes = parsed.codes.map((x) => String(x || '').trim()).filter(Boolean);
+        else if (Array.isArray(parsed?.keys)) expectedPermissionCodes = parsed.keys.map((x) => String(x || '').trim()).filter(Boolean);
+      } catch {
+        expectedPermissionCodes = raw.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+      }
+    } catch (err) {
+      throw new Error(`Failed to read expectedPermissions file "${permPath}": ${err?.message || err}`);
+    }
+  }
+
+  hashParts.sort();
+  let fallbackBaseUrl = '';
+  if (!primaryBaseUrl && hostsManifest[0]?.url) {
+    try {
+      fallbackBaseUrl = new URL(hostsManifest[0].url).origin;
+    } catch {
+      fallbackBaseUrl = '';
+    }
+  }
+  return {
+    baseUrl: primaryBaseUrl || fallbackBaseUrl,
+    capabilities,
+    unresolved,
+    permissionGates,
+    routes: [...routes],
+    baseUrls: [...baseUrls],
+    prefixHints,
+    staticAuthHints: {
+      detectedHeaders: [...detectedHeaders],
+      usesCredentials,
+      detectedTokenKeys: [...detectedTokenKeys]
+    },
+    bundleHash: sha256(hashParts.join('\n')),
+    chunkHashes,
+    chunkCount: totalChunks,
+    hosts: hostsManifest,
+    resolvedPrefixes: profile?.prefixes && typeof profile.prefixes === 'object' ? { ...profile.prefixes } : undefined,
+    expectedPermissionCodes
   };
 }
