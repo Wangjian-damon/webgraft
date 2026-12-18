@@ -101,9 +101,19 @@ export function walkAst(node, visit, context = { fnName: '' }) {
 
   visit(node, nextContext);
 
-  for (const [k, v] of Object.entries(node)) {
-    if (k === 'start' || k === 'end' || k === 'loc' || k === 'span') continue;
-    if (v && typeof v === 'object') walkAst(v, visit, nextContext);
+  for (const k in node) {
+    if (k === 'start' || k === 'end' || k === 'loc' || k === 'span' || k === 'type') continue;
+    const v = node[k];
+    if (v && typeof v === 'object') {
+      if (Array.isArray(v)) {
+        for (let i = 0; i < v.length; i++) {
+          const item = v[i];
+          if (item && typeof item === 'object') walkAst(item, visit, nextContext);
+        }
+      } else if (v.type) {
+        walkAst(v, visit, nextContext);
+      }
+    }
   }
 }
 

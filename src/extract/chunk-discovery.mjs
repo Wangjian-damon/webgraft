@@ -70,23 +70,30 @@ export function extractWebpackChunkMaps(program) {
     return parts;
   }
 
+  function isChunkHashValue(v) {
+    if (typeof v !== 'string') return false;
+    if (/^[0-9a-f]{6,16}$/i.test(v)) return true;
+    // Vite 5/6 / Rollup / Turbopack base64url mixed-case hashes (e.g. B9xK2m4p, Qp4rS7tU)
+    return /^[A-Za-z0-9_-]{7,16}$/.test(v) && /\d/.test(v) && /[A-Z]/.test(v) && /[a-z]/.test(v);
+  }
+
   function extractHexMap(objNode, allowSingle = false) {
     const o = unwrapExpr(objNode);
     if (!o || o.type !== 'ObjectExpression') return null;
     const map = new Map();
-    let hexCount = 0;
+    let hashCount = 0;
     for (const prop of o.properties || []) {
       if (prop.type !== 'Property') continue;
       const k = getPropertyKeyName(prop.key);
       const v = getStaticString(prop.value);
       if (k !== null && v !== null) {
         map.set(k, v);
-        if (/^[0-9a-f]{6,16}$/i.test(v)) hexCount += 1;
+        if (isChunkHashValue(v)) hashCount += 1;
       }
     }
     if (map.size === 0) return null;
-    if (map.size === 1) return allowSingle && hexCount === 1 ? map : null;
-    return hexCount / map.size >= 0.7 ? map : null;
+    if (map.size === 1) return allowSingle && hashCount === 1 ? map : null;
+    return hashCount / map.size >= 0.7 ? map : null;
   }
 
   function extractNameMap(objNode) {
@@ -141,16 +148,31 @@ export function extractWebpackChunkMaps(program) {
     if (!suffix || !/\.(?:async\.)?js$/i.test(suffix)) return;
 
     let prefix = '';
+    let prefixIdx = -1;
+    let directHashPrefix = false;
     for (let i = 0; i < parts.length - 1; i++) {
       const lit = getStaticString(parts[i]);
       if (lit && lit.endsWith('/')) {
         prefix = lit;
+        prefixIdx = i;
         break;
+      }
+    }
+    if (!prefix) {
+      for (let i = 0; i < parts.length - 1; i++) {
+        const lit = getStaticString(parts[i]);
+        if (lit && lit.includes('/') && /[-_.]$/.test(lit)) {
+          prefix = lit;
+          prefixIdx = i;
+          directHashPrefix = true;
+          break;
+        }
       }
     }
     const allowSingle = Boolean(prefix) || parts.some((p) => getStaticString(p) === '.');
 
     let hashMap = null;
+    let hashPartIdx = -1;
     let nameMap = null;
 
     for (let i = 0; i < parts.length - 1; i++) {
@@ -161,6 +183,7 @@ export function extractWebpackChunkMaps(program) {
         const hm = extractHexMap(objNode, allowSingle);
         if (hm) {
           hashMap = hm;
+          hashPartIdx = i;
         } else {
           const nm = extractNameMap(objNode);
           if (nm) nameMap = nm;
@@ -172,9 +195,10 @@ export function extractWebpackChunkMaps(program) {
           if (nm) nameMap = nm;
         }
       } else if (p.type === 'ConditionalExpression') {
-        const hm = extractConditionalMap(p, (v) => /^[0-9a-f]{6,16}$/i.test(v));
+        const hm = extractConditionalMap(p, isChunkHashValue);
         if (hm) {
           hashMap = hm;
+          hashPartIdx = i;
         } else {
           const nm = extractConditionalMap(p, (v) => /^[a-zA-Z0-9_.-]{1,80}$/.test(v));
           if (nm) nameMap = nm;
@@ -183,14 +207,25 @@ export function extractWebpackChunkMaps(program) {
     }
 
     if (!hashMap) return;
+    let hasNameExprBeforeHash = Boolean(nameMap);
+    if (!hasNameExprBeforeHash && prefixIdx >= 0 && hashPartIdx > prefixIdx + 1) {
+      for (let i = prefixIdx + 1; i < hashPartIdx; i++) {
+        if (getStaticString(parts[i]) === null) {
+          hasNameExprBeforeHash = true;
+          break;
+        }
+      }
+    }
     const hasDotBeforeHash = parts.some((p) => {
       const s = getStaticString(p);
       return s === '.' || (typeof s === 'string' && s.endsWith('.'));
     });
     const sep = hasDotBeforeHash ? '.' : '';
     for (const [chunkId, hash] of hashMap.entries()) {
-      const resolvedName = nameMap?.get(chunkId) || chunkId;
-      const urlPath = `${prefix}${resolvedName}${sep}${hash}${suffix}`;
+      const urlPath =
+        directHashPrefix && !hasNameExprBeforeHash
+          ? `${prefix}${hash}${suffix}`
+          : `${prefix}${nameMap?.get(chunkId) || chunkId}${sep}${hash}${suffix}`;
       if (urlPath.length < 200) discovered.add(urlPath);
     }
   }
