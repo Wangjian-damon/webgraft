@@ -67,6 +67,8 @@ const AUTH_HEADER_NAMES = new Set([
 ]);
 
 const KNOWN_HTTP_CALLEE_RE = /(?:^|_)(?:fetch|axios|http|https|request|req|api|client|service|ajax|send|callApi|doRequest|rpc)(?:$|_|\d)/i;
+const BARE_URL_HTTP_CALLEE_RE = /^(?:\$fetch|ofetch|ky|request|axios|http|https|httpRequest|apiRequest|doRequest|sendRequest|fetchJson|apiFetch|service)$/i;
+const RELATIVE_DOWNLOAD_PATH_RE = /^[a-zA-Z][a-zA-Z0-9_-]*(?:\/[a-zA-Z0-9_.:-]+)+$/;
 const PREFIX_VAR_NAME_RE = /(?:api|base|gateway|proxy|service|prefix|backend|server|host)/i;
 const ENDPOINT_VAR_NOISE_RE = /(?:list|get|query|detail|create|add|update|edit|delete|del|remove|save|submit|login|logout|search|upload|export|import|info|page)/i;
 
@@ -181,6 +183,61 @@ export function extractTsLiteralMembers(members = [], code = '') {
   return fields;
 }
 
+export function getTsTypeName(node) {
+  if (!node) return '';
+  if (node.type === 'Identifier') return node.name || '';
+  if (node.type === 'TSQualifiedName') {
+    const left = getTsTypeName(node.left);
+    const right = node.right?.name || '';
+    return left && right ? `${left}.${right}` : right || left;
+  }
+  return '';
+}
+
+export function extractTsKeyUnion(node) {
+  const keys = new Set();
+  if (!node) return keys;
+  if (node.type === 'TSParenthesizedType') return extractTsKeyUnion(node.typeAnnotation);
+  if (node.type === 'TSLiteralType' && node.literal?.type === 'Literal' && typeof node.literal.value === 'string') {
+    keys.add(node.literal.value);
+    return keys;
+  }
+  if (node.type === 'TSUnionType') {
+    for (const t of node.types || []) {
+      for (const k of extractTsKeyUnion(t)) keys.add(k);
+    }
+  }
+  return keys;
+}
+
+export function applyTsUtilityType(utilityName, typeArgs, resolveNodeFields) {
+  if (!utilityName || !Array.isArray(typeArgs) || typeArgs.length === 0) return null;
+  if (utilityName === 'Partial' || utilityName === 'Required' || utilityName === 'Readonly') {
+    const base = resolveNodeFields(typeArgs[0]);
+    if (!base) return null;
+    if (utilityName === 'Readonly') return { ...base };
+    const reqVal = utilityName === 'Required';
+    const out = {};
+    for (const [k, v] of Object.entries(base)) {
+      out[k] = { ...v, required: reqVal };
+    }
+    return out;
+  }
+  if ((utilityName === 'Pick' || utilityName === 'Omit') && typeArgs.length >= 2) {
+    const base = resolveNodeFields(typeArgs[0]);
+    if (!base) return null;
+    const keySet = extractTsKeyUnion(typeArgs[1]);
+    if (keySet.size === 0) return utilityName === 'Omit' ? { ...base } : null;
+    const out = {};
+    for (const [k, v] of Object.entries(base)) {
+      const keep = utilityName === 'Pick' ? keySet.has(k) : !keySet.has(k);
+      if (keep) out[k] = { ...v };
+    }
+    return out;
+  }
+  return null;
+}
+
 export function tsTypeToSimple(node, code = '') {
   if (!node) return { type: 'unknown' };
   switch (node.type) {
@@ -223,7 +280,11 @@ export function tsTypeToSimple(node, code = '') {
     case 'TSTypeLiteral':
       return { type: 'object', fields: extractTsLiteralMembers(node.members, code) };
     case 'TSTypeReference':
-      return { type: 'ref', refName: node.typeName?.name || '' };
+      return {
+        type: 'ref',
+        refName: getTsTypeName(node.typeName),
+        typeArgs: node.typeArguments?.params || []
+      };
     case 'TSIntersectionType':
       return { type: 'intersection', members: node.types || [] };
     default:
@@ -652,6 +713,13 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           return { value: joined || '/', leadingDynamic };
         }
       }
+      // 1-arg string helper wrapping a known function parameter (e.g. parseStrEmpty(userId), sanitizeId(invoiceId))
+      if (node.arguments?.length === 1) {
+        const arg0 = unwrapExpr(node.arguments[0]);
+        if (arg0?.type === 'Identifier' && fnParams.has(arg0.name) && arg0.name.length >= 2) {
+          return { value: `:${arg0.name}`, leadingDynamic: true };
+        }
+      }
       return null;
     }
     if (node.type === 'BinaryExpression' && node.operator === '+') {
@@ -932,7 +1000,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       const fields = extractTsLiteralMembers(node.body?.body || [], code);
       const extendsNames = [];
       for (const h of node.extends || []) {
-        const baseName = h?.expression?.type === 'Identifier' ? h.expression.name : '';
+        const baseName = h?.expression?.type === 'Identifier' ? h.expression.name : getTsTypeName(h?.expression);
         if (baseName) extendsNames.push(baseName);
       }
       tsInterfaceDefs.set(node.id.name, { fields, extendsNames });
@@ -941,6 +1009,30 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     // TypeScript Type Alias declarations (`type Foo = { ... }` / `type Bar = Base & { ... }`)
     if (node.type === 'TSTypeAliasDeclaration' && node.id?.name && node.typeAnnotation) {
       tsTypeAliasNodes.set(node.id.name, node.typeAnnotation);
+    }
+
+    // TypeScript Namespace / Module declarations (`declare namespace API { type LoginParams = ... }`)
+    if (node.type === 'TSModuleDeclaration' && node.id?.type === 'Identifier' && node.body?.type === 'TSModuleBlock') {
+      const indexNamespaceBlock = (nsPrefix, stmts) => {
+        for (const stmt of stmts || []) {
+          const inner = stmt?.type === 'ExportNamedDeclaration' ? stmt.declaration : stmt;
+          if (!inner) continue;
+          if (inner.type === 'TSInterfaceDeclaration' && inner.id?.name) {
+            const fields = extractTsLiteralMembers(inner.body?.body || [], code);
+            const extendsNames = [];
+            for (const h of inner.extends || []) {
+              const baseName = getTsTypeName(h?.expression);
+              if (baseName) extendsNames.push(baseName);
+            }
+            tsInterfaceDefs.set(`${nsPrefix}.${inner.id.name}`, { fields, extendsNames });
+          } else if (inner.type === 'TSTypeAliasDeclaration' && inner.id?.name && inner.typeAnnotation) {
+            tsTypeAliasNodes.set(`${nsPrefix}.${inner.id.name}`, inner.typeAnnotation);
+          } else if (inner.type === 'TSModuleDeclaration' && inner.id?.type === 'Identifier' && inner.body?.type === 'TSModuleBlock') {
+            indexNamespaceBlock(`${nsPrefix}.${inner.id.name}`, inner.body.body);
+          }
+        }
+      };
+      indexNamespaceBlock(node.id.name, node.body.body);
     }
 
     // Static ES import
@@ -1359,6 +1451,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       return simple.fields;
     }
     if (simple.type === 'ref' && simple.refName) {
+      if (simple.typeArgs?.length > 0) {
+        const utilFields = applyTsUtilityType(simple.refName, simple.typeArgs, (argNode) =>
+          resolveTsTypeToFields(argNode, visited)
+        );
+        if (utilFields) return utilFields;
+      }
       return resolveTsNamedFields(simple.refName, visited);
     }
     if (simple.type === 'intersection' && Array.isArray(simple.members)) {
@@ -2055,9 +2153,117 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     }
 
-    // Pattern 2: member HTTP methods — axios.get(url, cfg), this.http.post(url, body), defHttp.get({ url, params }), (0, eF.request)(url, opts)
+    // Pattern 1b: Bare identifier URL-first HTTP calls — request(url, opts?), $fetch(url, opts?), ofetch(url, opts?), ky(url, opts?), axios(url, opts?)
+    if (
+      callee?.type === 'Identifier' &&
+      callee.name !== 'fetch' &&
+      BARE_URL_HTTP_CALLEE_RE.test(callee.name) &&
+      args[0]?.type !== 'ObjectExpression'
+    ) {
+      const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams, true, fnStack);
+      if (urlEval) {
+        let methodStr = calleeWrapperPrefix?.defaultMethod || 'GET';
+        let methodExplicit = Boolean(!args[1] && !calleeWrapperPrefix?.defaultMethod);
+        let queryFields = {};
+        let bodyInfo = { fields: {}, graphql: null, schemaSources: [], contentType: '' };
+        let bareHeaderCt = '';
+        let explicitBase = calleeWrapperPrefix || null;
+        const schemaSources = new Set();
+
+        const optsObj = unwrapExpr(args[1]);
+        if (optsObj?.type === 'ObjectExpression') {
+          visitedConfigObjects.add(optsObj);
+          for (const prop of optsObj.properties || []) {
+            if (prop.type !== 'Property') continue;
+            const k = getPropertyKeyName(prop.key);
+            if (k === 'method') {
+              const parsedM = normalizeMethod(evalStringExpr(prop.value, 0, { n: 0 }, fnParams, fnStack));
+              if (parsedM) {
+                methodStr = parsedM;
+                methodExplicit = true;
+              }
+            } else if (k === 'params' || k === 'query') {
+              const qi = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
+              queryFields = qi.fields;
+              for (const s of qi.schemaSources) schemaSources.add(s);
+            } else if (k === 'data' || k === 'body' || k === 'payload') {
+              bodyInfo = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
+              for (const s of bodyInfo.schemaSources) schemaSources.add(s);
+              if (!methodExplicit) methodStr = 'POST';
+            } else if (k === 'headers') {
+              bareHeaderCt = extractContentTypeFromHeadersNode(prop.value) || bareHeaderCt;
+            } else if (BASE_URL_PROP_KEYS.has(k)) {
+              const bEval = evalStringExprDetailed(prop.value, 0, { n: 0 }, fnParams, true, fnStack);
+              if (bEval?.value) {
+                explicitBase = { prefix: bEval.value, dynamic: bEval.leadingDynamic || bEval.value.includes(':') };
+              }
+            }
+          }
+        }
+
+        if (
+          emitEndpointCandidate({
+            method: methodStr,
+            methodExplicit,
+            urlEval,
+            exprNode: args[0],
+            explicitBase,
+            extractionKind: 'direct-call',
+            symbolName: ctx.fnName || '',
+            description: jsDoc,
+            operationName: bodyInfo.graphql?.operationName || '',
+            graphqlType: bodyInfo.graphql?.graphqlType || '',
+            graphqlQuery: bodyInfo.graphql?.graphqlQuery || '',
+            queryParams: queryFields,
+            bodyParams: bodyInfo.fields,
+            contentType: bareHeaderCt || bodyInfo.contentType || '',
+            schemaSources: [...schemaSources],
+            isRawFetch: !explicitBase && /^(?:\$fetch|ofetch|ky|fetchJson|apiFetch)$/i.test(callee.name)
+          })
+        ) {
+          return;
+        }
+      }
+    }
+
+    // Pattern 2: member HTTP methods — axios.get(url, cfg), this.http.post(url, body), defHttp.get({ url, params }), (0, eF.request)(url, opts), proxy.download(url, params, filename)
     if (callee?.type === 'MemberExpression' && !callee.computed) {
       const propName = getPropertyKeyName(callee.property)?.toLowerCase();
+      if (propName === 'download' && args.length >= 1) {
+        let dlUrlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams, true, fnStack);
+        if (dlUrlEval && dlUrlEval.value) {
+          const rawVal = dlUrlEval.value.trim();
+          if (
+            !rawVal.startsWith('/') &&
+            !/^https?:\/\//i.test(rawVal) &&
+            !STATIC_ASSET_EXT_RE.test(rawVal) &&
+            RELATIVE_DOWNLOAD_PATH_RE.test(rawVal)
+          ) {
+            dlUrlEval = { ...dlUrlEval, value: `/${rawVal}` };
+          }
+          const bodyInfo = args[1]
+            ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName)
+            : { fields: {}, graphql: null, schemaSources: [], contentType: '' };
+          if (
+            emitEndpointCandidate({
+              method: 'POST',
+              methodExplicit: false,
+              urlEval: dlUrlEval,
+              exprNode: args[0],
+              explicitBase: calleeWrapperPrefix,
+              extractionKind: 'direct-call',
+              symbolName: ctx.fnName || '',
+              description: jsDoc,
+              queryParams: {},
+              bodyParams: bodyInfo.fields,
+              contentType: bodyInfo.contentType || '',
+              schemaSources: bodyInfo.schemaSources
+            })
+          ) {
+            return;
+          }
+        }
+      }
       if (propName && HTTP_METHOD_PROPS.has(propName)) {
         const forcedMethod = propName === 'request' ? null : propName.toUpperCase();
         // Vben / Axios config object style: defHttp.get({ url: Api.List, params })

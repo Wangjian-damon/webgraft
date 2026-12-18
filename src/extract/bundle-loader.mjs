@@ -13,9 +13,17 @@ const HIGH_PRIORITY_CHUNK_PATTERN =
 
 const SOURCE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue']);
 
+const TEST_OR_MOCK_PATH_RE =
+  /(?:^|\/)(?:__tests__|__mocks__|cypress|playwright)(?:\/|$)|\.(?:test|spec|stories)\.[a-z]+$/i;
+
 export function isVendorFilename(filePath) {
   const base = path.basename(filePath);
   return VENDOR_FILENAME_PATTERN.test(base);
+}
+
+export function isTestOrMockFilename(filePath) {
+  const norm = String(filePath || '').replace(/\\/g, '/');
+  return TEST_OR_MOCK_PATH_RE.test(norm);
 }
 
 function chunkPriorityScore(urlOrPath) {
@@ -56,11 +64,15 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
       }
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
+        if (evidenceTag === 'repo' && !options.includeTests && /^(?:__tests__|__mocks__|cypress|playwright)$/i.test(entry.name)) {
+          continue;
+        }
         await walk(abs);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
         if (!SOURCE_EXTS.has(ext)) continue;
         if (evidenceTag === 'bundle' && isVendorFilename(entry.name)) continue;
+        if (evidenceTag === 'repo' && !options.includeTests && isTestOrMockFilename(entry.name)) continue;
         files.push(abs);
       }
     }

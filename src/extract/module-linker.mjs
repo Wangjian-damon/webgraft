@@ -5,13 +5,29 @@ import {
   extractFromCode,
   extractTsLiteralMembers,
   tsTypeToSimple,
+  getTsTypeName,
+  applyTsUtilityType,
   parseGraphqlString,
   isValidBasePrefix
 } from './ast-extractor.mjs';
 
 const BASE_URL_PROP_KEYS = new Set(['baseURL', 'baseUrl', 'prefix', 'apiPrefix', 'gatewayPrefix', 'urlPrefix']);
 const CLIENT_FACTORY_RE = /^(create|createRequest|createHttp|createClient|HttpClient|Axios)$/i;
-const RESOLVE_EXTS = ['', '.ts', '.tsx', '.js', '.mjs', '.cjs', '.jsx', '/index.ts', '/index.tsx', '/index.js', '/index.mjs'];
+const RESOLVE_EXTS = [
+  '',
+  '.ts',
+  '.tsx',
+  '.d.ts',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.jsx',
+  '/index.ts',
+  '/index.tsx',
+  '/index.d.ts',
+  '/index.js',
+  '/index.mjs'
+];
 
 export function normalizeModuleKey(filename = '') {
   return String(filename || '')
@@ -124,6 +140,34 @@ function indexProgramExports(program, code, fileKey) {
   const reExportAll = [];
   /** @type {Array<{ source: string, specifiers: Array<{ kind: string, imported: string, local: string }> }>} */
   const imports = [];
+  /** @type {Map<string, any>} */
+  const ambientNamespaces = new Map();
+
+  const indexNamespaceBlock = (nsPrefix, stmts) => {
+    for (const stmt of stmts || []) {
+      const inner = stmt?.type === 'ExportNamedDeclaration' ? stmt.declaration : stmt;
+      if (!inner) continue;
+      if (inner.type === 'TSInterfaceDeclaration' && inner.id?.name) {
+        const fields = extractTsLiteralMembers(inner.body?.body || [], code);
+        const extendsNames = [];
+        for (const h of inner.extends || []) {
+          const baseName = getTsTypeName(h?.expression);
+          if (baseName) extendsNames.push(baseName);
+        }
+        const qName = `${nsPrefix}.${inner.id.name}`;
+        const rec = { kind: 'tsInterface', fields, extendsNames };
+        locals.set(qName, rec);
+        ambientNamespaces.set(qName, rec);
+      } else if (inner.type === 'TSTypeAliasDeclaration' && inner.id?.name && inner.typeAnnotation) {
+        const qName = `${nsPrefix}.${inner.id.name}`;
+        const rec = { kind: 'tsTypeAlias', typeNode: inner.typeAnnotation, code };
+        locals.set(qName, rec);
+        ambientNamespaces.set(qName, rec);
+      } else if (inner.type === 'TSModuleDeclaration' && inner.id?.type === 'Identifier' && inner.body?.type === 'TSModuleBlock') {
+        indexNamespaceBlock(`${nsPrefix}.${inner.id.name}`, inner.body.body);
+      }
+    }
+  };
 
   const recordDecl = (decl, isExported) => {
     if (!decl) return;
@@ -176,7 +220,7 @@ function indexProgramExports(program, code, fileKey) {
       const fields = extractTsLiteralMembers(decl.body?.body || [], code);
       const extendsNames = [];
       for (const h of decl.extends || []) {
-        const baseName = h?.expression?.type === 'Identifier' ? h.expression.name : '';
+        const baseName = getTsTypeName(h?.expression);
         if (baseName) extendsNames.push(baseName);
       }
       const rec = { kind: 'tsInterface', fields, extendsNames };
@@ -189,6 +233,11 @@ function indexProgramExports(program, code, fileKey) {
       const rec = { kind: 'tsTypeAlias', typeNode: decl.typeAnnotation, code };
       locals.set(decl.id.name, rec);
       if (isExported) exports.set(decl.id.name, rec);
+      return;
+    }
+
+    if (decl.type === 'TSModuleDeclaration' && decl.id?.type === 'Identifier' && decl.body?.type === 'TSModuleBlock') {
+      indexNamespaceBlock(decl.id.name, decl.body.body);
     }
   };
 
@@ -271,7 +320,8 @@ function indexProgramExports(program, code, fileKey) {
     defaultExport,
     reExportNamed,
     reExportAll,
-    imports
+    imports,
+    ambientNamespaces
   };
 }
 
@@ -288,8 +338,10 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
   /** @type {Map<string, any>} */
   const moduleIndex = new Map();
   const moduleKeys = new Set();
+  /** @type {Map<string, { record: any, ownerFile: string }>} */
+  const ambientTsTypes = new Map();
 
-  // Phase 1: Single-parse each file & harvest top-level exports + imports
+  // Phase 1: Single-parse each file & harvest top-level exports + imports + ambient namespaces
   for (const entry of fileEntries || []) {
     const filename = entry.filename;
     const code = entry.code || '';
@@ -312,7 +364,11 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
 
     if (program) {
       moduleKeys.add(fileKey);
-      moduleIndex.set(fileKey, indexProgramExports(program, code, fileKey));
+      const indexed = indexProgramExports(program, code, fileKey);
+      moduleIndex.set(fileKey, indexed);
+      for (const [qName, rec] of indexed.ambientNamespaces.entries()) {
+        ambientTsTypes.set(qName, { record: rec, ownerFile: fileKey });
+      }
     }
   }
 
@@ -370,6 +426,9 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
         }
       }
     }
+    if (ambientTsTypes.has(localName)) {
+      return ambientTsTypes.get(localName);
+    }
     return null;
   }
 
@@ -381,6 +440,12 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
       return simple.fields;
     }
     if (simple.type === 'ref' && simple.refName) {
+      if (simple.typeArgs?.length > 0) {
+        const utilFields = applyTsUtilityType(simple.refName, simple.typeArgs, (argNode) =>
+          resolveTsNodeFields(ownerFile, argNode, visited)
+        );
+        if (utilFields) return utilFields;
+      }
       return resolveTsSymbolFields(ownerFile, simple.refName, visited);
     }
     if (simple.type === 'intersection' && Array.isArray(simple.members)) {
@@ -450,14 +515,23 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
     return out;
   }
 
+  // Pre-resolve ambient .d.ts namespace types once for all modules in the graph
+  const resolvedAmbientFields = new Map();
+  for (const [qName, { record, ownerFile }] of ambientTsTypes.entries()) {
+    const fields = resolveTsRecordFields(ownerFile, record);
+    if (fields && Object.keys(fields).length > 0) {
+      resolvedAmbientFields.set(qName, fields);
+    }
+  }
+
   function buildExternalBindingsForFile(fileKey) {
     const mod = moduleIndex.get(fileKey);
-    if (!mod || mod.imports.length === 0) return null;
+    if (!mod || (mod.imports.length === 0 && resolvedAmbientFields.size === 0)) return null;
 
     const stringConsts = new Map();
     const objectConsts = new Map();
     const clientBaseUrls = new Map();
-    const tsResolvedFields = new Map();
+    const tsResolvedFields = new Map(resolvedAmbientFields);
     const gqlStrings = new Map();
 
     for (const imp of mod.imports) {
