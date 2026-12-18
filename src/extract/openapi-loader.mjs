@@ -36,6 +36,11 @@ function resolveSchemaObject(schema, rootSpec = null, visitedRefs = new Set()) {
   let properties = { ...(schema.properties || {}) };
   const requiredSet = new Set(Array.isArray(schema.required) ? schema.required : []);
   let unresolvedRef = false;
+  let resolvedType = Array.isArray(schema.type)
+    ? schema.type.find((t) => t && t !== 'null') || schema.type[0]
+    : schema.type;
+  let resolvedFormat = schema.format;
+  let resolvedEnum = schema.enum;
 
   if (Array.isArray(schema.allOf)) {
     for (const branch of schema.allOf) {
@@ -43,13 +48,52 @@ function resolveSchemaObject(schema, rootSpec = null, visitedRefs = new Set()) {
       if (sub.unresolvedRef) unresolvedRef = true;
       properties = { ...properties, ...sub.properties };
       for (const r of sub.required) requiredSet.add(r);
+      if (!resolvedType && sub.type && sub.type !== 'null') resolvedType = sub.type;
+      if (!resolvedFormat && sub.format) resolvedFormat = sub.format;
+      if (!resolvedEnum && sub.enum) resolvedEnum = sub.enum;
+    }
+  }
+
+  for (const unionKey of ['oneOf', 'anyOf']) {
+    if (Array.isArray(schema[unionKey]) && schema[unionKey].length > 0) {
+      const branchReqSets = [];
+      const nonNullBranches = [];
+      for (const branch of schema[unionKey]) {
+        const sub = resolveSchemaObject(branch, rootSpec, visitedRefs);
+        if (sub.unresolvedRef) unresolvedRef = true;
+        if (sub.type === 'null' && Object.keys(sub.properties || {}).length === 0) continue;
+        nonNullBranches.push(sub);
+        if (Object.keys(sub.properties || {}).length > 0) {
+          properties = { ...properties, ...sub.properties };
+          branchReqSets.push(new Set(sub.required || []));
+        }
+      }
+      // A field is required across a oneOf/anyOf union iff it is required in EVERY object branch
+      if (branchReqSets.length > 0) {
+        for (const reqField of branchReqSets[0]) {
+          if (branchReqSets.every((s) => s.has(reqField))) {
+            requiredSet.add(reqField);
+          }
+        }
+      }
+      // OpenAPI 3.1 nullable scalar idiom: anyOf: [{ type: 'number' }, { type: 'null' }]
+      if (!resolvedType && nonNullBranches.length > 0) {
+        const uniqueTypes = [...new Set(nonNullBranches.map((b) => b.type).filter((t) => t && t !== 'null'))];
+        if (uniqueTypes.length === 1) resolvedType = uniqueTypes[0];
+        if (!resolvedFormat && nonNullBranches.length === 1 && nonNullBranches[0].format) {
+          resolvedFormat = nonNullBranches[0].format;
+        }
+        if (!resolvedEnum && nonNullBranches.length === 1 && nonNullBranches[0].enum) {
+          resolvedEnum = nonNullBranches[0].enum;
+        }
+      }
     }
   }
 
   return {
-    type: schema.type,
-    format: schema.format,
-    enum: schema.enum,
+    type: resolvedType,
+    format: resolvedFormat,
+    enum: resolvedEnum,
     description: schema.description || schema.summary,
     example: schema.example,
     properties,
@@ -66,7 +110,13 @@ function schemaToParamMap(schema, requiredList = null, rootSpec = null) {
   const props = resolved.properties || {};
   for (const [k, rawV] of Object.entries(props)) {
     if (!rawV || typeof rawV !== 'object') continue;
-    const v = typeof rawV.$ref === 'string' ? resolveSchemaObject(rawV, rootSpec) : rawV;
+    const needsResolve =
+      typeof rawV.$ref === 'string' ||
+      Array.isArray(rawV.allOf) ||
+      Array.isArray(rawV.oneOf) ||
+      Array.isArray(rawV.anyOf) ||
+      Array.isArray(rawV.type);
+    const v = needsResolve ? resolveSchemaObject(rawV, rootSpec) : rawV;
     const isBinary = v.format === 'binary' || v.format === 'byte';
     out[k] = {
       type: isBinary ? 'file' : v.type || 'string',

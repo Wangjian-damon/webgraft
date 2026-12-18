@@ -124,16 +124,40 @@ export function normalizeUrlTemplate(rawUrl, baseUrl = '') {
   };
 }
 
+const MONGO_OBJECT_ID_RE = /^[0-9a-f]{24}$/i;
+const ULID_RE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
+const ENTERPRISE_PREFIX_ID_RE = /^[A-Z]{2,8}[-_]\d{2,}[A-Za-z0-9_-]*$/;
+const LEGACY_PREFIX_ID_RE = /^(ORD|CUST|USR|INV|TXN)-[A-Za-z0-9_-]+$/;
+const UUID_SEG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isDynamicIdSegment(seg) {
+  if (!seg) return false;
+  if (/^\d+$/.test(seg)) return true;
+  if (UUID_SEG_RE.test(seg)) return true;
+  if (MONGO_OBJECT_ID_RE.test(seg) && /\d/.test(seg)) return true;
+  if (ULID_RE.test(seg) && /\d/.test(seg) && /[a-z]/i.test(seg)) return true;
+  if (LEGACY_PREFIX_ID_RE.test(seg)) return true;
+  if (ENTERPRISE_PREFIX_ID_RE.test(seg)) return true;
+  return false;
+}
+
 /**
  * Canonical structural signature ignoring concrete param names (:id vs :param0)
+ * and real-world entity IDs (UUID, MongoDB ObjectId, ULID, numeric, enterprise prefixes)
  * so bundle AST, source repo, and runtime traffic merge onto the same capability.
  */
 export function canonicalEndpointKey(method, pathTemplate, operationName = '', host = '') {
-  const genericPath = String(pathTemplate || '')
-    .replace(/:[a-zA-Z_][a-zA-Z0-9_]*/g, ':*')
-    .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=\/|$)/gi, '/:*')
-    .replace(/\/(ORD|CUST|USR|INV|TXN)-[A-Za-z0-9_-]+(?=\/|$)/g, '/:*')
-    .replace(/\/\d+(?=\/|$)/g, '/:*');
+  const raw = String(pathTemplate || '');
+  const genericPath = raw
+    .split('/')
+    .map((seg) => {
+      if (!seg) return seg;
+      if (/^:[a-zA-Z_][a-zA-Z0-9_]*$/.test(seg)) return ':*';
+      if (seg.includes(':')) return seg.replace(/:[a-zA-Z_][a-zA-Z0-9_]*/g, ':*');
+      if (isDynamicIdSegment(seg)) return ':*';
+      return seg;
+    })
+    .join('/');
   const op = operationName ? `#${operationName}` : '';
   const hostPrefix = host ? `${String(host).toLowerCase()}|` : '';
   return `${hostPrefix}${String(method || 'GET').toUpperCase()} ${genericPath}${op}`;

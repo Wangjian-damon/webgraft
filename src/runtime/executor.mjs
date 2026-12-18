@@ -40,7 +40,14 @@ export async function closeDefaultPageFetchPool() {
   }
 }
 
-export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
+const HTML_CONTENT_TYPE_RE = /\b(?:text\/html|application\/xhtml\+xml)\b/i;
+const HTML_DOC_PREFIX_RE = /^\s*(?:<!doctype\s+html\b|<html\b)/i;
+const HTML_LOGIN_PASSWORD_INPUT_RE = /<input\b[^>]*\btype\s*=\s*["']?password["']?/i;
+const HTML_LOGIN_FORM_ACTION_RE = /<form\b[^>]*\baction\s*=\s*["'][^"']*(?:login|signin|sign-in|sso|oauth|cas|saml|auth)[^"']*["']/i;
+const HTML_LOGIN_TITLE_RE = /<title\b[^>]*>[^<]*(?:\blogin\b|\bsign\s*in\b|\bsso\b|single\s*sign|登录|统一认证|统一身份认证)[^<]*<\/title>/i;
+const LOGIN_REDIRECT_URL_RE = /\/(?:login|signin|sign-in|sso|cas\/login|oauth2?\/authorize|saml)\b/i;
+
+export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}, contentType = '', finalUrl = '') {
   const authCodes = new Set(envelopeCfg.authErrorCodes || [401, 40001, 10001]);
   const forbiddenCodes = new Set(envelopeCfg.forbiddenCodes || [403]);
   const successCodes = new Set(envelopeCfg.successCodes || [0, 200]);
@@ -77,6 +84,28 @@ export function detectResponseAnomaly(httpStatus, jsonBody, envelopeCfg = {}) {
     return { kind: 'CLIENT_ERROR', detail: String(jsonBody?.msg || jsonBody?.message || `HTTP ${httpStatus}`) };
   }
   if (httpStatus >= 500) return { kind: 'SERVER_ERROR', detail: `HTTP ${httpStatus}` };
+
+  // Inspect HTTP-200 HTML SSO / login redirect pages (enterprise gateways that 302->200 to an IdP login page)
+  if (typeof jsonBody === 'string') {
+    const isHtml = HTML_CONTENT_TYPE_RE.test(String(contentType || '')) || HTML_DOC_PREFIX_RE.test(jsonBody);
+    if (isHtml) {
+      const sample = jsonBody.slice(0, 16384);
+      const redirectedToLogin = Boolean(finalUrl && LOGIN_REDIRECT_URL_RE.test(String(finalUrl)));
+      if (
+        HTML_LOGIN_PASSWORD_INPUT_RE.test(sample) ||
+        HTML_LOGIN_FORM_ACTION_RE.test(sample) ||
+        HTML_LOGIN_TITLE_RE.test(sample) ||
+        redirectedToLogin
+      ) {
+        return {
+          kind: 'AUTH_EXPIRED',
+          detail: redirectedToLogin
+            ? `HTTP ${httpStatus} HTML login/SSO redirect (${finalUrl})`
+            : `HTTP ${httpStatus} HTML login/SSO page returned instead of API response`
+        };
+      }
+    }
+  }
 
   // Inspect enterprise HTTP-200 JSON error envelopes
   if (jsonBody && typeof jsonBody === 'object' && !jsonBody.binary) {
@@ -919,7 +948,7 @@ export async function executeCapability({
     } catch {
       // keep raw text
     }
-    return { status: res.status, contentType: respCt, data };
+    return { status: res.status, contentType: respCt, finalUrl: res.redirected ? res.url : '', data };
   }
 
   // Permission Boundary Pre-Check (MCP mode: never pop an approval dialog for an action outside the user's role!)
@@ -987,13 +1016,13 @@ export async function executeCapability({
     try {
       const preSpec = await buildRequestSpec(ir, companion.detailCap, companion.readArgs);
       let preAttempt = await sendOnce(preSpec, activeSession);
-      let preAnom = detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope);
+      let preAnom = detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope, preAttempt.contentType, preAttempt.finalUrl);
       if (preAnom?.kind === 'AUTH_EXPIRED' && autoHeal && typeof onRefreshAuth === 'function') {
         const refreshed = await onRefreshAuth(ir.target.baseUrl);
         if (refreshed) {
           activeSession = refreshed;
           preAttempt = await sendOnce(preSpec, activeSession);
-          preAnom = detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope);
+          preAnom = detectResponseAnomaly(preAttempt.status, preAttempt.data, ir.envelope, preAttempt.contentType, preAttempt.finalUrl);
         }
       }
       if (!preAnom) {
@@ -1258,7 +1287,7 @@ export async function executeCapability({
 
   const execStartedAt = performance.now();
   let attempt = await sendOnce(reqSpec, activeSession);
-  let anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope);
+  let anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope, attempt.contentType, attempt.finalUrl);
   let healReport = null;
 
   // 1. Auto-heal on CSRF or Auth expiration
@@ -1272,7 +1301,7 @@ export async function executeCapability({
         if (probeJson?.csrfToken) {
           activeSession.csrfToken = probeJson.csrfToken;
           attempt = await sendOnce(reqSpec, activeSession);
-          anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope);
+          anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope, attempt.contentType, attempt.finalUrl);
           if (!anomaly) {
             healReport = { type: 'CSRF_REFRESHED', detail: 'Refreshed rotating CSRF token automatically' };
           }
@@ -1284,7 +1313,7 @@ export async function executeCapability({
       if (newSession) {
         activeSession = newSession;
         attempt = await sendOnce(reqSpec, activeSession);
-        anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope);
+        anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope, attempt.contentType, attempt.finalUrl);
         if (!anomaly) {
           healReport = { type: 'SESSION_REAUTHENTICATED', detail: 'Re-captured expired session automatically' };
         }
@@ -1306,7 +1335,7 @@ export async function executeCapability({
       if (typeof onPersistIr === 'function') await onPersistIr(ir);
       const retrySpec = await buildRequestSpec(ir, cap, healed.remappedArgs, { allowedReadDirs, allowedWriteDirs });
       attempt = await sendOnce(retrySpec, activeSession);
-      anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope);
+      anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope, attempt.contentType, attempt.finalUrl);
       healReport = {
         type: 'BUNDLE_DIFF_SELF_HEAL',
         healLatencyMs: healed.latencyMs,
@@ -1325,7 +1354,7 @@ export async function executeCapability({
   ) {
     try {
       const fbAttempt = await sendOnce(reqSpec, activeSession, { forcePageFetch: true });
-      const fbAnomaly = detectResponseAnomaly(fbAttempt.status, fbAttempt.data, ir.envelope);
+      const fbAnomaly = detectResponseAnomaly(fbAttempt.status, fbAttempt.data, ir.envelope, fbAttempt.contentType, fbAttempt.finalUrl);
       if (!fbAnomaly) {
         attempt = fbAttempt;
         anomaly = null;
@@ -1366,7 +1395,7 @@ export async function executeCapability({
     try {
       const rbSpec = await buildRequestSpec(ir, companion.detailCap, companion.readArgs);
       const rbAttempt = await sendOnce(rbSpec, activeSession);
-      const rbAnomaly = detectResponseAnomaly(rbAttempt.status, rbAttempt.data, ir.envelope);
+      const rbAnomaly = detectResponseAnomaly(rbAttempt.status, rbAttempt.data, ir.envelope, rbAttempt.contentType, rbAttempt.finalUrl);
       const afterSnapshot = rbAttempt.data?.item || rbAttempt.data?.data || rbAttempt.data;
       postWriteVerification = {
         verified: !rbAnomaly,
