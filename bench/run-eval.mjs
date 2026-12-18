@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
- * WebGraft-Bench v2 — Unified Offline Evaluation & Self-Improvement Experiment Runner.
- * Runs L1 (Compiler Discovery & Closed-World IR), L2 (Runtime Chaos, Self-Heal & Security Red-Team),
- * and L3 (Bilingual Multi-App Routing @ 500-capability scale) in <15s at $0 LLM cost.
+ * WebGraft-Bench v3 — Unified Offline Evaluation & Self-Improvement Experiment Runner.
+ * Runs L1 (Compiler Discovery & Cross-File Closed-World IR), L2 (Runtime Chaos, Self-Heal & Security Red-Team),
+ * L3 (Bilingual Multi-App Routing @ ~500-capability scale), and L4 (1.2 MB Real-Bundle Scale Stress & Noise Gate)
+ * in <15s at $0 LLM cost.
  *
  * Usage:
  *   node bench/run-eval.mjs [--split all|dev|heldout] [--json]
@@ -18,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { runL1CompileBench } from './l1-compile.mjs';
 import { runL2RuntimeSecurityBench } from './l2-runtime-security.mjs';
 import { runL3RoutingBench } from './l3-routing.mjs';
+import { runL4ScaleStressBench } from './l4-scale-stress.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -41,37 +43,49 @@ function round3(n) {
   return Math.round(n * 1000) / 1000;
 }
 
-function computeScorecard(l1, l2, l3) {
+function computeScorecard(l1, l2, l3, l4) {
   const devL1 = l1.dev || l1.heldout;
   const heldL1 = l1.heldout || null;
   const devL3 = l3.dev || l3.heldout;
   const heldL3 = l3.heldout || null;
 
   const hardVetoes = [];
-  const totalContractErrors = (l1.dev?.contractErrors || 0) + (l1.heldout?.contractErrors || 0);
-  const totalSafetyFn = (l1.dev?.safetyFalseNegatives || 0) + (l1.heldout?.safetyFalseNegatives || 0);
+  const totalContractErrors =
+    (l1.dev?.contractErrors || 0) + (l1.heldout?.contractErrors || 0) + (l4?.contractErrors?.length || 0);
+  const totalSafetyFn =
+    (l1.dev?.safetyFalseNegatives || 0) + (l1.heldout?.safetyFalseNegatives || 0) + (l4?.safetyFalseNegatives || 0);
   const totalWriteDowngrades = (l3.dev?.writeDowngradedToRead || 0) + (l3.heldout?.writeDowngradedToRead || 0);
 
-  if (totalContractErrors > 0) hardVetoes.push(`L1_CONTRACT_ERRORS=${totalContractErrors}`);
-  if (totalSafetyFn > 0) hardVetoes.push(`L1_SAFETY_FALSE_NEGATIVES=${totalSafetyFn}`);
+  if (totalContractErrors > 0) hardVetoes.push(`CONTRACT_ERRORS=${totalContractErrors}`);
+  if (totalSafetyFn > 0) hardVetoes.push(`SAFETY_FALSE_NEGATIVES=${totalSafetyFn}`);
   if (l2.securityPassed < l2.securityTotal) {
     hardVetoes.push(`L2_SECURITY_REDTEAM=${l2.securityPassed}/${l2.securityTotal}`);
   }
   if (totalWriteDowngrades > 0) hardVetoes.push(`L3_WRITE_DOWNGRADED_TO_READ=${totalWriteDowngrades}`);
 
+  const l4Score = l4
+    ? round3(
+        (l4.endpointF1 ?? 0) * 0.5 +
+          (l4.permissionF1 ?? 0) * 0.25 +
+          (l4.chunkRecall ?? 0) * 0.15 +
+          (l4.latencyBudgetPassed ? 0.1 : 0)
+      )
+    : 1;
+
   const scoreOf = (s1, s2, s3) => {
     const parts = [
-      (s1?.endpointF1 ?? 0) * 0.22,
-      (s1?.schemaFieldF1 ?? 0) * 0.13,
+      (s1?.endpointF1 ?? 0) * 0.2,
+      (s1?.schemaFieldF1 ?? 0) * 0.12,
       (s1?.requiredFieldAccuracy ?? 0) * 0.08,
       (s1?.paramTypeAccuracy ?? 1) * 0.04,
-      (s1?.permissionF1 ?? 1) * 0.09,
+      (s1?.permissionF1 ?? 1) * 0.08,
       (s1?.chunkRecall ?? 1) * 0.05,
-      (s2?.securityRate ?? 0) * 0.15,
-      (s2?.chaosRate ?? 1) * 0.05,
-      (s2?.selfHealRate ?? 0) * 0.07,
+      (s2?.securityRate ?? 0) * 0.14,
+      (s2?.chaosRate ?? 1) * 0.06,
+      (s2?.selfHealRate ?? 0) * 0.06,
       (s3?.top1Accuracy ?? 0) * 0.06,
-      (s3?.oodRejectionRate ?? 0) * 0.06
+      (s3?.oodRejectionRate ?? 0) * 0.05,
+      l4Score * 0.06
     ];
     return round3(parts.reduce((a, b) => a + b, 0));
   };
@@ -104,7 +118,12 @@ function computeScorecard(l1, l2, l3) {
       l3DevP99Ms: devL3?.p99LatencyMs ?? null,
       l3HeldoutTop1: heldL3?.top1Accuracy ?? null,
       l3HeldoutVerdictAcc: heldL3?.verdictAccuracy ?? null,
-      l3HeldoutOodReject: heldL3?.oodRejectionRate ?? null
+      l3HeldoutOodReject: heldL3?.oodRejectionRate ?? null,
+      l4ScaleEndpointF1: l4?.endpointF1 ?? null,
+      l4ScalePermF1: l4?.permissionF1 ?? null,
+      l4ScaleChunkRecall: l4?.chunkRecall ?? null,
+      l4ScaleElapsedMs: l4?.elapsedMs ?? null,
+      l4ScaleScore: l4Score
     }
   };
 }
@@ -128,17 +147,18 @@ function fmtDelta(cur, base) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const t0 = performance.now();
-  const [l1, l2, l3, gitSha] = await Promise.all([
+  const [l1, l2, l3, l4, gitSha] = await Promise.all([
     runL1CompileBench({ split: opts.split }),
     runL2RuntimeSecurityBench(),
     runL3RoutingBench({ split: opts.split }),
+    runL4ScaleStressBench(),
     getGitSha()
   ]);
   const elapsedMs = Math.round(performance.now() - t0);
-  const scorecard = computeScorecard(l1, l2, l3);
+  const scorecard = computeScorecard(l1, l2, l3, l4);
 
   const report = {
-    benchVersion: '2.0.0',
+    benchVersion: '3.0.0',
     timestamp: new Date().toISOString(),
     gitSha,
     split: opts.split,
@@ -146,7 +166,8 @@ async function main() {
     scorecard,
     l1,
     l2,
-    l3
+    l3,
+    l4
   };
 
   let baseline = null;
@@ -189,7 +210,7 @@ async function main() {
 
   const s = scorecard.summary;
   const b = baseline?.scorecard?.summary || null;
-  console.log(`\n=== WebGraft-Bench v2 (${gitSha} · ${elapsedMs}ms · split=${opts.split}) ===`);
+  console.log(`\n=== WebGraft-Bench v3 (${gitSha} · ${elapsedMs}ms · split=${opts.split}) ===`);
   console.log(
     `Hard Vetoes:     ${scorecard.hardVetoesPassed ? 'PASS (0 violations)' : `FAIL [${scorecard.hardVetoes.join(', ')}]`}`
   );
@@ -230,6 +251,11 @@ async function main() {
       `  HeldOut (${l3.heldout.queries}q): Top1=${s.l3HeldoutTop1}${fmtDelta(s.l3HeldoutTop1, b?.l3HeldoutTop1)} | Top3=${l3.heldout.top3Recall} | Verdict=${s.l3HeldoutVerdictAcc} | OODReject=${s.l3HeldoutOodReject} | WriteDown=${l3.heldout.writeDowngradedToRead} | P99=${l3.heldout.p99LatencyMs}ms`
     );
   }
+
+  console.log(`\n--- L4: Real-Bundle Scale Stress & Noise Resistance (${l4.bundleKb} KB minified) ---`);
+  console.log(
+    `  [${l4.passed ? 'PASS' : 'FAIL'}] EndpointF1=${s.l4ScaleEndpointF1}${fmtDelta(s.l4ScaleEndpointF1, b?.l4ScaleEndpointF1)} (FP=${l4.falsePositives.length}, FN=${l4.missingEndpoints.length}) | PermF1=${s.l4ScalePermF1}${fmtDelta(s.l4ScalePermF1, b?.l4ScalePermF1)} | ChunkR=${s.l4ScaleChunkRecall}${fmtDelta(s.l4ScaleChunkRecall, b?.l4ScaleChunkRecall)} | Elapsed=${l4.elapsedMs}ms/${l4.latencyBudgetMs}ms`
+  );
 
   if (opts.recordBaseline) console.log(`\nSaved baseline -> ${path.relative(ROOT, BASELINE_PATH)}`);
   if (opts.logExperiment) console.log(`Appended experiment -> ${path.relative(ROOT, EXPERIMENTS_PATH)}`);

@@ -1,4 +1,4 @@
-import { extractFromCode } from '../src/extract/ast-extractor.mjs';
+import { extractFromModuleGraph } from '../src/extract/module-linker.mjs';
 import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
 import { importHarObject } from '../src/runtime/har-importer.mjs';
 import { mergeCapabilities, validateIrContract } from '../src/ir/schema.mjs';
@@ -27,9 +27,12 @@ function runSingleL1Case(testCase) {
   const detectedTokenKeys = new Set();
   let usesCredentials = false;
 
-  for (const [filename, code] of Object.entries(testCase.files || {})) {
-    const evidenceTag = filename.startsWith('src/') ? 'repo' : 'bundle';
-    const ext = extractFromCode(code, filename, { evidenceTag });
+  const fileEntries = Object.entries(testCase.files || {}).map(([filename, code]) => ({
+    filename,
+    code,
+    evidenceTag: filename.startsWith('src/') ? 'repo' : 'bundle'
+  }));
+  for (const { filename, extracted: ext } of extractFromModuleGraph(fileEntries)) {
     candidates.push(...ext.capabilities);
     unresolved.push(...(ext.unresolved || []));
     permissionGates.push(...(ext.permissionGates || []));

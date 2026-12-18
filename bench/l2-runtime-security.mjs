@@ -479,6 +479,61 @@ export async function runL2RuntimeSecurityBench() {
       })
     );
 
+    // CHAOS-04: Live multi-chunk Vite 5/6 ESM app with cross-chunk axios/constants import + base64url lazy chunk
+    checks.push(
+      await runCheck('CHAOS-04', 'runtime_chaos', async () => {
+        const srv = await startJsonServer((req, res) => {
+          if (req.url === '/') {
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<script type="module" src="/assets/index-Ab3dE5fG.js"></script>');
+            return;
+          }
+          if (req.url === '/assets/index-Ab3dE5fG.js') {
+            res.writeHead(200, { 'content-type': 'application/javascript' });
+            res.end(`
+              import { c as e, P as t } from "./shared-Xy9zK2mN.js";
+              const lazy = { 1: "Qp4rS7tU" };
+              export const loadChunk = (k) => "assets/orders-" + lazy[k] + ".js";
+              export const listItems = () => e.get(t.LIST);
+            `);
+            return;
+          }
+          if (req.url === '/assets/shared-Xy9zK2mN.js') {
+            res.writeHead(200, { 'content-type': 'application/javascript' });
+            res.end(`
+              import axios from "axios";
+              export const c = axios.create({ baseURL: "/erp-api" });
+              export const P = { LIST: "/orders/list" };
+            `);
+            return;
+          }
+          if (req.url === '/assets/orders-Qp4rS7tU.js') {
+            res.writeHead(200, { 'content-type': 'application/javascript' });
+            res.end(`
+              import { c as api } from "./shared-Xy9zK2mN.js";
+              export const approveOrder = (id) => api.post("/orders/" + encodeURIComponent(id) + "/approve");
+            `);
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        try {
+          const res = await analyzeLiveUrl(srv.baseUrl, { allowCrossOrigin: false });
+          const ir = mergeCapabilities(res.capabilities, { baseUrl: res.baseUrl, apiBaseUrls: res.baseUrls });
+          const paths = new Set(ir.capabilities.map((c) => `${c.method} ${c.pathTemplate}`));
+          const hasList = paths.has('GET /erp-api/orders/list');
+          const hasApprove = [...paths].some((p) => /^POST \/erp-api\/orders\/:[^/]+\/approve$/.test(p));
+          return {
+            passed: hasList && hasApprove && res.chunkCount >= 3,
+            detail: `chunks=${res.chunkCount}, paths=${JSON.stringify([...paths])}`
+          };
+        } finally {
+          await srv.close();
+        }
+      })
+    );
+
     // HEAL-01: Standard READ v1->v2 path + single param rename heals cleanly
     checks.push(
       await runCheck('HEAL-01', 'self_heal', async () => {

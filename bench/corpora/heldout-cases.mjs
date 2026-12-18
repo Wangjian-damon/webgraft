@@ -1,5 +1,5 @@
 /**
- * WebGraft-Bench v2 L1 Held-Out Lockbox Corpus (4 unseen enterprise stacks).
+ * WebGraft-Bench v3 L1 Held-Out Lockbox Corpus (5 unseen enterprise stacks).
  * Rules: NEVER add stack-specific one-off regexes for these cases;
  * evaluate them ONLY to check generalization and detect overfitting.
  */
@@ -343,6 +343,103 @@ export const muteAlert = (req: MuteAlertReq) =>
       expectedUnresolved: [],
       forbiddenNoisePaths: [],
       expectedPermissionGates: ['obs:runbook:execute']
+    }
+  },
+
+  {
+    id: 'heldout-crossfile-vite-gql-warehouse',
+    stack: 'Multi-File TS Repo + Vite ESM Cross-Chunk + GraphQL Fragments + Array.join/new URL',
+    baseUrl: 'https://wms.logistics.test',
+    files: {
+      'src/http/clients.ts': `import axios from 'axios';
+export const wmsClient = axios.create({ baseURL: '/wms-api' });
+export const carrierClient = axios.create({ baseURL: '/carrier-api' });`,
+      'src/domain/base.ts': `export interface WarehouseScope {
+  warehouseCode: string;
+}`,
+      'src/domain/paths.ts': `export const WMS_VER = '/v1';
+export const SHIPMENT_ENDPOINTS = {
+  DISPATCH: '/shipments/dispatch',
+  TRACK: '/shipments/track'
+};`,
+      'src/domain/index.ts': `export * from './base';
+export { SHIPMENT_ENDPOINTS as SHIP_API, WMS_VER } from './paths';`,
+      'src/features/types.ts': `import type { WarehouseScope } from '../domain';
+export type DispatchShipmentReq = WarehouseScope & {
+  shipmentId: string;
+  weightKg: number;
+  notes?: string | null;
+};`,
+      'src/features/shipments.ts': `import { wmsClient, carrierClient } from '@/http/clients';
+import { SHIP_API, WMS_VER } from '../domain';
+import type { DispatchShipmentReq } from './types';
+
+export const dispatchShipment = (req: DispatchShipmentReq) =>
+  wmsClient.post(WMS_VER + SHIP_API.DISPATCH, req);
+export const trackShipment = (trackingNo: string) =>
+  carrierClient.get(SHIP_API.TRACK, { params: { trackingNo } });`,
+      'dist/assets/frag-Km4pL9vW.js': `export const F = "fragment DockFields on Dock { id bay status }";`,
+      'dist/assets/dock-Fr8mN2xQ.js': `import { F as frag } from "./frag-Km4pL9vW.js";
+const Q_DOCK = \`\${frag}
+  query GetDockSchedule($dockId: ID!, $date: String!) {
+    dockSchedule(dockId: $dockId, date: $date) { ...DockFields }
+  }\`;
+export const loadDock = (dockId, date) => fetch("/graphql", { method: "POST", body: JSON.stringify({ query: Q_DOCK, variables: { dockId, date } }) });
+export const releaseDock = (dockId) => fetch(["/wms-api", "v1", "docks", dockId, "release"].join("/"), { method: "POST" });
+export const getDockManifest = (dockId) => fetch(new URL("/wms-api/v1/docks/" + encodeURIComponent(dockId) + "/manifest", window.location.origin));
+const dockChunks = { 1: "Fr8mN2xQ", 2: "Km4pL9vW" };
+export const loadDockChunk = (k) => "assets/dock-ui-" + dockChunks[k] + ".js";`
+    },
+    expectedChunkHashes: ['Fr8mN2xQ', 'Km4pL9vW'],
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'POST',
+          path: '/wms-api/v1/shipments/dispatch',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            warehouseCode: { required: true, type: 'string' },
+            shipmentId: { required: true, type: 'string' },
+            weightKg: { required: true, type: 'number' },
+            notes: { required: false, type: 'string' }
+          }
+        },
+        {
+          method: 'GET',
+          path: '/carrier-api/shipments/track',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedQueryParams: {
+            trackingNo: { required: true, type: 'string' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/graphql',
+          operationName: 'GetDockSchedule',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedBodyParams: {
+            dockId: { required: true },
+            date: { required: true }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/wms-api/v1/docks/:dockId/release',
+          safety: 'WRITE',
+          safetyConflict: false
+        },
+        {
+          method: 'GET',
+          path: '/wms-api/v1/docks/:dockId/manifest',
+          safety: 'READ',
+          safetyConflict: false
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: []
     }
   }
 ];

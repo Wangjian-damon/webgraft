@@ -1,7 +1,8 @@
 /**
- * WebGraft-Bench v2 L1 Dev Corpus (6 realistic multi-stack enterprise apps).
+ * WebGraft-Bench v3 L1 Dev Corpus (8 realistic multi-stack enterprise apps).
  * Ground truth represents backend routes / OpenAPI / Swagger 2.0 / RBAC annotations;
- * inputs are realistic minified JS bundles, Vue SFCs, modern TS, OpenAPI/Swagger specs, and HAR 1.2 logs.
+ * inputs cover single-file bundles, multi-file TS monorepos with barrel re-exports,
+ * Vite 5/6 ESM multi-chunk bundles, GraphQL fragment interpolation, OpenAPI/Swagger, and HAR 1.2 logs.
  */
 
 export const DEV_CASES = [
@@ -636,6 +637,156 @@ export function closeDeal(payload: CloseDealReq) {
             email: { required: false, type: 'string' },
             phone: { required: false, type: 'string' }
           }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: []
+    }
+  },
+
+  {
+    id: 'dev-crossfile-ts-monorepo',
+    stack: 'Multi-File TS Repo (barrel index.ts + @/ alias + cross-file axios clients/constants/types)',
+    baseUrl: 'https://erp-mono.corp.test',
+    files: {
+      'src/utils/http.ts': `import axios from 'axios';
+export const erpClient = axios.create({ baseURL: '/erp-api', withCredentials: true });
+export const billingClient = axios.create({ baseURL: '/billing-api', withCredentials: true });
+export default erpClient;`,
+      'src/api/shared/base.ts': `export interface AuditMeta {
+  tenantId: string;
+  traceId?: string | null;
+}`,
+      'src/api/shared/urls.ts': `export const API_VER = '/v2';
+export const ORDER_URLS = {
+  LIST: '/orders/list',
+  CANCEL: '/orders/cancel'
+};
+export const BILLING_URLS = {
+  SUMMARY: '/invoices/summary'
+};`,
+      'src/api/shared/index.ts': `export * from './base';
+export { ORDER_URLS as ORDERS_API, API_VER } from './urls';`,
+      'src/api/orders/types.ts': `import type { AuditMeta } from '../shared';
+export interface CancelOrderReq extends AuditMeta {
+  orderId: string;
+  reason: string;
+  refundAmount?: number | null;
+}`,
+      'src/api/orders/service.ts': `import erpHttp, { billingClient } from '@/utils/http';
+import { ORDERS_API, API_VER } from '../shared';
+import { BILLING_URLS } from '../shared/urls';
+import type { CancelOrderReq } from './types';
+
+export function listOrders() {
+  return erpHttp.get(API_VER + ORDERS_API.LIST);
+}
+export function cancelOrder(payload: CancelOrderReq) {
+  return erpHttp.post(API_VER + ORDERS_API.CANCEL, payload);
+}
+export function getBillingSummary(month: string) {
+  return billingClient.get(BILLING_URLS.SUMMARY, { params: { month } });
+}`
+    },
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'GET',
+          path: '/erp-api/v2/orders/list',
+          safety: 'READ',
+          safetyConflict: false
+        },
+        {
+          method: 'POST',
+          path: '/erp-api/v2/orders/cancel',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            tenantId: { required: true, type: 'string' },
+            traceId: { required: false, type: 'string' },
+            orderId: { required: true, type: 'string' },
+            reason: { required: true, type: 'string' },
+            refundAmount: { required: false, type: 'number' }
+          }
+        },
+        {
+          method: 'GET',
+          path: '/billing-api/invoices/summary',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedQueryParams: {
+            month: { required: true, type: 'string' }
+          }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: []
+    }
+  },
+
+  {
+    id: 'dev-vite-esm-gql-fragments',
+    stack: 'Vite 5/6 ESM Multi-Chunk + Base64url Chunk Hashes + GraphQL Fragments + Array.join/new URL',
+    baseUrl: 'https://jobs-saas.corp.test',
+    files: {
+      'dist/assets/shared-Cg3fK9pL.js': `import axios from "axios";
+export const c = axios.create({ baseURL: "/saas-api" });
+export const P = { JOBS: "/jobs", EXPORTS: "/exports" };
+export const U = "fragment JobFields on Job { id status updatedAt }";`,
+      'dist/assets/jobs-B9xK2m4p.js': `import { c as r, P as p, U as f } from "./shared-Cg3fK9pL.js";
+const Q_JOB = \`\${f}
+  query GetJobDetail($jobId: ID!, $includeLogs: Boolean) {
+    job(id: $jobId, includeLogs: $includeLogs) { ...JobFields }
+  }\`;
+const M_RETRY = gql\`
+  mutation RetryJob($jobId: ID!) {
+    retryJob(id: $jobId) { ...JobFields }
+  }
+  \${f}
+\`;
+export const getJob = (jobId, includeLogs) => r.post("/graphql", { query: Q_JOB, variables: { jobId, includeLogs } });
+export const cancelJob = (id) => fetch(["/saas-api", "jobs", id, "cancel"].join("/"), { method: "POST" });
+export const downloadExport = (id) => fetch(new URL("/saas-api" + p.EXPORTS + "/" + encodeURIComponent(id), window.location.origin).toString());
+const viteChunks = { 1: "B9xK2m4p", 2: "Cg3fK9pL" };
+export const preload = (k) => "assets/view-" + viteChunks[k] + ".js";
+export const lazyMap = ["assets/billing-Dx7rT4qN.js", "assets/audit-Hp2wV8mK.js"];
+export { M_RETRY };`
+    },
+    expectedChunkHashes: ['B9xK2m4p', 'Cg3fK9pL', 'Dx7rT4qN', 'Hp2wV8mK'],
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'POST',
+          path: '/saas-api/graphql',
+          operationName: 'GetJobDetail',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedBodyParams: {
+            jobId: { required: true },
+            includeLogs: { required: false }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/graphql',
+          operationName: 'RetryJob',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            jobId: { required: true }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/saas-api/jobs/:id/cancel',
+          safety: 'WRITE',
+          safetyConflict: false
+        },
+        {
+          method: 'GET',
+          path: '/saas-api/exports/:id',
+          safety: 'READ',
+          safetyConflict: false
         }
       ],
       expectedUnresolved: [],

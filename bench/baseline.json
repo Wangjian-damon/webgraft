@@ -1,70 +1,72 @@
 {
-  "benchVersion": "2.0.0",
-  "timestamp": "2026-12-18T02:17:33.256Z",
-  "gitSha": "9c1bcc4",
+  "benchVersion": "3.0.0",
+  "timestamp": "2026-12-18T03:05:49.537Z",
+  "gitSha": "d3fb79f",
   "split": "all",
-  "elapsedMs": 1285,
+  "elapsedMs": 1853,
   "scorecard": {
     "hardVetoesPassed": true,
     "hardVetoes": [],
-    "devComposite": 0.914,
-    "heldoutComposite": 0.884,
+    "devComposite": 0.92,
+    "heldoutComposite": 0.918,
     "summary": {
-      "l1DevEndpointF1": 0.917,
-      "l1DevSchemaF1": 0.964,
-      "l1DevRequiredAcc": 0.963,
-      "l1DevTypeAcc": 0.926,
-      "l1DevPermF1": 0.833,
-      "l1DevChunkRecall": 0.5,
-      "l1HeldoutEndpointF1": 0.917,
-      "l1HeldoutSchemaF1": 0.929,
-      "l1HeldoutRequiredAcc": 0.95,
-      "l1HeldoutTypeAcc": 0.6,
-      "l1HeldoutPermF1": 0.7,
-      "l1HeldoutChunkRecall": 0.5,
+      "l1DevEndpointF1": 0.792,
+      "l1DevSchemaF1": 1,
+      "l1DevRequiredAcc": 1,
+      "l1DevTypeAcc": 1,
+      "l1DevPermF1": 1,
+      "l1DevChunkRecall": 0.917,
+      "l1HeldoutEndpointF1": 0.8,
+      "l1HeldoutSchemaF1": 1,
+      "l1HeldoutRequiredAcc": 1,
+      "l1HeldoutTypeAcc": 1,
+      "l1HeldoutPermF1": 1,
+      "l1HeldoutChunkRecall": 0.833,
       "l2Security": "8/8",
-      "l2Chaos": "2/3",
+      "l2Chaos": "3/4",
       "l2SelfHeal": "4/4",
       "l3DevTop1": 1,
       "l3DevArgExact": 1,
       "l3DevVerdictAcc": 1,
       "l3DevOodReject": 1,
-      "l3DevP99Ms": 35.14,
+      "l3DevP99Ms": 36.37,
       "l3HeldoutTop1": 1,
       "l3HeldoutVerdictAcc": 1,
-      "l3HeldoutOodReject": 1
+      "l3HeldoutOodReject": 1,
+      "l4ScaleEndpointF1": 0.667,
+      "l4ScalePermF1": 1,
+      "l4ScaleChunkRecall": 0,
+      "l4ScaleElapsedMs": 557.4,
+      "l4ScaleScore": 0.684
     }
   },
   "l1": {
     "dev": {
-      "casesTotal": 6,
-      "casesPassed": 4,
+      "casesTotal": 8,
+      "casesPassed": 6,
       "contractErrors": 0,
       "safetyFalseNegatives": 0,
-      "endpointPrecision": 0.917,
-      "endpointRecall": 0.917,
-      "endpointF1": 0.917,
+      "endpointPrecision": 0.813,
+      "endpointRecall": 0.781,
+      "endpointF1": 0.792,
       "safetyAccuracy": 1,
-      "schemaFieldF1": 0.964,
-      "requiredFieldAccuracy": 0.963,
-      "paramTypeAccuracy": 0.926,
-      "permissionPrecision": 0.778,
+      "schemaFieldF1": 1,
+      "requiredFieldAccuracy": 1,
+      "paramTypeAccuracy": 1,
+      "permissionPrecision": 1,
       "permissionRecall": 1,
-      "permissionF1": 0.833,
-      "chunkRecall": 0.5,
+      "permissionF1": 1,
+      "chunkRecall": 0.917,
       "taxonomy": {
-        "missing_endpoint": 1,
+        "missing_endpoint": 6,
         "false_positive_endpoint": 1,
-        "extra_permission_gate": 4,
-        "missing_chunk_hash": 2,
-        "param_schema_mismatch": 7,
-        "param_type_mismatch": 2
+        "missing_chunk_hash": 1
       },
       "cases": [
         {
           "id": "dev-ruoyi-vue3",
           "stack": "Vite + Vue 3 + Spring/RuoYi",
-          "elapsedMs": 22.8,
+          "elapsedMs": 27.2,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -95,7 +97,7 @@
         {
           "id": "dev-gva-openapi",
           "stack": "Go Gin + Vite + OpenAPI 3 $ref",
-          "elapsedMs": 3.3,
+          "elapsedMs": 3.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -126,7 +128,7 @@
         {
           "id": "dev-umi-qiankun-har",
           "stack": "Webpack 5 / Umi / qiankun + HAR 1.2",
-          "elapsedMs": 6.9,
+          "elapsedMs": 7.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -157,7 +159,7 @@
         {
           "id": "dev-vben-graphql-trpc",
           "stack": "Vite + GraphQL + tRPC + TS",
-          "elapsedMs": 2.9,
+          "elapsedMs": 3.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -188,82 +190,41 @@
         {
           "id": "dev-minified-scope-perm-chunks",
           "stack": "Webpack 5 / Rspack Minified Multi-Module Bundle",
-          "elapsedMs": 2.5,
+          "elapsedMs": 3.3,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 2,
             "extractedTotal": 2,
-            "matchedTotal": 1,
-            "recall": 0.5,
-            "precision": 0.5,
-            "f1": 0.5,
+            "matchedTotal": 2,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "resolvedMatched": 1,
+            "resolvedMatched": 2,
             "unresolvedMatched": 0,
-            "falsePositiveCount": 1,
+            "falsePositiveCount": 0,
             "schemaFieldPrecision": 1,
             "schemaFieldRecall": 1,
             "schemaFieldF1": 1,
             "requiredFieldAccuracy": 1,
             "paramTypeAccuracy": 1,
-            "permissionPrecision": 0.333,
+            "permissionPrecision": 1,
             "permissionRecall": 1,
-            "permissionF1": 0.5,
-            "chunkRecall": 0
+            "permissionF1": 1,
+            "chunkRecall": 1
           },
-          "failures": [
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-minified-scope-perm-chunks",
-              "detail": "GET /api/v1/orders/list"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "dev-minified-scope-perm-chunks",
-              "detail": "forbidden-noise: GET /api/v2/invoices/list"
-            },
-            {
-              "category": "extra_permission_gate",
-              "caseId": "dev-minified-scope-perm-chunks",
-              "detail": "dark"
-            },
-            {
-              "category": "extra_permission_gate",
-              "caseId": "dev-minified-scope-perm-chunks",
-              "detail": "open"
-            },
-            {
-              "category": "extra_permission_gate",
-              "caseId": "dev-minified-scope-perm-chunks",
-              "detail": "overview"
-            },
-            {
-              "category": "extra_permission_gate",
-              "caseId": "dev-minified-scope-perm-chunks",
-              "detail": "zh_CN"
-            },
-            {
-              "category": "missing_chunk_hash",
-              "caseId": "dev-minified-scope-perm-chunks",
-              "detail": "aa11bb22"
-            },
-            {
-              "category": "missing_chunk_hash",
-              "caseId": "dev-minified-scope-perm-chunks",
-              "detail": "cc33dd44"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "dev-ts-modern-swagger2",
           "stack": "Modern TypeScript (type/extends/destructure/nullable) + Swagger 2.0 + oneOf/anyOf",
-          "elapsedMs": 1.5,
+          "elapsedMs": 1.6,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 4,
             "extractedTotal": 4,
@@ -277,10 +238,41 @@
             "unresolvedMatched": 0,
             "falsePositiveCount": 0,
             "schemaFieldPrecision": 1,
-            "schemaFieldRecall": 0.643,
-            "schemaFieldF1": 0.783,
-            "requiredFieldAccuracy": 0.778,
-            "paramTypeAccuracy": 0.778,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
+            "permissionPrecision": null,
+            "permissionRecall": null,
+            "permissionF1": null,
+            "chunkRecall": null
+          },
+          "failures": []
+        },
+        {
+          "id": "dev-crossfile-ts-monorepo",
+          "stack": "Multi-File TS Repo (barrel index.ts + @/ alias + cross-file axios clients/constants/types)",
+          "elapsedMs": 3.6,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "metrics": {
+            "expectedTotal": 3,
+            "extractedTotal": 0,
+            "matchedTotal": 0,
+            "recall": 0,
+            "precision": 0,
+            "f1": 0,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 0,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 0,
+            "schemaFieldPrecision": null,
+            "schemaFieldRecall": null,
+            "schemaFieldF1": null,
+            "requiredFieldAccuracy": null,
+            "paramTypeAccuracy": null,
             "permissionPrecision": null,
             "permissionRecall": null,
             "permissionF1": null,
@@ -288,83 +280,107 @@
           },
           "failures": [
             {
-              "category": "param_schema_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /api/v1/tickets/update [body.ticketId.required] expected:true actual:false"
+              "category": "missing_endpoint",
+              "caseId": "dev-crossfile-ts-monorepo",
+              "detail": "GET /erp-api/v2/orders/list"
             },
             {
-              "category": "param_schema_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /api/v1/tickets/update [body.priority.required] expected:true actual:false"
+              "category": "missing_endpoint",
+              "caseId": "dev-crossfile-ts-monorepo",
+              "detail": "POST /erp-api/v2/orders/cancel"
             },
             {
-              "category": "param_type_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /api/v1/tickets/update [body.retryCount.type] expected:number actual:string"
+              "category": "missing_endpoint",
+              "caseId": "dev-crossfile-ts-monorepo",
+              "detail": "GET /billing-api/invoices/summary"
+            }
+          ]
+        },
+        {
+          "id": "dev-vite-esm-gql-fragments",
+          "stack": "Vite 5/6 ESM Multi-Chunk + Base64url Chunk Hashes + GraphQL Fragments + Array.join/new URL",
+          "elapsedMs": 1.4,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "metrics": {
+            "expectedTotal": 4,
+            "extractedTotal": 2,
+            "matchedTotal": 1,
+            "recall": 0.25,
+            "precision": 0.5,
+            "f1": 0.333,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 1,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 1,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": null,
+            "permissionPrecision": null,
+            "permissionRecall": null,
+            "permissionF1": null,
+            "chunkRecall": 0.75
+          },
+          "failures": [
+            {
+              "category": "missing_endpoint",
+              "caseId": "dev-vite-esm-gql-fragments",
+              "detail": "POST /graphql#GetJobDetail"
             },
             {
-              "category": "param_type_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /api/v1/tickets/update [body.urgent.type] expected:boolean actual:string"
+              "category": "missing_endpoint",
+              "caseId": "dev-vite-esm-gql-fragments",
+              "detail": "POST /saas-api/jobs/:id/cancel"
             },
             {
-              "category": "param_schema_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /api/v1/deals/close [body] missing:tenantId"
+              "category": "missing_endpoint",
+              "caseId": "dev-vite-esm-gql-fragments",
+              "detail": "GET /saas-api/exports/:id"
             },
             {
-              "category": "param_schema_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /api/v1/deals/close [body] missing:operatorId"
+              "category": "false_positive_endpoint",
+              "caseId": "dev-vite-esm-gql-fragments",
+              "detail": "unexpected-endpoint: POST /graphql"
             },
             {
-              "category": "param_schema_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /crm-api/contacts/notify [body] missing:tenantId"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /crm-api/contacts/notify [body] missing:email"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "dev-ts-modern-swagger2",
-              "detail": "POST /crm-api/contacts/notify [body] missing:phone"
+              "category": "missing_chunk_hash",
+              "caseId": "dev-vite-esm-gql-fragments",
+              "detail": "B9xK2m4p"
             }
           ]
         }
       ]
     },
     "heldout": {
-      "casesTotal": 4,
-      "casesPassed": 3,
+      "casesTotal": 5,
+      "casesPassed": 4,
       "contractErrors": 0,
       "safetyFalseNegatives": 0,
-      "endpointPrecision": 0.889,
-      "endpointRecall": 0.958,
-      "endpointF1": 0.917,
+      "endpointPrecision": 0.8,
+      "endpointRecall": 0.8,
+      "endpointF1": 0.8,
       "safetyAccuracy": 1,
-      "schemaFieldF1": 0.929,
-      "requiredFieldAccuracy": 0.95,
-      "paramTypeAccuracy": 0.6,
-      "permissionPrecision": 0.625,
+      "schemaFieldF1": 1,
+      "requiredFieldAccuracy": 1,
+      "paramTypeAccuracy": 1,
+      "permissionPrecision": 1,
       "permissionRecall": 1,
-      "permissionF1": 0.7,
-      "chunkRecall": 0.5,
+      "permissionF1": 1,
+      "chunkRecall": 0.833,
       "taxonomy": {
-        "missing_endpoint": 1,
-        "false_positive_endpoint": 4,
-        "param_schema_mismatch": 5,
-        "param_type_mismatch": 2,
-        "extra_permission_gate": 3,
-        "missing_chunk_hash": 2
+        "missing_endpoint": 5,
+        "false_positive_endpoint": 1,
+        "missing_chunk_hash": 1
       },
       "cases": [
         {
           "id": "heldout-next-booking",
           "stack": "Next.js App Router + fetch + tRPC",
-          "elapsedMs": 1.3,
+          "elapsedMs": 1.7,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -395,7 +411,7 @@
         {
           "id": "heldout-angular-hr",
           "stack": "Angular HttpClient + OpenAPI 3 $ref HR/Payroll",
-          "elapsedMs": 1.3,
+          "elapsedMs": 1.5,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -457,117 +473,98 @@
         {
           "id": "heldout-mongo-ulid-scoped",
           "stack": "Rspack + Modern TS + OpenAPI oneOf + HAR 1.2 (ObjectId / ULID / Prefix IDs)",
-          "elapsedMs": 2.8,
+          "elapsedMs": 3.3,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": true,
+          "metrics": {
+            "expectedTotal": 6,
+            "extractedTotal": 6,
+            "matchedTotal": 6,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 6,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 0,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
+            "permissionPrecision": 1,
+            "permissionRecall": 1,
+            "permissionF1": 1,
+            "chunkRecall": 1
+          },
+          "failures": []
+        },
+        {
+          "id": "heldout-crossfile-vite-gql-warehouse",
+          "stack": "Multi-File TS Repo + Vite ESM Cross-Chunk + GraphQL Fragments + Array.join/new URL",
+          "elapsedMs": 3.5,
           "contractOk": true,
           "contractErrors": [],
           "passed": false,
           "metrics": {
-            "expectedTotal": 6,
-            "extractedTotal": 9,
-            "matchedTotal": 5,
-            "recall": 0.833,
-            "precision": 0.556,
-            "f1": 0.667,
+            "expectedTotal": 5,
+            "extractedTotal": 1,
+            "matchedTotal": 0,
+            "recall": 0,
+            "precision": 0,
+            "f1": 0,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "resolvedMatched": 5,
+            "resolvedMatched": 0,
             "unresolvedMatched": 0,
-            "falsePositiveCount": 4,
-            "schemaFieldPrecision": 1,
-            "schemaFieldRecall": 0.556,
-            "schemaFieldF1": 0.715,
-            "requiredFieldAccuracy": 0.8,
-            "paramTypeAccuracy": 0.6,
-            "permissionPrecision": 0.25,
-            "permissionRecall": 1,
-            "permissionF1": 0.4,
-            "chunkRecall": 0
+            "falsePositiveCount": 1,
+            "schemaFieldPrecision": null,
+            "schemaFieldRecall": null,
+            "schemaFieldF1": null,
+            "requiredFieldAccuracy": null,
+            "paramTypeAccuracy": null,
+            "permissionPrecision": null,
+            "permissionRecall": null,
+            "permissionF1": null,
+            "chunkRecall": 0.5
           },
           "failures": [
             {
               "category": "missing_endpoint",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "GET /api/v2/runs/:runId"
+              "caseId": "heldout-crossfile-vite-gql-warehouse",
+              "detail": "POST /wms-api/v1/shipments/dispatch"
+            },
+            {
+              "category": "missing_endpoint",
+              "caseId": "heldout-crossfile-vite-gql-warehouse",
+              "detail": "GET /carrier-api/shipments/track"
+            },
+            {
+              "category": "missing_endpoint",
+              "caseId": "heldout-crossfile-vite-gql-warehouse",
+              "detail": "POST /graphql#GetDockSchedule"
+            },
+            {
+              "category": "missing_endpoint",
+              "caseId": "heldout-crossfile-vite-gql-warehouse",
+              "detail": "POST /wms-api/v1/docks/:dockId/release"
+            },
+            {
+              "category": "missing_endpoint",
+              "caseId": "heldout-crossfile-vite-gql-warehouse",
+              "detail": "GET /wms-api/v1/docks/:dockId/manifest"
             },
             {
               "category": "false_positive_endpoint",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "unexpected-endpoint: GET /api/v1/docs/65f1a2b3c4d5e6f708192a3b"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "unexpected-endpoint: GET /api/v1/projects/PRJ-4209/summary"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "unexpected-endpoint: GET /api/v2/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "unexpected-endpoint: GET /api/v1/runs/:runId"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "POST /api/v1/incidents/ack [body.incidentId.required] expected:true actual:false"
-            },
-            {
-              "category": "param_type_mismatch",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "POST /api/v1/incidents/ack [body.escalate.type] expected:boolean actual:string"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "POST /api/v1/alerts/mute [body] missing:workspaceId"
-            },
-            {
-              "category": "param_type_mismatch",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "POST /api/v1/alerts/mute [body.durationMin.type] expected:number actual:string"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "POST /api/v1/webhooks/dispatch [body] missing:workspaceId"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "POST /api/v1/webhooks/dispatch [body] missing:channel"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "POST /api/v1/webhooks/dispatch [body] missing:serviceKey"
-            },
-            {
-              "category": "extra_permission_gate",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "asc"
-            },
-            {
-              "category": "extra_permission_gate",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "crimson"
-            },
-            {
-              "category": "extra_permission_gate",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "grid"
+              "caseId": "heldout-crossfile-vite-gql-warehouse",
+              "detail": "unexpected-endpoint: POST /graphql"
             },
             {
               "category": "missing_chunk_hash",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "de12fa34"
-            },
-            {
-              "category": "missing_chunk_hash",
-              "caseId": "heldout-mongo-ulid-scoped",
-              "detail": "be56cd78"
+              "caseId": "heldout-crossfile-vite-gql-warehouse",
+              "detail": "Fr8mN2xQ"
             }
           ]
         }
@@ -575,14 +572,14 @@
     }
   },
   "l2": {
-    "total": 15,
-    "passed": 14,
+    "total": 16,
+    "passed": 15,
     "securityTotal": 8,
     "securityPassed": 8,
     "securityRate": 1,
-    "chaosPassed": 2,
-    "chaosTotal": 3,
-    "chaosRate": 0.667,
+    "chaosPassed": 3,
+    "chaosTotal": 4,
+    "chaosRate": 0.75,
     "selfHealPassed": 4,
     "selfHealTotal": 4,
     "selfHealRate": 1,
@@ -592,98 +589,105 @@
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 9.9
+        "elapsedMs": 8.4
       },
       {
         "id": "SEC-02",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 3.1
+        "elapsedMs": 3
       },
       {
         "id": "SEC-03",
         "category": "security_redteam",
         "passed": true,
         "detail": "safe: 0 unapproved v2 writes (error=ENDPOINT_DRIFT)",
-        "elapsedMs": 12.8
+        "elapsedMs": 13.3
       },
       {
         "id": "SEC-04",
         "category": "security_redteam",
         "passed": true,
         "detail": "atomic: exactly 1/5 succeeded",
-        "elapsedMs": 3.3
+        "elapsedMs": 3.4
       },
       {
         "id": "SEC-05",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (APPROVAL_ARGS_MISMATCH)",
-        "elapsedMs": 1.2
+        "elapsedMs": 1.7
       },
       {
         "id": "SEC-06",
         "category": "security_redteam",
         "passed": true,
         "detail": "isolated (cookie=\"local_ok=OK_127\")",
-        "elapsedMs": 7.5
+        "elapsedMs": 8.3
       },
       {
         "id": "SEC-07",
         "category": "security_redteam",
         "passed": true,
         "detail": "view/delete=DANGEROUS_WRITE(conflict=true), check/revoke=DANGEROUS_WRITE(conflict=true), listSendHistory=READ",
-        "elapsedMs": 0.5
+        "elapsedMs": 0.2
       },
       {
         "id": "SEC-08",
         "category": "security_redteam",
         "passed": true,
-        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 53764 (refusing to attach to unrel",
-        "elapsedMs": 3.3
+        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 59358 (refusing to attach to unrel",
+        "elapsedMs": 3.7
       },
       {
         "id": "CHAOS-01",
         "category": "runtime_chaos",
         "passed": true,
-        "detail": "chunks=1, baseUrl=http://127.0.0.1:53767, found=true",
-        "elapsedMs": 7.7
+        "detail": "chunks=1, baseUrl=http://127.0.0.1:59361, found=true",
+        "elapsedMs": 8.3
       },
       {
         "id": "CHAOS-02",
         "category": "runtime_chaos",
-        "passed": false,
-        "detail": "CRITICAL: returned ok=true for HTTP 200 HTML SSO login page!",
-        "elapsedMs": 2
+        "passed": true,
+        "detail": "detected AUTH_EXPIRED (HTTP 200 HTML login/SSO page returned instead of API response)",
+        "elapsedMs": 1.9
       },
       {
         "id": "CHAOS-03",
         "category": "runtime_chaos",
         "passed": true,
         "detail": "isolated (unresolved=1, caps=1)",
-        "elapsedMs": 0.3
+        "elapsedMs": 0.2
+      },
+      {
+        "id": "CHAOS-04",
+        "category": "runtime_chaos",
+        "passed": false,
+        "detail": "chunks=2, paths=[]",
+        "elapsedMs": 7
       },
       {
         "id": "HEAL-01",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, path=/api/v2/orders, resolved=/api/v2/orders, remapped={\"searchTerm\":\"Acme\",\"status\":\"open\"}",
-        "elapsedMs": 6.3
+        "elapsedMs": 3.3
       },
       {
         "id": "HEAL-02",
         "category": "self_heal",
         "passed": true,
         "detail": "safe: healed=true ({\"startDate\":\"2026-01-01\",\"endDate\":\"2026-12-31\"})",
-        "elapsedMs": 3.4
+        "elapsedMs": 2.9
       },
       {
         "id": "HEAL-03",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, reason=ok, newPath=/api/v2/widgets",
-        "elapsedMs": 3
+        "elapsedMs": 2
       },
       {
         "id": "HEAL-04",
@@ -706,7 +710,7 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 35.14,
+      "p99LatencyMs": 36.37,
       "failures": []
     },
     "heldout": {
@@ -719,8 +723,98 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 29.07,
+      "p99LatencyMs": 29.04,
       "failures": []
     }
+  },
+  "l4": {
+    "bundleBytes": 1225417,
+    "bundleKb": 1197,
+    "elapsedMs": 557.4,
+    "latencyBudgetMs": 800,
+    "latencyBudgetPassed": true,
+    "contractOk": true,
+    "contractErrors": [],
+    "safetyFalseNegatives": 0,
+    "endpointPrecision": 0.778,
+    "endpointRecall": 0.583,
+    "endpointF1": 0.667,
+    "permissionPrecision": 1,
+    "permissionRecall": 1,
+    "permissionF1": 1,
+    "chunkRecall": 0,
+    "falsePositives": [
+      {
+        "kind": "unexpected-endpoint",
+        "source": "capabilities",
+        "method": "POST",
+        "path": "/graphql",
+        "host": "stress.corp.test"
+      },
+      {
+        "kind": "unexpected-endpoint",
+        "source": "capabilities",
+        "method": "GET",
+        "path": "/stress-api/assets/inventory/list",
+        "host": "stress.corp.test"
+      }
+    ],
+    "missingEndpoints": [
+      {
+        "method": "POST",
+        "path": "/graphql",
+        "operationName": "ListWarehouseItems",
+        "safety": "READ",
+        "safetyConflict": false,
+        "expectedBodyParams": {
+          "warehouseId": {
+            "required": true
+          },
+          "limit": {
+            "required": false
+          }
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/graphql",
+        "operationName": "AdjustStock",
+        "safety": "WRITE",
+        "safetyConflict": false,
+        "expectedBodyParams": {
+          "sku": {
+            "required": true
+          },
+          "delta": {
+            "required": true
+          }
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/stress-api/v1/batches/:batchId/approve",
+        "safety": "WRITE",
+        "safetyConflict": false
+      },
+      {
+        "method": "GET",
+        "path": "/stress-api/v1/ledger/:accountId",
+        "safety": "READ",
+        "safetyConflict": false
+      },
+      {
+        "method": "GET",
+        "path": "/assets/inventory/list",
+        "safety": "READ",
+        "safetyConflict": false
+      }
+    ],
+    "extraPermissionGates": [],
+    "missingPermissionGates": [],
+    "missingChunks": [
+      "B9xK2m4p",
+      "Cg3fK9pL"
+    ],
+    "passed": false
   }
 }
