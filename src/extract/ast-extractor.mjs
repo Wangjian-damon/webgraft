@@ -128,7 +128,7 @@ function extractVueScripts(source) {
   return scripts;
 }
 
-function parseGraphqlString(str) {
+export function parseGraphqlString(str) {
   if (!str || typeof str !== 'string') return null;
   const m = str.match(/\b(query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\(([^)]*)\))?/);
   if (!m) return null;
@@ -162,7 +162,7 @@ function extractLeadingJsDoc(source, nodeStart) {
     .trim();
 }
 
-function extractTsLiteralMembers(members = [], code = '') {
+export function extractTsLiteralMembers(members = [], code = '') {
   const fields = {};
   for (const member of members || []) {
     if (member.type === 'TSPropertySignature') {
@@ -181,7 +181,7 @@ function extractTsLiteralMembers(members = [], code = '') {
   return fields;
 }
 
-function tsTypeToSimple(node, code = '') {
+export function tsTypeToSimple(node, code = '') {
   if (!node) return { type: 'unknown' };
   switch (node.type) {
     case 'TSParenthesizedType':
@@ -248,7 +248,7 @@ function emptyExtractionResult() {
   };
 }
 
-function isValidBasePrefix(str) {
+export function isValidBasePrefix(str) {
   if (!str || typeof str !== 'string') return false;
   const s = str.trim();
   if (s.length < 2 || s.length > 160) return false;
@@ -287,6 +287,47 @@ function mergeFieldMaps(base = {}, incoming = {}) {
 }
 
 /**
+ * Fast lightweight extraction of lazy chunk URLs / static & dynamic ES imports from an already-parsed AST.
+ * Used by multi-chunk BFS loaders so each chunk is parsed once before cross-chunk module linking.
+ */
+export function extractChunkImportsFromProgram(program) {
+  if (!program) return [];
+  const imports = new Set(extractWebpackChunkMaps(program));
+  walkAst(program, (node) => {
+    if (node.type === 'ImportDeclaration' && node.source?.type === 'Literal' && typeof node.source.value === 'string') {
+      if (/\.(js|mjs|cjs)(\?.*)?$/i.test(node.source.value)) {
+        imports.add(node.source.value);
+      }
+    } else if (node.type === 'ImportExpression' && node.source?.type === 'Literal' && typeof node.source.value === 'string') {
+      if (/\.(js|mjs|cjs)(\?.*)?$/i.test(node.source.value)) {
+        imports.add(node.source.value);
+      }
+    } else if (node.type === 'ArrayExpression') {
+      for (const el of node.elements || []) {
+        if (
+          el?.type === 'Literal' &&
+          typeof el.value === 'string' &&
+          /^(?:\.?\/)?(?:assets|js|jse|chunks|static\/js)\/[^"']+\.(js|mjs)$/i.test(el.value)
+        ) {
+          imports.add(el.value);
+        }
+      }
+    } else if (node.type === 'Literal' && typeof node.value === 'string') {
+      const s = node.value;
+      if (
+        s.length > 8 &&
+        s.length < 180 &&
+        (/^(?:\.?\/)?(?:[a-zA-Z0-9_/-]+\.)?[0-9a-f]{6,12}\.async\.js$/i.test(s) ||
+          /^(?:\.?\/)?(?:static\/js|js|chunks|assets)\/(?:async\/)?[a-zA-Z0-9_.-]+\.[0-9a-f]{6,16}\.js$/i.test(s))
+      ) {
+        imports.add(s);
+      }
+    }
+  });
+  return [...imports];
+}
+
+/**
  * Analyze a single JS/TS/JSX/TSX/Vue source or minified bundle string using oxc-parser.
  * Returns discovered API capability candidates, unresolved dynamic-prefix candidates,
  * lazy chunk imports, routes, baseURL/prefix hints, and non-secret static auth hints.
@@ -302,7 +343,10 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     const gateSource = options.gateSource || (evidenceTag === 'repo' ? 'repo' : 'static');
     merged.permissionGates.push(...extractVueTemplatePermissionGates(code, filename, gateSource));
     for (let i = 0; i < scripts.length; i++) {
-      const sub = extractFromCode(scripts[i].code, `${filename}.script${i}${scripts[i].ext}`, options);
+      const sub = extractFromCode(scripts[i].code, `${filename}.script${i}${scripts[i].ext}`, {
+        ...options,
+        parsedProgram: undefined
+      });
       merged.capabilities.push(...sub.capabilities);
       merged.unresolved.push(...sub.unresolved);
       merged.permissionGates.push(...(sub.permissionGates || []));
@@ -319,14 +363,15 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     return merged;
   }
 
-  let parsed;
-  try {
-    parsed = parseSync(filename, code, { sourceType: 'unambiguous' });
-  } catch {
-    return emptyExtractionResult();
+  let program = options.parsedProgram || null;
+  if (!program) {
+    try {
+      const parsed = parseSync(filename, code, { sourceType: 'unambiguous' });
+      program = parsed.program;
+    } catch {
+      return emptyExtractionResult();
+    }
   }
-
-  const program = parsed.program;
   if (!program) return emptyExtractionResult();
 
   // Pass 1: Build lightweight intra-file constant / enum / TS interface / client / auth tables
@@ -337,6 +382,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   const scopeDynamicStringConsts = new Map(); // fnNode | 'program' -> Map<name, { value, leadingDynamic }>
   const objectConsts = new Map(); // name -> Map<prop, string>
   const scopeObjectConsts = new Map(); // fnNode | 'program' -> Map<name, Map<prop, string>>
+  const importedObjectNames = new Set();
   const tsInterfaceDefs = new Map(); // InterfaceName -> { fields, extendsNames: string[] }
   const tsTypeAliasNodes = new Map(); // TypeName -> TS type AST node
   const tsResolvedFieldsCache = new Map(); // TypeName -> fieldMap | null
@@ -353,6 +399,41 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   const detectedTokenKeys = new Set();
   let usesCredentials = false;
   const usedStringConsts = new Set();
+
+  // Seed cross-file imported bindings when supplied by module-linker
+  const extBindings = options.externalBindings || null;
+  if (extBindings) {
+    if (extBindings.stringConsts) {
+      if (!scopeStringConsts.has('program')) scopeStringConsts.set('program', new Map());
+      for (const [k, v] of extBindings.stringConsts.entries()) {
+        scopeStringConsts.get('program').set(k, v);
+        stringConsts.set(k, v);
+      }
+    }
+    if (extBindings.objectConsts) {
+      if (!scopeObjectConsts.has('program')) scopeObjectConsts.set('program', new Map());
+      for (const [k, propMap] of extBindings.objectConsts.entries()) {
+        scopeObjectConsts.get('program').set(k, propMap);
+        objectConsts.set(k, propMap);
+        importedObjectNames.add(k);
+      }
+    }
+    if (extBindings.clientBaseUrls) {
+      for (const [k, v] of extBindings.clientBaseUrls.entries()) {
+        clientBaseUrls.set(k, { ...v });
+      }
+    }
+    if (extBindings.tsResolvedFields) {
+      for (const [k, fields] of extBindings.tsResolvedFields.entries()) {
+        tsResolvedFieldsCache.set(k, fields);
+      }
+    }
+    if (extBindings.gqlStrings) {
+      for (const [k, gqlInfo] of extBindings.gqlStrings.entries()) {
+        gqlStrings.set(k, gqlInfo);
+      }
+    }
+  }
   const usedObjectConstKeys = new Set();
   const fnCallSiteArgFields = new Map(); // fnName -> Array<fieldMap>
 
@@ -470,8 +551,17 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       return { value: `:${name}`, leadingDynamic: true };
     }
     if (node.type === 'MemberExpression' && !node.computed) {
-      const objName = node.object?.type === 'Identifier' ? node.object.name : null;
       const propName = getPropertyKeyName(node.property);
+      const innerObj = unwrapExpr(node.object);
+      // new URL('/api/v1/orders', origin).href / .pathname
+      if (
+        innerObj?.type === 'NewExpression' &&
+        (propName === 'href' || propName === 'pathname')
+      ) {
+        const urlInner = evalStringExprDetailed(innerObj, depth + 1, paramCounter, fnParams, trackUsage, fnStack);
+        if (urlInner) return urlInner;
+      }
+      const objName = node.object?.type === 'Identifier' ? node.object.name : null;
       if (objName && propName) {
         let shadowedObj = false;
         for (let i = fnStack.length - 1; i >= 0; i--) {
@@ -498,6 +588,26 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       if (propName && propName.length > 1) return { value: `:${propName}`, leadingDynamic: true };
       return { value: `:param${paramCounter.n++}`, leadingDynamic: true };
     }
+    if (node.type === 'NewExpression') {
+      const ctor = unwrapCallee(node.callee);
+      const isUrlCtor =
+        (ctor?.type === 'Identifier' && ctor.name === 'URL') ||
+        (ctor?.type === 'MemberExpression' && !ctor.computed && getPropertyKeyName(ctor.property) === 'URL');
+      if (isUrlCtor && node.arguments?.length > 0) {
+        const pathArg = evalStringExprDetailed(node.arguments[0], depth + 1, paramCounter, fnParams, trackUsage, fnStack);
+        if (!pathArg || !pathArg.value) return null;
+        if (node.arguments.length >= 2 && !/^https?:\/\//i.test(pathArg.value)) {
+          const baseArg = evalStringExprDetailed(node.arguments[1], depth + 1, paramCounter, fnParams, trackUsage, fnStack);
+          if (baseArg && !baseArg.leadingDynamic && /^https?:\/\//i.test(baseArg.value)) {
+            const cleanOrigin = baseArg.value.replace(/\/+$/, '');
+            const cleanPath = pathArg.value.startsWith('/') ? pathArg.value : `/${pathArg.value}`;
+            return { value: `${cleanOrigin}${cleanPath}`, leadingDynamic: false };
+          }
+        }
+        return pathArg;
+      }
+      return null;
+    }
     if (node.type === 'CallExpression') {
       const c = unwrapCallee(node.callee);
       const cName = c?.type === 'Identifier' ? c.name : '';
@@ -508,6 +618,39 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         const inner = evalStringExprDetailed(node.arguments[0], depth + 1, paramCounter, fnParams, trackUsage, fnStack);
         if (inner) return inner;
         return { value: `:param${paramCounter.n++}`, leadingDynamic: true };
+      }
+      // new URL(...).toString() or expr.toString()
+      if (c?.type === 'MemberExpression' && !c.computed && getPropertyKeyName(c.property) === 'toString') {
+        const targetObj = unwrapExpr(c.object);
+        if (targetObj?.type === 'NewExpression') {
+          return evalStringExprDetailed(targetObj, depth + 1, paramCounter, fnParams, trackUsage, fnStack);
+        }
+      }
+      // [API_BASE, "jobs", id, "cancel"].join("/")
+      if (c?.type === 'MemberExpression' && !c.computed && getPropertyKeyName(c.property) === 'join') {
+        const arrNode = unwrapExpr(c.object);
+        const sep = node.arguments?.length > 0 ? getStaticString(node.arguments[0]) : ',';
+        if (arrNode?.type === 'ArrayExpression' && (sep === '/' || sep === '') && (arrNode.elements?.length || 0) >= 2) {
+          const segs = [];
+          let leadingDynamic = false;
+          for (let i = 0; i < arrNode.elements.length; i++) {
+            const ev = evalStringExprDetailed(arrNode.elements[i], depth + 1, paramCounter, fnParams, trackUsage, fnStack);
+            if (!ev) return null;
+            if (i === 0 && ev.leadingDynamic) leadingDynamic = true;
+            segs.push(ev.value);
+          }
+          if (sep === '') {
+            return { value: segs.join(''), leadingDynamic };
+          }
+          const joined = segs
+            .map((s, idx) => {
+              if (idx === 0) return s.replace(/\/+$/, '');
+              return s.replace(/^\/+/, '').replace(/\/+$/, '');
+            })
+            .filter((s, idx) => idx === 0 || s.length > 0)
+            .join('/');
+          return { value: joined || '/', leadingDynamic };
+        }
       }
       return null;
     }
@@ -881,10 +1024,22 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     }
   });
 
-  // Pass 1b: Resolve composed string constants (e.g. const API = BASE + '/v1' or const PREFIX = `/${proxy}/api/v1`)
+  // Pass 1b: Resolve composed string constants (e.g. const API = BASE + '/v1', const PREFIX = `/${proxy}/api/v1`, or GraphQL queries with `${FRAG}`)
   for (const { name, init, scopeKey, fnStack } of composedVarNodes) {
     const res = evalStringExprDetailed(init, 0, { n: 0 }, new Set(), false, fnStack || []);
-    if (!res || !res.value || res.value.length > 180) continue;
+    if (!res || !res.value) continue;
+    if (res.value.length <= 16384) {
+      const gql = parseGraphqlString(res.value);
+      if (gql) {
+        gqlStrings.set(name, gql);
+      }
+    }
+    if (res.value.length > 180) {
+      if (res.value.length <= 4096 && /\bfragment\s+[A-Za-z_][A-Za-z0-9_]*\s+on\b/.test(res.value)) {
+        recordScopedStringConst(scopeKey || 'program', name, res.value);
+      }
+      continue;
+    }
     if (!res.leadingDynamic && !res.value.includes(':')) {
       recordScopedStringConst(scopeKey || 'program', name, res.value);
       if (isValidBasePrefix(res.value) && PREFIX_VAR_NAME_RE.test(name) && !ENDPOINT_VAR_NOISE_RE.test(name)) {
@@ -1528,6 +1683,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         if (k === 'query') {
           if (prop.value?.type === 'Literal' && typeof prop.value.value === 'string') {
             gqlParsed = parseGraphqlString(prop.value.value);
+          } else if (prop.value?.type === 'TemplateLiteral') {
+            const rawTpl = (prop.value.quasis || []).map((q) => q.value?.cooked ?? q.value?.raw ?? '').join(' ');
+            gqlParsed = parseGraphqlString(rawTpl);
           } else if (prop.value?.type === 'Identifier' && gqlStrings.has(prop.value.name)) {
             gqlParsed = gqlStrings.get(prop.value.name);
           }
@@ -1537,12 +1695,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         }
       }
       if (opName || gqlParsed) {
-        const varFields = {
-          ...(gqlParsed?.variables || {}),
-          ...(variablesNode?.type === 'ObjectExpression'
+        const callSiteVars =
+          variablesNode?.type === 'ObjectExpression'
             ? extractObjectFields(variablesNode, bindings?.localObjects, fnSchemas)
-            : {})
-        };
+            : {};
+        // Authoritative GraphQL variable declarations ($id: ID!) must NOT be overwritten by untyped JS object spreads
+        const varFields = mergeFieldMaps(callSiteVars, gqlParsed?.variables || {});
         const sources = new Set();
         if (gqlParsed) sources.add('graphql');
         if (variablesNode?.type === 'ObjectExpression') {
@@ -1604,7 +1762,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     bodyParams = {},
     schemaSources = [],
     headers = {},
-    contentType = ''
+    contentType = '',
+    isRawFetch = false
   }) {
     if (!urlEval || !urlEval.value) return false;
     const rawUrl = urlEval.value.trim();
@@ -1682,6 +1841,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         effectiveBase = explicitBase.prefix;
       }
     } else if (
+      !isRawFetch &&
       defaultSingleBaseUrl &&
       !/^https?:\/\//i.test(rawUrl) &&
       !rawUrl.startsWith(defaultSingleBaseUrl) &&
@@ -1886,7 +2046,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             queryParams: {},
             bodyParams: bodyInfo.fields,
             contentType: fetchCt,
-            schemaSources: bodyInfo.schemaSources
+            schemaSources: bodyInfo.schemaSources,
+            isRawFetch: true
           })
         ) {
           return;
@@ -2153,6 +2314,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   const seenResolvedUrls = new Set(capabilities.map((c) => c.url));
   const STRICT_VERSIONED_API_RE = /^\/(?:api\/v\d+|gateway|rest|rpc|trpc)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.:/-]+$/i;
   for (const [objName, propMap] of objectConsts.entries()) {
+    if (importedObjectNames.has(objName)) continue;
     const namedApiMap = /(?:api|url|endpoint|service|path)/i.test(objName);
     for (const [propKey, val] of propMap.entries()) {
       if (usedObjectConstKeys.has(`${objName}.${propKey}`)) continue;

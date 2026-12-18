@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { extractFromCode } from './ast-extractor.mjs';
+import { parseSync } from 'oxc-parser';
+import { extractFromCode, extractChunkImportsFromProgram } from './ast-extractor.mjs';
+import { extractFromModuleGraph } from './module-linker.mjs';
 import { sha256 } from '../ir/schema.mjs';
 
 const VENDOR_FILENAME_PATTERN =
@@ -81,6 +83,7 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
   let analyzedFiles = 0;
   let skippedLarge = 0;
 
+  const fileEntries = [];
   for (const abs of files) {
     const stat = await fs.stat(abs);
     if (stat.size > maxFileBytes) {
@@ -92,7 +95,11 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
     const h = sha256(code);
     hashParts.push(`${rel}:${h}`);
     chunkHashes[rel] = h;
-    const res = extractFromCode(code, rel, { evidenceTag });
+    fileEntries.push({ filename: rel, code, evidenceTag });
+    analyzedFiles += 1;
+  }
+
+  for (const { filename: rel, extracted: res } of extractFromModuleGraph(fileEntries, { defaultEvidenceTag: evidenceTag })) {
     capabilities.push(...res.capabilities);
     unresolved.push(...(res.unresolved || []));
     permissionGates.push(...(res.permissionGates || []));
@@ -102,7 +109,6 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
     for (const h of res.authHints?.detectedHeaders || []) detectedHeaders.add(h);
     for (const tk of res.authHints?.detectedTokenKeys || []) detectedTokenKeys.add(tk);
     if (res.authHints?.usesCredentials) usesCredentials = true;
-    analyzedFiles += 1;
   }
 
   return {
@@ -200,6 +206,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const hashParts = [];
   const chunkHashes = {};
   const analyzedUrls = [];
+  const fetchedChunks = [];
   let skippedVendor = 0;
 
   // Analyze inline <script> blocks in index.html (catches Webpack 4 / Vue CLI / RuoYi inline chunk hash maps!)
@@ -209,17 +216,14 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     const inlineHash = sha256(inlineScripts[i]);
     hashParts.push(`${inlineName}:${inlineHash}`);
     chunkHashes[inlineName] = inlineHash;
-    const extracted = extractFromCode(inlineScripts[i], inlineName, { evidenceTag: 'bundle' });
-    capabilities.push(...extracted.capabilities);
-    unresolved.push(...(extracted.unresolved || []));
-    permissionGates.push(...(extracted.permissionGates || []));
-    for (const r of extracted.routes) routes.add(r);
-    for (const b of extracted.baseUrls) baseUrls.add(b);
-    for (const ph of extracted.prefixHints || []) prefixHints.push({ ...ph, sourceFile: inlineName });
-    for (const h of extracted.authHints?.detectedHeaders || []) detectedHeaders.add(h);
-    for (const tk of extracted.authHints?.detectedTokenKeys || []) detectedTokenKeys.add(tk);
-    if (extracted.authHints?.usesCredentials) usesCredentials = true;
-    for (const relChunk of extracted.chunkImports) {
+    let inlineProgram = null;
+    try {
+      inlineProgram = parseSync(inlineName, inlineScripts[i], { sourceType: 'unambiguous' }).program;
+    } catch {
+      inlineProgram = null;
+    }
+    fetchedChunks.push({ filename: inlineName, code: inlineScripts[i], parsedProgram: inlineProgram, evidenceTag: 'bundle' });
+    for (const relChunk of extractChunkImportsFromProgram(inlineProgram)) {
       try {
         const nextUrl = new URL(relChunk, finalPageUrl).toString();
         if (!visited.has(nextUrl)) queue.push(nextUrl);
@@ -259,18 +263,15 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     chunkHashes[shortName] = chunkHash;
     analyzedUrls.push(scriptUrl);
 
-    const extracted = extractFromCode(code, shortName, { evidenceTag: 'bundle' });
-    capabilities.push(...extracted.capabilities);
-    unresolved.push(...(extracted.unresolved || []));
-    permissionGates.push(...(extracted.permissionGates || []));
-    for (const r of extracted.routes) routes.add(r);
-    for (const b of extracted.baseUrls) baseUrls.add(b);
-    for (const ph of extracted.prefixHints || []) prefixHints.push({ ...ph, sourceFile: shortName });
-    for (const h of extracted.authHints?.detectedHeaders || []) detectedHeaders.add(h);
-    for (const tk of extracted.authHints?.detectedTokenKeys || []) detectedTokenKeys.add(tk);
-    if (extracted.authHints?.usesCredentials) usesCredentials = true;
+    let chunkProgram = null;
+    try {
+      chunkProgram = parseSync(shortName, code, { sourceType: 'unambiguous' }).program;
+    } catch {
+      chunkProgram = null;
+    }
+    fetchedChunks.push({ filename: shortName, code, parsedProgram: chunkProgram, evidenceTag: 'bundle' });
 
-    for (const relChunk of extracted.chunkImports) {
+    for (const relChunk of extractChunkImportsFromProgram(chunkProgram)) {
       try {
         const baseForRel = relChunk.startsWith('./') || relChunk.startsWith('../') ? scriptUrl : finalPageUrl;
         const nextUrl = new URL(relChunk, baseForRel).toString();
@@ -305,6 +306,19 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     }
     if (batch.length === 0) break;
     await Promise.all(batch.map(processChunkUrl));
+  }
+
+  // Link & extract across all fetched chunks + inline scripts (reuses parsed ASTs, resolves cross-chunk ESM imports!)
+  for (const { filename: shortName, extracted } of extractFromModuleGraph(fetchedChunks, { defaultEvidenceTag: 'bundle' })) {
+    capabilities.push(...extracted.capabilities);
+    unresolved.push(...(extracted.unresolved || []));
+    permissionGates.push(...(extracted.permissionGates || []));
+    for (const r of extracted.routes) routes.add(r);
+    for (const b of extracted.baseUrls) baseUrls.add(b);
+    for (const ph of extracted.prefixHints || []) prefixHints.push({ ...ph, sourceFile: shortName });
+    for (const h of extracted.authHints?.detectedHeaders || []) detectedHeaders.add(h);
+    for (const tk of extracted.authHints?.detectedTokenKeys || []) detectedTokenKeys.add(tk);
+    if (extracted.authHints?.usesCredentials) usesCredentials = true;
   }
 
   // Count eligible unvisited chunks truncated by maxChunks ceiling (no silent truncation)

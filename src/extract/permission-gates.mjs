@@ -390,6 +390,7 @@ export function extractPermissionGates({ program, code = '', filename, gateSourc
 
   // 5. Permission constant tables (named like PERMISSIONS/AUTH_CODES, or homogeneous minified tables referenced in a permission check)
   for (const [objName, propMap] of objectConsts.entries()) {
+    if (!objectConstNodes.has(objName)) continue; // Skip cross-file imported objects (owned by exporting module)
     const isNamedPermTable = PERMISSION_TABLE_NAME_RE.test(objName);
     const isReferencedTable = referencedPermTableNames.has(objName);
     if (!isNamedPermTable && !isReferencedTable) continue;
