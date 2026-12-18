@@ -1,5 +1,5 @@
 import { parseSync } from 'oxc-parser';
-import { normalizeMethod } from '../ir/schema.mjs';
+import { normalizeMethod, splitIdentifierWords } from '../ir/schema.mjs';
 import { KNOWN_API_PREFIX_RE, STATIC_ASSET_EXT_RE, unwrapExpr, unwrapCallee, getStaticString, getPropertyKeyName, getCalleeName, getCalleeObjectName, walkAst, buildLineOffsets, spanFromNode, snippetFromNode } from './ast-utils.mjs';
 import { extractWebpackChunkMaps } from './chunk-discovery.mjs';
 import { extractPermissionGates } from './permission-gates.mjs';
@@ -69,6 +69,51 @@ const AUTH_HEADER_NAMES = new Set([
 const KNOWN_HTTP_CALLEE_RE = /(?:^|_)(?:fetch|axios|http|https|request|req|api|client|service|ajax|send|callApi|doRequest|rpc)(?:$|_|\d)/i;
 const PREFIX_VAR_NAME_RE = /(?:api|base|gateway|proxy|service|prefix|backend|server|host)/i;
 const ENDPOINT_VAR_NOISE_RE = /(?:list|get|query|detail|create|add|update|edit|delete|del|remove|save|submit|login|logout|search|upload|export|import|info|page)/i;
+
+const PASS2C_WRITE_TOKENS = new Set([
+  'create', 'add', 'new', 'insert', 'update', 'edit', 'modify', 'save',
+  'delete', 'del', 'remove', 'rm', 'submit', 'approve', 'reject', 'set',
+  'post', 'put', 'patch', 'start', 'stop', 'send', 'login', 'logout',
+  'reset', 'revoke', 'cancel', 'refund', 'pay', 'bind', 'unbind', 'upload', 'import'
+]);
+
+function extractVueTemplatePermissionGates(source, filename, gateSource = 'repo') {
+  const gates = [];
+  const tplRegex = /<template\b[^>]*>([\s\S]*?)<\/template>/gi;
+  const dirRegex = /\b(v-(?:hasPermi|hasPerm|permission|permissions|perm|perms|auth|hasRole|access))\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  const seen = new Set();
+  let tm;
+  while ((tm = tplRegex.exec(source)) !== null) {
+    const tplBody = tm[1] || '';
+    const tplStartOffset = tm.index;
+    let dm;
+    while ((dm = dirRegex.exec(tplBody)) !== null) {
+      const callee = dm[1];
+      const expr = (dm[2] ?? dm[3] ?? '').trim();
+      if (!expr) continue;
+      const line = source.slice(0, tplStartOffset + dm.index).split('\n').length;
+      const literals = [];
+      for (const m of expr.matchAll(/['"]([A-Za-z][A-Za-z0-9_.:/-]{1,95})['"]/g)) {
+        literals.push(m[1]);
+      }
+      if (literals.length === 0 && /^[A-Za-z][A-Za-z0-9_.:/-]{1,95}$/.test(expr)) {
+        literals.push(expr);
+      }
+      for (const code of literals) {
+        const key = `${code}|${callee}|${line}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        gates.push({
+          code,
+          kind: 'directive',
+          callee,
+          evidence: { chunk: filename, source: gateSource, span: { line } }
+        });
+      }
+    }
+  }
+  return gates;
+}
 
 function extractVueScripts(source) {
   const scripts = [];
@@ -230,6 +275,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     const merged = emptyExtractionResult();
     const detectedHeaders = new Set();
     const detectedTokenKeys = new Set();
+    const gateSource = options.gateSource || (evidenceTag === 'repo' ? 'repo' : 'static');
+    merged.permissionGates.push(...extractVueTemplatePermissionGates(code, filename, gateSource));
     for (let i = 0; i < scripts.length; i++) {
       const sub = extractFromCode(scripts[i].code, `${filename}.script${i}${scripts[i].ext}`, options);
       merged.capabilities.push(...sub.capabilities);
@@ -323,6 +370,19 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       if (propName && propName.length > 1) return { value: `:${propName}`, leadingDynamic: true };
       return { value: `:param${paramCounter.n++}`, leadingDynamic: true };
     }
+    if (node.type === 'CallExpression') {
+      const c = unwrapCallee(node.callee);
+      const cName = c?.type === 'Identifier' ? c.name : '';
+      if (
+        (cName === 'encodeURIComponent' || cName === 'encodeURI' || cName === 'String' || cName === 'Number') &&
+        node.arguments?.length > 0
+      ) {
+        const inner = evalStringExprDetailed(node.arguments[0], depth + 1, paramCounter, fnParams, trackUsage);
+        if (inner) return inner;
+        return { value: `:param${paramCounter.n++}`, leadingDynamic: true };
+      }
+      return null;
+    }
     if (node.type === 'BinaryExpression' && node.operator === '+') {
       const left = evalStringExprDetailed(node.left, depth + 1, paramCounter, fnParams, trackUsage);
       const right = evalStringExprDetailed(node.right, depth + 1, paramCounter, fnParams, trackUsage);
@@ -330,6 +390,13 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         const leadingDynamic =
           left.leadingDynamic || ((left.value === '' || left.value === '/') && right.leadingDynamic);
         return { value: `${left.value}${right.value}`, leadingDynamic };
+      }
+      // Mirror TemplateLiteral fallback: if one side is a concrete URL prefix/tail and the other is an opaque dynamic call, emit :paramN
+      if (left !== null && right === null && left.value.includes('/')) {
+        return { value: `${left.value}:param${paramCounter.n++}`, leadingDynamic: left.leadingDynamic };
+      }
+      if (left === null && right !== null && right.value.startsWith('/')) {
+        return { value: `:param${paramCounter.n++}${right.value}`, leadingDynamic: true };
       }
       return null;
     }
@@ -854,6 +921,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
       let candidatePrefix = null;
       let defaultMethod = null;
+      let urlUsesParam = false;
 
       if (c?.type === 'MemberExpression' && !c.computed) {
         const pm = (getPropertyKeyName(c.property) || '').toLowerCase();
@@ -870,8 +938,14 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           if (prop.type !== 'Property') continue;
           const k = getPropertyKeyName(prop.key);
           if (k === 'url' || k === 'path' || k === 'endpoint') {
+            if (matchesParamUrlRef(prop.value, paramNames)) {
+              urlUsesParam = true;
+            }
             const p = extractPrefixFromWrapperUrlExpr(prop.value, paramNames, localVarExprs);
-            if (p) candidatePrefix = p;
+            if (p) {
+              candidatePrefix = p;
+              urlUsesParam = true;
+            }
           } else if (k === 'method') {
             const mLit = getStaticString(prop.value);
             if (mLit && normalizeMethod(mLit)) defaultMethod = normalizeMethod(mLit);
@@ -883,11 +957,19 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           }
         }
       } else {
+        if (matchesParamUrlRef(arg0, paramNames)) {
+          urlUsesParam = true;
+        }
         const p = extractPrefixFromWrapperUrlExpr(arg0, paramNames, localVarExprs);
-        if (p) candidatePrefix = p;
+        if (p) {
+          candidatePrefix = p;
+          urlUsesParam = true;
+        }
       }
 
-      if (candidatePrefix && candidatePrefix.prefix) {
+      // Only treat as a request wrapper if the function actually forwards a parameter into the URL!
+      // Prevents erasing normal API calls like `const listLogs = (t) => api.get("/logs", { params: { q: t } })`.
+      if (urlUsesParam && candidatePrefix && candidatePrefix.prefix) {
         const validStatic = !candidatePrefix.dynamic && isValidBasePrefix(candidatePrefix.prefix);
         const validDynamic =
           candidatePrefix.dynamic &&
@@ -1868,12 +1950,10 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       // Avoid emitting bare base prefixes (e.g. "/api/v1") as endpoints
       const segs = val.split('?')[0].split('/').filter(Boolean);
       if (segs.length < 3) continue;
+      const constTokens = splitIdentifierWords(`${propKey} ${val}`);
+      const looksWriteConst = constTokens.some((tok) => PASS2C_WRITE_TOKENS.has(tok));
       capabilities.push({
-        method: /(create|add|update|edit|save|delete|del|remove|submit|approve|reject|set|post|start|stop|send|login|logout|reset)/i.test(
-          `${propKey} ${val}`
-        )
-          ? 'POST'
-          : 'GET',
+        method: looksWriteConst ? 'POST' : 'GET',
         methodExplicit: false,
         url: val,
         baseUrl: '',

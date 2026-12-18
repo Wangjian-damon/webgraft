@@ -32,6 +32,8 @@ const CONCEPT_GROUPS = [
   { concept: 'call', terms: ['call', 'calling', 'aicall', 'dial', 'voice', 'callee', 'phone', '外呼', '呼叫', '拨打', '语音', '电话'] },
   { concept: 'dispatch', terms: ['dispatch', 'trigger', 'send', 'notify', 'push', 'broadcast', '派发', '下发', '发送', '触发', '推送', '发起'] },
   { concept: 'task', terms: ['task', 'tasks', 'job', 'jobs', 'schedule', 'scheduler', 'batch', 'cron', '任务', '调度', '计划', '批处理', '作业'] },
+  { concept: 'pipeline', terms: ['pipeline', 'pipelines', 'workflow', 'workflows', 'ci', 'cd', '流水线'] },
+  { concept: 'deploy', terms: ['deploy', 'deployment', 'deployments', 'release', '部署', '发布'] },
   { concept: 'start', terms: ['start', 'launch', 'run', 'execute', 'resume', 'enable', 'restart', '启动', '开始', '运行', '开启', '启用', '恢复', '重启'] },
   { concept: 'stop', terms: ['stop', 'pause', 'halt', 'disable', 'abort', '停用', '停止', '暂停', '关闭', '终止', '禁用'] },
   { concept: 'reset', terms: ['reset', 'reinit', 'clear', 'clean', 'wipe', '重置', '清空', '清除', '复位'] },
@@ -55,8 +57,8 @@ const CONCEPT_GROUPS = [
   { concept: 'list', terms: ['list', 'all', 'index', 'browse', 'show', 'view', 'page', '列表', '全部', '所有', '看看', '看一下', '列出', '查看', '分页'] },
   { concept: 'search', terms: ['search', 'query', 'find', 'filter', 'lookup', 'get', 'fetch', '查', '查询', '查一下', '找', '搜', '搜索', '筛选', '过滤'] },
   { concept: 'create', terms: ['create', 'add', 'new', 'insert', 'register', 'submit', '新建', '创建', '新增', '添加', '录入', '提交'] },
-  { concept: 'update', terms: ['update', 'edit', 'modify', 'change', 'upgrade', 'set', 'assign', '修改', '编辑', '更新', '改成', '调整', '升级', '设置', '分配'] },
-  { concept: 'delete', terms: ['delete', 'del', 'remove', 'rm', 'drop', 'cancel', '删除', '删掉', '移除', '作废', '取消'] },
+  { concept: 'update', terms: ['update', 'edit', 'modify', 'change', 'upgrade', 'escalate', 'set', 'assign', '修改', '编辑', '更新', '改成', '调整', '升级', '设置', '分配'] },
+  { concept: 'delete', terms: ['delete', 'del', 'remove', 'rm', 'drop', 'cancel', 'terminate', '删除', '删掉', '移除', '作废', '取消'] },
   { concept: 'login', terms: ['login', 'signin', 'logout', 'signout', 'session', '登录', '登出', '退出', '会话'] },
   { concept: 'pending', terms: ['pending', 'unapproved', 'waiting', '待审批', '未审批', '待审核', '待处理', '没审批', '还没批'] },
   { concept: 'approved', terms: ['approved', 'passed', '已审批', '已通过', '已批准'] },
@@ -102,11 +104,12 @@ function lightStem(word) {
 function extractRawTokens(text) {
   const s = String(text || '');
   /** @type {string[]} */
-  const latin =
+  const latin = (
     s
       .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
       .toLowerCase()
-      .match(/[a-z0-9]{2,}/g) || [];
+      .match(/[a-z0-9]{2,}/g) || []
+  ).filter((t) => !/^\d+$/.test(t));
   const stemmed = latin.map(lightStem);
   const cjk = s.match(/[\u4e00-\u9fff]{1,}/g) || [];
   const cjkNgrams = [];
@@ -123,12 +126,13 @@ function extractRawTokens(text) {
   return { latin, stemmed, cjk, cjkNgrams, bm25Terms, lower: s.toLowerCase() };
 }
 
-// Status modifier phrases that must NOT accidentally trigger write action verbs (e.g. "待审批" != "approve"!)
+// Status modifier & history-noun phrases that must NOT accidentally trigger write action verbs (e.g. "待审批" != "approve", "发送历史" != "dispatch"!)
 const STATUS_MODIFIER_PATTERNS = [
   { concept: 'pending', regex: /(待审批|未审批|没审批|还没批|待审核|待处理|pending\s+approval|unapproved)/gi },
-  { concept: 'approved', regex: /(已审批|已审核|已通过|已批准|already\s+approved)/gi },
-  { concept: 'refunded', regex: /(已退款|已退单|already\s+refunded)/gi }
+  { concept: 'approved', regex: /(已经?审批(?:通过)?|已经?审核(?:通过)?|已经?通过|已经?批准|already\s+approved|\bapproved\b)/gi },
+  { concept: 'refunded', regex: /(已经?退款|已经?退单|already\s+refunded|\brefunded\b)/gi }
 ];
+const HISTORY_LOG_QUERY_RE = /(发送|外呼|拨打|修改|变更|更新|删除|审批|操作|派发|推送|部署)(历史|日志|记录|明细|流水)|\b(?:send|update|audit|change|deploy|operation)\s*(?:history|logs?|records?)\b/i;
 
 function extractConcepts(text) {
   let cleaned = String(text || '');
@@ -336,8 +340,24 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
   const userConcepts = extractConcepts(queryText);
   const activePrincipal = principal || ir.personalProfile || null;
 
-  const wantsWrite = [...userConcepts].some((c) => WRITE_INTENT_CONCEPTS.has(c));
+  const isHistoryLogQuery =
+    HISTORY_LOG_QUERY_RE.test(queryText) &&
+    [...userConcepts].some((c) => READ_INTENT_CONCEPTS.has(c) || c === 'log');
+  const wantsWrite = !isHistoryLogQuery && [...userConcepts].some((c) => WRITE_INTENT_CONCEPTS.has(c));
+  const userWriteActions = wantsWrite ? [...userConcepts].filter((c) => WRITE_INTENT_CONCEPTS.has(c)) : [];
+  const userEntityConcepts = [...userConcepts].filter(
+    (c) => !WRITE_INTENT_CONCEPTS.has(c) && !READ_INTENT_CONCEPTS.has(c) && !GENERIC_INTENT_CONCEPTS.has(c)
+  );
   const wantsRead = [...userConcepts].some((c) => READ_INTENT_CONCEPTS.has(c)) && !wantsWrite;
+
+  const isCompatibleWriteAction = (uAct, cAct) => {
+    if (uAct === cAct) return true;
+    // Password/credential modification ("修改密码") cleanly aligns with reset endpoints
+    if ((uAct === 'update' && cAct === 'reset') || (uAct === 'reset' && cAct === 'update')) {
+      return userConcepts.has('password');
+    }
+    return false;
+  };
 
   const caps = ir.capabilities || [];
   const glossarySystems = activePrincipal?.systems || ir.personalProfile?.systems || [];
@@ -401,6 +421,25 @@ export function matchUserIntent(ir, userPrompt, { limit = 5, principal = null, a
 
     const capTokens = new Set([...tok.latin, ...tok.stemmed]);
     const capConcepts = extractConcepts(capText);
+
+    // P0 WRITE-ACTION PRECISION INVARIANT:
+    // When the user asks for an explicit write verb (e.g. delete / stop / reset / refund), NEVER mis-route onto
+    // an orthogonal write capability (e.g. "删除订单" -> approveOrder, "作废工单" -> escalateTicket, "禁用商户" -> terminateEmployee)!
+    if (wantsWrite && userWriteActions.length > 0) {
+      const capWriteActions = [...capConcepts].filter((c) => WRITE_INTENT_CONCEPTS.has(c));
+      const hasEntityOverlap = userEntityConcepts.some((ec) => capConcepts.has(ec));
+      const hasDirectLatinEntity = [...new Set([...userTokens.latin, ...userTokens.stemmed])].some(
+        (t) => t.length >= 3 && !BM25_STOPWORDS.has(t) && capTokens.has(t)
+      );
+      if (capWriteActions.length > 0) {
+        const actionCompatible = userWriteActions.some((ua) => capWriteActions.some((ca) => isCompatibleWriteAction(ua, ca)));
+        if (!actionCompatible) continue;
+      }
+      // If user named explicit business entity(s) (e.g. "库存", "商户", "日志"), require concept OR direct Latin entity overlap on WRITE
+      if (userEntityConcepts.length > 0 && !hasEntityOverlap && !hasDirectLatinEntity) {
+        continue;
+      }
+    }
 
     let score = 0;
     const matchedConcepts = [];

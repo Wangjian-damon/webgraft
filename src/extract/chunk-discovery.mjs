@@ -69,7 +69,7 @@ export function extractWebpackChunkMaps(program) {
     const map = new Map();
     let cur = unwrapExpr(condNode);
     let depth = 0;
-    while (cur && cur.type === 'ConditionalExpression' && depth < 64) {
+    while (cur && cur.type === 'ConditionalExpression' && depth < 256) {
       depth += 1;
       const test = unwrapExpr(cur.test);
       if (test?.type === 'BinaryExpression' && (test.operator === '===' || test.operator === '==')) {
@@ -87,6 +87,13 @@ export function extractWebpackChunkMaps(program) {
         }
       }
       cur = unwrapExpr(cur.alternate);
+    }
+    // Capture terminal fallback literal (e.g. `e === 101 ? "a1b2c3d4" : "e5f6a7b8"`)
+    if (cur && depth > 0) {
+      const fallbackVal = getStaticString(cur);
+      if (fallbackVal !== null && (!valueTest || valueTest(fallbackVal))) {
+        map.set(`alt_${depth}`, fallbackVal);
+      }
     }
     return map.size > 0 ? map : null;
   }

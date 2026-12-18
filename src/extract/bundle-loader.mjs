@@ -165,7 +165,6 @@ function extractInlineScriptsFromHtml(html) {
  * concurrently using bounded parallelism, and analyze them via oxc-parser.
  */
 export async function analyzeLiveUrl(targetUrl, options = {}) {
-  const pageOrigin = new URL(targetUrl).origin;
   const maxChunks = options.maxChunks ?? 100;
   const concurrency = options.concurrency ?? 12;
   const maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024;
@@ -183,6 +182,8 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     throw new Error(`Failed to fetch target HTML (${htmlRes.status}): ${targetUrl}`);
   }
   const finalPageUrl = htmlRes.url || targetUrl;
+  // Derive pageOrigin from POST-REDIRECT finalPageUrl so http->https or host redirects don't drop 100% of scripts!
+  const pageOrigin = new URL(finalPageUrl).origin;
   const html = await htmlRes.text();
 
   const queue = extractScriptUrlsFromHtml(html, finalPageUrl);
@@ -206,6 +207,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   for (let i = 0; i < inlineScripts.length; i++) {
     const inlineName = `inline-script-${i}.js`;
     const inlineHash = sha256(inlineScripts[i]);
+    hashParts.push(`${inlineName}:${inlineHash}`);
     chunkHashes[inlineName] = inlineHash;
     const extracted = extractFromCode(inlineScripts[i], inlineName, { evidenceTag: 'bundle' });
     capabilities.push(...extracted.capabilities);
@@ -305,6 +307,21 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     await Promise.all(batch.map(processChunkUrl));
   }
 
+  // Count eligible unvisited chunks truncated by maxChunks ceiling (no silent truncation)
+  const truncatedSet = new Set();
+  for (const rem of queue) {
+    if (!rem || visited.has(rem) || truncatedSet.has(rem)) continue;
+    try {
+      const u = new URL(rem);
+      if (!options.allowCrossOrigin && u.origin !== pageOrigin) continue;
+      if (isVendorFilename(u.pathname)) continue;
+      truncatedSet.add(rem);
+    } catch {
+      // ignore
+    }
+  }
+  const truncatedChunks = truncatedSet.size;
+
   hashParts.sort();
   return {
     baseUrl: pageOrigin,
@@ -323,6 +340,8 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     bundleHash: sha256(hashParts.join('\n')),
     chunkHashes,
     chunkCount: analyzedUrls.length,
+    discoveredChunks: analyzedUrls.length + truncatedChunks,
+    truncatedChunks,
     analyzedUrls,
     skippedVendor
   };

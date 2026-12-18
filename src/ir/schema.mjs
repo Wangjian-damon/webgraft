@@ -89,14 +89,15 @@ export function normalizeUrlTemplate(rawUrl, baseUrl = '') {
   }
 
   // Filter obvious non-API static asset paths or framework internals
+  // Note: do NOT blindly drop business `/assets/*` or `/static/*` API routes (e.g. GET /assets/list) —
+  // static files with extensions (.js/.css/.png/...) are already filtered above, and static asset subdirs are filtered explicitly.
   if (
     /\.(css|scss|less|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|map|mp4|mp3|pdf|wasm|mjs|cjs|js|html?|md|txt|xml)$/i.test(u) ||
     u === '/' ||
     u === '/_head' ||
     u === '/_error' ||
     u.startsWith('/_next/') ||
-    u.startsWith('/assets/') ||
-    u.startsWith('/static/') ||
+    /^\/(?:assets|static)\/(?:js|css|img|images|fonts|media|chunks|vendor|vendors)(?:\/|$)/i.test(u) ||
     u.startsWith('/node_modules/') ||
     u.startsWith('//')
   ) {
@@ -869,7 +870,12 @@ export function mergeCapabilities(candidates, meta = {}) {
     }
 
     const incomingSchemaSources = new Set(cand.schemaSources || []);
-    if ((cand.evidence || []).includes('openapi')) incomingSchemaSources.add('openapi');
+    if (
+      (cand.evidence || []).includes('openapi') &&
+      (!Array.isArray(cand.schemaSources) || cand.schemaSources.length > 0)
+    ) {
+      incomingSchemaSources.add('openapi');
+    }
     if ((cand.evidence || []).includes('runtime') && (Object.keys(cand.bodyParams || {}).length > 0 || Object.keys(cand.queryParams || {}).length > 0)) {
       incomingSchemaSources.add('runtime');
     }
@@ -1074,15 +1080,30 @@ export function mergeCapabilities(candidates, meta = {}) {
   // 1) Directly reconcile unresolved entries against concrete runtime-captured endpoints sharing the exact suffix.
   // 2) Cascade learned concrete prefixes across sibling unresolved entries sharing the same dynamic prefixTemplate.
   const learnedPrefixMap = new Map(Object.entries(explicitResolvedPrefixes));
+  const learnedPrefixByOrigin = new Map(); // `${origin}|${prefixTemplate}` -> concretePrefix
   const runtimeCaps = [...byKey.values()].filter((c) => (c.evidence || []).includes('runtime'));
+  let defaultOriginForUnres = '';
+  if (meta.baseUrl) {
+    try {
+      defaultOriginForUnres = new URL(meta.baseUrl).origin;
+    } catch {
+      defaultOriginForUnres = '';
+    }
+  }
+  const sameOriginScope = (aOrigin, bOrigin) => {
+    const a = aOrigin || defaultOriginForUnres || '';
+    const b = bOrigin || defaultOriginForUnres || '';
+    return !a || !b || a === b;
+  };
 
-  // Pass 1: Direct suffix match against runtime endpoints
+  // Pass 1: Direct suffix match against runtime endpoints (origin-scoped to prevent cross-host contamination)
   for (const [uKey, uEntry] of [...unresolvedByKey.entries()]) {
     const cleanRaw = String(uEntry.rawPath || '').replace(/\/+$/, '');
     if (!cleanRaw || cleanRaw === '/') continue;
 
     const matchedRuntime = runtimeCaps.find((rc) => {
       if (rc.method !== uEntry.method) return false;
+      if (!sameOriginScope(rc.origin, uEntry.origin)) return false;
       const rcPath = String(rc.pathTemplate || '').replace(/\/+$/, '');
       if (rcPath.length <= cleanRaw.length || !rcPath.endsWith(cleanRaw)) return false;
       const prefixPart = rcPath.slice(0, rcPath.length - cleanRaw.length);
@@ -1097,7 +1118,11 @@ export function mergeCapabilities(candidates, meta = {}) {
       const rcPath = String(matchedRuntime.pathTemplate || '').replace(/\/+$/, '');
       const learnedPrefix = rcPath.slice(0, rcPath.length - cleanRaw.length);
       if (uEntry.prefixTemplate) {
-        learnedPrefixMap.set(uEntry.prefixTemplate, learnedPrefix);
+        const scopeOrigin = uEntry.origin || matchedRuntime.origin || defaultOriginForUnres || '';
+        learnedPrefixByOrigin.set(`${scopeOrigin}|${uEntry.prefixTemplate}`, learnedPrefix);
+        if (!uEntry.origin || uEntry.origin === defaultOriginForUnres) {
+          learnedPrefixMap.set(uEntry.prefixTemplate, learnedPrefix);
+        }
       }
 
       // Fuse static unresolved metadata (params, symbolName, sources, evidence) into the concrete runtime capability
@@ -1249,12 +1274,12 @@ export function mergeCapabilities(candidates, meta = {}) {
       : '';
     const anchoredHit = anchor ? anchoredPrefixMap.get(`${uEntry.prefixTemplate}|${anchor}`) : '';
     const explicitHit = resolveExplicitForTemplate(uEntry.prefixTemplate);
-    const learnedPrefix = ensureLeadingSlash(
-      explicitHit ||
-        (uEntry.prefixTemplate && learnedPrefixMap.get(uEntry.prefixTemplate)) ||
-        anchoredHit ||
-        ''
-    );
+    const scopeOrigin = uEntry.origin || defaultOriginForPass2 || '';
+    const scopedHit = uEntry.prefixTemplate
+      ? learnedPrefixByOrigin.get(`${scopeOrigin}|${uEntry.prefixTemplate}`) ||
+        (!uEntry.origin || uEntry.origin === defaultOriginForPass2 ? learnedPrefixMap.get(uEntry.prefixTemplate) : '')
+      : '';
+    const learnedPrefix = ensureLeadingSlash(explicitHit || scopedHit || anchoredHit || '');
     if (!learnedPrefix) continue;
     if (anchoredHit && uEntry.prefixTemplate && !learnedPrefixMap.has(`${uEntry.prefixTemplate}${anchor}`)) {
       learnedPrefixMap.set(`${uEntry.prefixTemplate}${anchor}`, `${anchoredHit}${anchor}`);

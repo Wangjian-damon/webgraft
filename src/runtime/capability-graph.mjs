@@ -299,9 +299,11 @@ function inferLogicalAction(cap) {
   if (/refund|chargeback/.test(text)) return 'refund';
   if (/approve|pass|confirm/.test(text)) return 'approve';
   if (/reject|deny/.test(text)) return 'reject';
-  if (/delete|remove|purge|destroy|cancel/.test(text)) return 'delete';
-  if (/create|add|new|insert/.test(text)) return 'create';
-  if (/update|edit|modify|set|upgrade|patch/.test(text)) return 'update';
+  if (/delete|remove|purge|destroy|cancel|terminate/.test(text)) return 'delete';
+  if (/start|launch|resume/.test(text)) return 'start';
+  if (/stop|pause|halt/.test(text)) return 'stop';
+  if (/create|add|new|insert|submit/.test(text)) return 'create';
+  if (/update|edit|modify|set|upgrade|patch|escalate/.test(text)) return 'update';
   if (!isMutatingSafety(cap.safety)) return 'read';
   return 'write';
 }
