@@ -1,0 +1,191 @@
+/**
+ * WebGraft-Bench L1 Held-Out Lockbox Corpus (3 unseen enterprise stacks).
+ * Rules: NEVER add stack-specific one-off regexes for these cases;
+ * evaluate them ONLY to check generalization and detect overfitting.
+ */
+
+export const HELDOUT_CASES = [
+  {
+    id: 'heldout-next-booking',
+    stack: 'Next.js App Router + fetch + tRPC',
+    baseUrl: 'https://booking.saas.test',
+    files: {
+      'dist/chunks/app-bookings.js': `export const listSlots = (date) => fetch("/api/v2/slots?date=" + date);
+export const createBooking = (p) => fetch("/api/v2/bookings/create", { method: "POST", body: JSON.stringify({ slotId: p.slotId, guestEmail: p.guestEmail }) });
+export const dangerousGetRevoke = (id) => fetch("/api/v2/check/revoke/" + id);
+export const dynamicOrgReport = (origin, orgId) => fetch(origin + "/v2/reports/summary", { method: "POST", body: JSON.stringify({ orgId }) });
+export const trpcList = (teamId) => trpc.schedule.getAvailability.useQuery({ teamId });
+export const ignoredNext = "/_next/static/chunks/main.js";
+export const ignoredDoc = "/docs/changelog.md";`
+    },
+    groundTruth: {
+      expectedEndpoints: [
+        { method: 'GET', path: '/api/v2/slots', safety: 'READ', safetyConflict: false },
+        {
+          method: 'POST',
+          path: '/api/v2/bookings/create',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: { slotId: { required: false }, guestEmail: { required: false } }
+        },
+        {
+          method: 'GET',
+          path: '/api/v2/check/revoke/:id',
+          safety: 'DANGEROUS_WRITE',
+          safetyConflict: true
+        },
+        {
+          method: 'GET',
+          path: '/api/trpc/schedule.getAvailability',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedQueryParams: { teamId: { required: false } }
+        }
+      ],
+      expectedUnresolved: [
+        {
+          method: 'POST',
+          rawPath: '/v2/reports/summary',
+          requiredBodyParams: ['orgId']
+        }
+      ],
+      forbiddenNoisePaths: ['/_next/static/chunks/main.js', '/docs/changelog.md']
+    }
+  },
+
+  {
+    id: 'heldout-angular-hr',
+    stack: 'Angular HttpClient + OpenAPI 3 $ref HR/Payroll',
+    baseUrl: 'https://hr.enterprise.test',
+    files: {
+      'dist/hr-payroll.js': `class PayrollService {
+  getBalances(empId) { return this.http.get("/api/v1/leave/balances", { params: { empId } }); }
+  revokeSecret(id) { return this.http.delete("/api/v1/employees/" + encodeURIComponent(id) + "/secrets"); }
+}
+const API_PATHS = { OFFSET_SUMMARY: "/api/v1/offset/summary" };
+function GuardView() {
+  return jsx(PermissionGuard, { permissionKey: "HR_PAYROLL_APPROVE", routePath: "/hr/payroll" });
+}
+export { PayrollService, API_PATHS, GuardView };`
+    },
+    openApiSpec: {
+      openapi: '3.0.1',
+      servers: [{ url: '/api/v1' }],
+      components: {
+        schemas: {
+          LeaveRequestInput: {
+            type: 'object',
+            required: ['employeeId', 'days', 'leaveType'],
+            properties: {
+              employeeId: { type: 'string' },
+              days: { type: 'number' },
+              leaveType: { type: 'string', enum: ['annual', 'sick', 'unpaid'] },
+              comment: { type: 'string' }
+            }
+          }
+        }
+      },
+      paths: {
+        '/leave/submit': {
+          post: {
+            operationId: 'submitLeave',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/LeaveRequestInput' }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'GET',
+          path: '/api/v1/leave/balances',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedQueryParams: { empId: { required: false } }
+        },
+        {
+          method: 'DELETE',
+          path: '/api/v1/employees/:param0/secrets',
+          safety: 'DANGEROUS_WRITE',
+          safetyConflict: false
+        },
+        {
+          method: 'GET',
+          path: '/api/v1/offset/summary',
+          safety: 'READ',
+          safetyConflict: false
+        },
+        {
+          method: 'POST',
+          path: '/api/v1/leave/submit',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedSchemaCompleteness: 'full',
+          expectedBodyParams: {
+            employeeId: { required: true },
+            days: { required: true },
+            leaveType: { required: true },
+            comment: { required: false }
+          }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: [],
+      expectedPermissionGates: ['HR_PAYROLL_APPROVE']
+    }
+  },
+
+  {
+    id: 'heldout-gitlab-devops',
+    stack: 'Webpack 4 + REST + GraphQL + Multi-Host DevOps',
+    baseUrl: 'https://gitlab.corp.test',
+    files: {
+      'dist/devops-main.js': `const runPipeline = (projId, ref) => fetch("/api/v4/projects/" + encodeURIComponent(projId) + "/pipeline/trigger", { method: "POST", body: JSON.stringify({ ref }) });
+const listAssetDeploys = () => fetch("/assets/deployments/list");
+const checkMainHealth = () => fetch("https://gitlab.corp.test/api/v1/health");
+const checkRegistryHealth = () => fetch("https://registry.corp.test/api/v1/health");
+const wpChunk = (c) => "js/" + c + "." + ({ 10: "11aa22bb", 20: "33cc44dd" })[c] + ".js";
+export { runPipeline, listAssetDeploys, checkMainHealth, checkRegistryHealth, wpChunk };`
+    },
+    expectedChunkHashes: ['11aa22bb', '33cc44dd'],
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'POST',
+          path: '/api/v4/projects/:param0/pipeline/trigger',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: { ref: { required: false } }
+        },
+        {
+          method: 'GET',
+          path: '/assets/deployments/list',
+          safety: 'READ',
+          safetyConflict: false
+        },
+        {
+          method: 'GET',
+          path: '/api/v1/health',
+          safety: 'READ',
+          safetyConflict: false
+        },
+        {
+          method: 'GET',
+          path: '/api/v1/health',
+          host: 'registry.corp.test',
+          safety: 'READ',
+          safetyConflict: false
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: []
+    }
+  }
+];

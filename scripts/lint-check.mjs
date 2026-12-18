@@ -41,7 +41,7 @@ async function main() {
 
   // 1. Syntax check every .mjs file
   const files = [];
-  for (const sub of ['bin', 'src', 'scripts', 'test']) {
+  for (const sub of ['bin', 'src', 'scripts', 'test', 'bench']) {
     await collectMjsFiles(path.join(ROOT, sub), files);
   }
   files.sort();
