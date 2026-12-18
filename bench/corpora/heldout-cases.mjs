@@ -1,5 +1,5 @@
 /**
- * WebGraft-Bench v3 L1 Held-Out Lockbox Corpus (5 unseen enterprise stacks).
+ * WebGraft-Bench v4 L1 Held-Out Lockbox Corpus (6 unseen enterprise stacks).
  * Rules: NEVER add stack-specific one-off regexes for these cases;
  * evaluate them ONLY to check generalization and detect overfitting.
  */
@@ -440,6 +440,81 @@ export const loadDockChunk = (k) => "assets/dock-ui-" + dockChunks[k] + ".js";`
       ],
       expectedUnresolved: [],
       forbiddenNoisePaths: []
+    }
+  },
+
+  {
+    id: 'heldout-ofetch-nuxt-ts-utils',
+    stack: 'Nuxt 3 ($fetch / ofetch bare call + ambient declare namespace + Required/Omit/Partial + download helper + test filter)',
+    baseUrl: 'https://finance.nuxt.test',
+    files: {
+      'src/types/erp.d.ts': `declare namespace ERP {
+  interface InvoiceDraft {
+    invoiceId?: string;
+    vendorCode?: string;
+    totalCents?: number;
+    currency?: string;
+  }
+}`,
+      'src/api/invoices.ts': `import { $fetch } from 'ofetch';
+
+type SubmitInvoiceReq = Required<Pick<ERP.InvoiceDraft, 'vendorCode' | 'totalCents'>> & { memo?: string | null };
+type InvoiceFilter = Partial<Omit<ERP.InvoiceDraft, 'totalCents'>>;
+
+export const getInvoice = (invoiceId: string) =>
+  $fetch('/api/v1/invoices/' + sanitizeId(invoiceId));
+export const searchInvoices = (filter: InvoiceFilter) =>
+  $fetch('/api/v1/invoices/search', { method: 'GET', query: filter });
+export const submitInvoice = (body: SubmitInvoiceReq) =>
+  $fetch('/api/v1/invoices/submit', { method: 'POST', body });
+export const exportLedger = (year: number) =>
+  apiHelper.download('finance/ledger/export', { year }, 'ledger.csv');`,
+      'src/api/__tests__/invoices.spec.ts': `import { $fetch } from 'ofetch';
+export const mockCall = () => $fetch('/api/v1/mock-test-only', { method: 'DELETE' });`
+    },
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'GET',
+          path: '/api/v1/invoices/:invoiceId',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedPathParams: { invoiceId: { required: true } }
+        },
+        {
+          method: 'GET',
+          path: '/api/v1/invoices/search',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedQueryParams: {
+            invoiceId: { required: false, type: 'string' },
+            vendorCode: { required: false, type: 'string' },
+            currency: { required: false, type: 'string' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/api/v1/invoices/submit',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            vendorCode: { required: true, type: 'string' },
+            totalCents: { required: true, type: 'number' },
+            memo: { required: false, type: 'string' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/finance/ledger/export',
+          safety: 'READ_POST',
+          safetyConflict: false,
+          expectedBodyParams: {
+            year: { required: true, type: 'number' }
+          }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: ['/api/v1/mock-test-only']
     }
   }
 ];

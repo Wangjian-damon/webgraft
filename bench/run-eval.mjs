@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * WebGraft-Bench v3 — Unified Offline Evaluation & Self-Improvement Experiment Runner.
+ * WebGraft-Bench v4 — Unified Offline Evaluation & Self-Improvement Experiment Runner.
  * Runs L1 (Compiler Discovery & Cross-File Closed-World IR), L2 (Runtime Chaos, Self-Heal & Security Red-Team),
  * L3 (Bilingual Multi-App Routing @ ~500-capability scale), and L4 (1.2 MB Real-Bundle Scale Stress & Noise Gate)
  * in <15s at $0 LLM cost.
@@ -158,7 +158,7 @@ async function main() {
   const scorecard = computeScorecard(l1, l2, l3, l4);
 
   const report = {
-    benchVersion: '3.0.0',
+    benchVersion: '4.0.0',
     timestamp: new Date().toISOString(),
     gitSha,
     split: opts.split,
@@ -210,7 +210,7 @@ async function main() {
 
   const s = scorecard.summary;
   const b = baseline?.scorecard?.summary || null;
-  console.log(`\n=== WebGraft-Bench v3 (${gitSha} · ${elapsedMs}ms · split=${opts.split}) ===`);
+  console.log(`\n=== WebGraft-Bench v4 (${gitSha} · ${elapsedMs}ms · split=${opts.split}) ===`);
   console.log(
     `Hard Vetoes:     ${scorecard.hardVetoesPassed ? 'PASS (0 violations)' : `FAIL [${scorecard.hardVetoes.join(', ')}]`}`
   );

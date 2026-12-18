@@ -1,8 +1,9 @@
 /**
- * WebGraft-Bench v3 L1 Dev Corpus (8 realistic multi-stack enterprise apps).
+ * WebGraft-Bench v4 L1 Dev Corpus (10 realistic multi-stack enterprise apps).
  * Ground truth represents backend routes / OpenAPI / Swagger 2.0 / RBAC annotations;
- * inputs cover single-file bundles, multi-file TS monorepos with barrel re-exports,
- * Vite 5/6 ESM multi-chunk bundles, GraphQL fragment interpolation, OpenAPI/Swagger, and HAR 1.2 logs.
+ * inputs cover single-file bundles, multi-file TS monorepos, Vite 5/6 ESM multi-chunk bundles,
+ * Ant Design Pro (@umijs/max request + declare namespace + TS utility types), RuoYi-Vue3
+ * (proxy.download + parseStrEmpty param wrapping), GraphQL fragments, OpenAPI/Swagger, and HAR 1.2 logs.
  */
 
 export const DEV_CASES = [
@@ -791,6 +792,134 @@ export { M_RETRY };`
       ],
       expectedUnresolved: [],
       forbiddenNoisePaths: []
+    }
+  },
+
+  {
+    id: 'dev-antdesign-pro-umi',
+    stack: 'Ant Design Pro (@umijs/max bare request(url, opts) + declare namespace + TS utility types + test exclusion)',
+    baseUrl: 'https://pro-admin.corp.test',
+    files: {
+      'src/services/typings.d.ts': `declare namespace API {
+  type LoginParams = {
+    username: string;
+    password: string;
+    autoLogin?: boolean;
+  };
+  type RuleItem = {
+    id: string;
+    name: string;
+    status: string;
+    callNo?: number;
+  };
+}`,
+      'src/services/api.ts': `import { request } from '@umijs/max';
+
+type RuleQuery = { current?: number; pageSize?: number } & Partial<Pick<API.RuleItem, 'name' | 'status'>>;
+type CreateRuleInput = Omit<API.RuleItem, 'id'>;
+
+export async function currentUser() {
+  return request<{ data: API.LoginParams }>('/api/currentUser', { method: 'GET' });
+}
+export async function loginAccount(body: API.LoginParams) {
+  return request('/api/login/account', { method: 'POST', data: body });
+}
+export async function listTags() {
+  return request('/api/tags');
+}
+export async function queryRules(params: RuleQuery) {
+  return request('/api/rule', { params });
+}
+export async function createRule(payload: CreateRuleInput) {
+  return request('/api/rule/create', { method: 'POST', data: payload });
+}`,
+      'src/services/api.test.tsx': `import { request } from '@umijs/max';
+export const fakeUnitTestCall = () => request('/api/unit-test-only-mock', { method: 'POST' });`
+    },
+    groundTruth: {
+      expectedEndpoints: [
+        { method: 'GET', path: '/api/currentUser', safety: 'READ', safetyConflict: false },
+        {
+          method: 'POST',
+          path: '/api/login/account',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            username: { required: true, type: 'string' },
+            password: { required: true, type: 'string' },
+            autoLogin: { required: false, type: 'boolean' }
+          }
+        },
+        { method: 'GET', path: '/api/tags', safety: 'READ', safetyConflict: false },
+        {
+          method: 'GET',
+          path: '/api/rule',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedQueryParams: {
+            current: { required: false, type: 'number' },
+            pageSize: { required: false, type: 'number' },
+            name: { required: false, type: 'string' },
+            status: { required: false, type: 'string' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/api/rule/create',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            name: { required: true, type: 'string' },
+            status: { required: true, type: 'string' },
+            callNo: { required: false, type: 'number' }
+          }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: ['/api/unit-test-only-mock']
+    }
+  },
+
+  {
+    id: 'dev-ruoyi-real-export',
+    stack: 'RuoYi-Vue3 Field Idioms (proxy.download relative export + parseStrEmpty semantic path param)',
+    baseUrl: 'https://ruoyi-field.corp.test',
+    files: {
+      'src/api/system/user.js': `import request from '@/utils/request';
+import { parseStrEmpty } from '@/utils/ruoyi';
+
+export function getUser(userId) {
+  return request({ url: '/system/user/' + parseStrEmpty(userId), method: 'get' });
+}`,
+      'src/views/system/user/index.vue': `<template>
+  <el-button v-hasPermi="['system:user:export']" @click="handleExport">导出</el-button>
+</template>
+<script setup>
+function handleExport() {
+  proxy.download("system/user/export", { status: "0" }, "user_export.xlsx");
+}
+</script>`
+    },
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'GET',
+          path: '/system/user/:userId',
+          safety: 'READ',
+          safetyConflict: false,
+          expectedPathParams: { userId: { required: true } }
+        },
+        {
+          method: 'POST',
+          path: '/system/user/export',
+          safety: 'READ_POST',
+          safetyConflict: false,
+          expectedBodyParams: { status: { required: false, type: 'string' } }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: [],
+      expectedPermissionGates: ['system:user:export']
     }
   }
 ];

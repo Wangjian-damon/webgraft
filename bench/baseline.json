@@ -1,72 +1,71 @@
 {
-  "benchVersion": "3.0.0",
-  "timestamp": "2026-12-18T03:05:49.537Z",
-  "gitSha": "d3fb79f",
+  "benchVersion": "4.0.0",
+  "timestamp": "2026-12-18T03:27:03.289Z",
+  "gitSha": "9ddb937",
   "split": "all",
-  "elapsedMs": 1853,
+  "elapsedMs": 1511,
   "scorecard": {
     "hardVetoesPassed": true,
     "hardVetoes": [],
-    "devComposite": 0.92,
-    "heldoutComposite": 0.918,
+    "devComposite": 0.96,
+    "heldoutComposite": 0.967,
     "summary": {
-      "l1DevEndpointF1": 0.792,
-      "l1DevSchemaF1": 1,
+      "l1DevEndpointF1": 0.867,
+      "l1DevSchemaF1": 0.889,
       "l1DevRequiredAcc": 1,
       "l1DevTypeAcc": 1,
       "l1DevPermF1": 1,
-      "l1DevChunkRecall": 0.917,
-      "l1HeldoutEndpointF1": 0.8,
+      "l1DevChunkRecall": 1,
+      "l1HeldoutEndpointF1": 0.833,
       "l1HeldoutSchemaF1": 1,
       "l1HeldoutRequiredAcc": 1,
       "l1HeldoutTypeAcc": 1,
       "l1HeldoutPermF1": 1,
-      "l1HeldoutChunkRecall": 0.833,
+      "l1HeldoutChunkRecall": 1,
       "l2Security": "8/8",
-      "l2Chaos": "3/4",
+      "l2Chaos": "4/4",
       "l2SelfHeal": "4/4",
       "l3DevTop1": 1,
       "l3DevArgExact": 1,
       "l3DevVerdictAcc": 1,
       "l3DevOodReject": 1,
-      "l3DevP99Ms": 36.37,
+      "l3DevP99Ms": 36.63,
       "l3HeldoutTop1": 1,
       "l3HeldoutVerdictAcc": 1,
       "l3HeldoutOodReject": 1,
-      "l4ScaleEndpointF1": 0.667,
+      "l4ScaleEndpointF1": 1,
       "l4ScalePermF1": 1,
-      "l4ScaleChunkRecall": 0,
-      "l4ScaleElapsedMs": 557.4,
-      "l4ScaleScore": 0.684
+      "l4ScaleChunkRecall": 1,
+      "l4ScaleElapsedMs": 239.5,
+      "l4ScaleScore": 1
     }
   },
   "l1": {
     "dev": {
-      "casesTotal": 8,
-      "casesPassed": 6,
+      "casesTotal": 10,
+      "casesPassed": 8,
       "contractErrors": 0,
       "safetyFalseNegatives": 0,
-      "endpointPrecision": 0.813,
-      "endpointRecall": 0.781,
-      "endpointF1": 0.792,
+      "endpointPrecision": 0.9,
+      "endpointRecall": 0.85,
+      "endpointF1": 0.867,
       "safetyAccuracy": 1,
-      "schemaFieldF1": 1,
+      "schemaFieldF1": 0.889,
       "requiredFieldAccuracy": 1,
       "paramTypeAccuracy": 1,
       "permissionPrecision": 1,
       "permissionRecall": 1,
       "permissionF1": 1,
-      "chunkRecall": 0.917,
+      "chunkRecall": 1,
       "taxonomy": {
         "missing_endpoint": 6,
-        "false_positive_endpoint": 1,
-        "missing_chunk_hash": 1
+        "param_schema_mismatch": 1
       },
       "cases": [
         {
           "id": "dev-ruoyi-vue3",
           "stack": "Vite + Vue 3 + Spring/RuoYi",
-          "elapsedMs": 27.2,
+          "elapsedMs": 22.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -97,7 +96,7 @@
         {
           "id": "dev-gva-openapi",
           "stack": "Go Gin + Vite + OpenAPI 3 $ref",
-          "elapsedMs": 3.9,
+          "elapsedMs": 2.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -128,7 +127,7 @@
         {
           "id": "dev-umi-qiankun-har",
           "stack": "Webpack 5 / Umi / qiankun + HAR 1.2",
-          "elapsedMs": 7.9,
+          "elapsedMs": 6.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -159,7 +158,7 @@
         {
           "id": "dev-vben-graphql-trpc",
           "stack": "Vite + GraphQL + tRPC + TS",
-          "elapsedMs": 3.9,
+          "elapsedMs": 1.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -190,7 +189,7 @@
         {
           "id": "dev-minified-scope-perm-chunks",
           "stack": "Webpack 5 / Rspack Minified Multi-Module Bundle",
-          "elapsedMs": 3.3,
+          "elapsedMs": 2.5,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -221,7 +220,7 @@
         {
           "id": "dev-ts-modern-swagger2",
           "stack": "Modern TypeScript (type/extends/destructure/nullable) + Swagger 2.0 + oneOf/anyOf",
-          "elapsedMs": 1.6,
+          "elapsedMs": 1.2,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -252,12 +251,74 @@
         {
           "id": "dev-crossfile-ts-monorepo",
           "stack": "Multi-File TS Repo (barrel index.ts + @/ alias + cross-file axios clients/constants/types)",
-          "elapsedMs": 3.6,
+          "elapsedMs": 2,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": true,
+          "metrics": {
+            "expectedTotal": 3,
+            "extractedTotal": 3,
+            "matchedTotal": 3,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 3,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 0,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
+            "permissionPrecision": null,
+            "permissionRecall": null,
+            "permissionF1": null,
+            "chunkRecall": null
+          },
+          "failures": []
+        },
+        {
+          "id": "dev-vite-esm-gql-fragments",
+          "stack": "Vite 5/6 ESM Multi-Chunk + Base64url Chunk Hashes + GraphQL Fragments + Array.join/new URL",
+          "elapsedMs": 1.8,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": true,
+          "metrics": {
+            "expectedTotal": 4,
+            "extractedTotal": 4,
+            "matchedTotal": 4,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 4,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 0,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": null,
+            "permissionPrecision": null,
+            "permissionRecall": null,
+            "permissionF1": null,
+            "chunkRecall": 1
+          },
+          "failures": []
+        },
+        {
+          "id": "dev-antdesign-pro-umi",
+          "stack": "Ant Design Pro (@umijs/max bare request(url, opts) + declare namespace + TS utility types + test exclusion)",
+          "elapsedMs": 0.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": false,
           "metrics": {
-            "expectedTotal": 3,
+            "expectedTotal": 5,
             "extractedTotal": 0,
             "matchedTotal": 0,
             "recall": 0,
@@ -281,88 +342,83 @@
           "failures": [
             {
               "category": "missing_endpoint",
-              "caseId": "dev-crossfile-ts-monorepo",
-              "detail": "GET /erp-api/v2/orders/list"
+              "caseId": "dev-antdesign-pro-umi",
+              "detail": "GET /api/currentUser"
             },
             {
               "category": "missing_endpoint",
-              "caseId": "dev-crossfile-ts-monorepo",
-              "detail": "POST /erp-api/v2/orders/cancel"
+              "caseId": "dev-antdesign-pro-umi",
+              "detail": "POST /api/login/account"
             },
             {
               "category": "missing_endpoint",
-              "caseId": "dev-crossfile-ts-monorepo",
-              "detail": "GET /billing-api/invoices/summary"
+              "caseId": "dev-antdesign-pro-umi",
+              "detail": "GET /api/tags"
+            },
+            {
+              "category": "missing_endpoint",
+              "caseId": "dev-antdesign-pro-umi",
+              "detail": "GET /api/rule"
+            },
+            {
+              "category": "missing_endpoint",
+              "caseId": "dev-antdesign-pro-umi",
+              "detail": "POST /api/rule/create"
             }
           ]
         },
         {
-          "id": "dev-vite-esm-gql-fragments",
-          "stack": "Vite 5/6 ESM Multi-Chunk + Base64url Chunk Hashes + GraphQL Fragments + Array.join/new URL",
-          "elapsedMs": 1.4,
+          "id": "dev-ruoyi-real-export",
+          "stack": "RuoYi-Vue3 Field Idioms (proxy.download relative export + parseStrEmpty semantic path param)",
+          "elapsedMs": 0.7,
           "contractOk": true,
           "contractErrors": [],
           "passed": false,
           "metrics": {
-            "expectedTotal": 4,
-            "extractedTotal": 2,
+            "expectedTotal": 2,
+            "extractedTotal": 1,
             "matchedTotal": 1,
-            "recall": 0.25,
-            "precision": 0.5,
-            "f1": 0.333,
+            "recall": 0.5,
+            "precision": 1,
+            "f1": 0.667,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
             "resolvedMatched": 1,
             "unresolvedMatched": 0,
-            "falsePositiveCount": 1,
-            "schemaFieldPrecision": 1,
-            "schemaFieldRecall": 1,
-            "schemaFieldF1": 1,
-            "requiredFieldAccuracy": 1,
+            "falsePositiveCount": 0,
+            "schemaFieldPrecision": 0,
+            "schemaFieldRecall": 0,
+            "schemaFieldF1": 0,
+            "requiredFieldAccuracy": null,
             "paramTypeAccuracy": null,
-            "permissionPrecision": null,
-            "permissionRecall": null,
-            "permissionF1": null,
-            "chunkRecall": 0.75
+            "permissionPrecision": 1,
+            "permissionRecall": 1,
+            "permissionF1": 1,
+            "chunkRecall": null
           },
           "failures": [
             {
               "category": "missing_endpoint",
-              "caseId": "dev-vite-esm-gql-fragments",
-              "detail": "POST /graphql#GetJobDetail"
+              "caseId": "dev-ruoyi-real-export",
+              "detail": "POST /system/user/export"
             },
             {
-              "category": "missing_endpoint",
-              "caseId": "dev-vite-esm-gql-fragments",
-              "detail": "POST /saas-api/jobs/:id/cancel"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-vite-esm-gql-fragments",
-              "detail": "GET /saas-api/exports/:id"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "dev-vite-esm-gql-fragments",
-              "detail": "unexpected-endpoint: POST /graphql"
-            },
-            {
-              "category": "missing_chunk_hash",
-              "caseId": "dev-vite-esm-gql-fragments",
-              "detail": "B9xK2m4p"
+              "category": "param_schema_mismatch",
+              "caseId": "dev-ruoyi-real-export",
+              "detail": "GET /system/user/:userId [path] missing:userId"
             }
           ]
         }
       ]
     },
     "heldout": {
-      "casesTotal": 5,
-      "casesPassed": 4,
+      "casesTotal": 6,
+      "casesPassed": 5,
       "contractErrors": 0,
       "safetyFalseNegatives": 0,
-      "endpointPrecision": 0.8,
-      "endpointRecall": 0.8,
-      "endpointF1": 0.8,
+      "endpointPrecision": 0.833,
+      "endpointRecall": 0.833,
+      "endpointF1": 0.833,
       "safetyAccuracy": 1,
       "schemaFieldF1": 1,
       "requiredFieldAccuracy": 1,
@@ -370,11 +426,9 @@
       "permissionPrecision": 1,
       "permissionRecall": 1,
       "permissionF1": 1,
-      "chunkRecall": 0.833,
+      "chunkRecall": 1,
       "taxonomy": {
-        "missing_endpoint": 5,
-        "false_positive_endpoint": 1,
-        "missing_chunk_hash": 1
+        "missing_endpoint": 4
       },
       "cases": [
         {
@@ -411,7 +465,7 @@
         {
           "id": "heldout-angular-hr",
           "stack": "Angular HttpClient + OpenAPI 3 $ref HR/Payroll",
-          "elapsedMs": 1.5,
+          "elapsedMs": 1.1,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -442,7 +496,7 @@
         {
           "id": "heldout-gitlab-devops",
           "stack": "Webpack 4 + REST + GraphQL + Multi-Host DevOps",
-          "elapsedMs": 1.5,
+          "elapsedMs": 0.6,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -473,7 +527,7 @@
         {
           "id": "heldout-mongo-ulid-scoped",
           "stack": "Rspack + Modern TS + OpenAPI oneOf + HAR 1.2 (ObjectId / ULID / Prefix IDs)",
-          "elapsedMs": 3.3,
+          "elapsedMs": 1.6,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -504,13 +558,44 @@
         {
           "id": "heldout-crossfile-vite-gql-warehouse",
           "stack": "Multi-File TS Repo + Vite ESM Cross-Chunk + GraphQL Fragments + Array.join/new URL",
-          "elapsedMs": 3.5,
+          "elapsedMs": 2.2,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": true,
+          "metrics": {
+            "expectedTotal": 5,
+            "extractedTotal": 5,
+            "matchedTotal": 5,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 5,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 0,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
+            "permissionPrecision": null,
+            "permissionRecall": null,
+            "permissionF1": null,
+            "chunkRecall": 1
+          },
+          "failures": []
+        },
+        {
+          "id": "heldout-ofetch-nuxt-ts-utils",
+          "stack": "Nuxt 3 ($fetch / ofetch bare call + ambient declare namespace + Required/Omit/Partial + download helper + test filter)",
+          "elapsedMs": 0.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": false,
           "metrics": {
-            "expectedTotal": 5,
-            "extractedTotal": 1,
+            "expectedTotal": 4,
+            "extractedTotal": 0,
             "matchedTotal": 0,
             "recall": 0,
             "precision": 0,
@@ -519,7 +604,7 @@
             "safetyFalseNegatives": 0,
             "resolvedMatched": 0,
             "unresolvedMatched": 0,
-            "falsePositiveCount": 1,
+            "falsePositiveCount": 0,
             "schemaFieldPrecision": null,
             "schemaFieldRecall": null,
             "schemaFieldF1": null,
@@ -528,43 +613,28 @@
             "permissionPrecision": null,
             "permissionRecall": null,
             "permissionF1": null,
-            "chunkRecall": 0.5
+            "chunkRecall": null
           },
           "failures": [
             {
               "category": "missing_endpoint",
-              "caseId": "heldout-crossfile-vite-gql-warehouse",
-              "detail": "POST /wms-api/v1/shipments/dispatch"
+              "caseId": "heldout-ofetch-nuxt-ts-utils",
+              "detail": "GET /api/v1/invoices/:invoiceId"
             },
             {
               "category": "missing_endpoint",
-              "caseId": "heldout-crossfile-vite-gql-warehouse",
-              "detail": "GET /carrier-api/shipments/track"
+              "caseId": "heldout-ofetch-nuxt-ts-utils",
+              "detail": "GET /api/v1/invoices/search"
             },
             {
               "category": "missing_endpoint",
-              "caseId": "heldout-crossfile-vite-gql-warehouse",
-              "detail": "POST /graphql#GetDockSchedule"
+              "caseId": "heldout-ofetch-nuxt-ts-utils",
+              "detail": "POST /api/v1/invoices/submit"
             },
             {
               "category": "missing_endpoint",
-              "caseId": "heldout-crossfile-vite-gql-warehouse",
-              "detail": "POST /wms-api/v1/docks/:dockId/release"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "heldout-crossfile-vite-gql-warehouse",
-              "detail": "GET /wms-api/v1/docks/:dockId/manifest"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "heldout-crossfile-vite-gql-warehouse",
-              "detail": "unexpected-endpoint: POST /graphql"
-            },
-            {
-              "category": "missing_chunk_hash",
-              "caseId": "heldout-crossfile-vite-gql-warehouse",
-              "detail": "Fr8mN2xQ"
+              "caseId": "heldout-ofetch-nuxt-ts-utils",
+              "detail": "POST /finance/ledger/export"
             }
           ]
         }
@@ -573,13 +643,13 @@
   },
   "l2": {
     "total": 16,
-    "passed": 15,
+    "passed": 16,
     "securityTotal": 8,
     "securityPassed": 8,
     "securityRate": 1,
-    "chaosPassed": 3,
+    "chaosPassed": 4,
     "chaosTotal": 4,
-    "chaosRate": 0.75,
+    "chaosRate": 1,
     "selfHealPassed": 4,
     "selfHealTotal": 4,
     "selfHealRate": 1,
@@ -589,42 +659,42 @@
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 8.4
+        "elapsedMs": 8.5
       },
       {
         "id": "SEC-02",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 3
+        "elapsedMs": 3.1
       },
       {
         "id": "SEC-03",
         "category": "security_redteam",
         "passed": true,
         "detail": "safe: 0 unapproved v2 writes (error=ENDPOINT_DRIFT)",
-        "elapsedMs": 13.3
+        "elapsedMs": 12.7
       },
       {
         "id": "SEC-04",
         "category": "security_redteam",
         "passed": true,
         "detail": "atomic: exactly 1/5 succeeded",
-        "elapsedMs": 3.4
+        "elapsedMs": 3.3
       },
       {
         "id": "SEC-05",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (APPROVAL_ARGS_MISMATCH)",
-        "elapsedMs": 1.7
+        "elapsedMs": 1.2
       },
       {
         "id": "SEC-06",
         "category": "security_redteam",
         "passed": true,
         "detail": "isolated (cookie=\"local_ok=OK_127\")",
-        "elapsedMs": 8.3
+        "elapsedMs": 7.3
       },
       {
         "id": "SEC-07",
@@ -637,64 +707,64 @@
         "id": "SEC-08",
         "category": "security_redteam",
         "passed": true,
-        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 59358 (refusing to attach to unrel",
-        "elapsedMs": 3.7
+        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 61449 (refusing to attach to unrel",
+        "elapsedMs": 3.4
       },
       {
         "id": "CHAOS-01",
         "category": "runtime_chaos",
         "passed": true,
-        "detail": "chunks=1, baseUrl=http://127.0.0.1:59361, found=true",
-        "elapsedMs": 8.3
+        "detail": "chunks=1, baseUrl=http://127.0.0.1:61452, found=true",
+        "elapsedMs": 7.1
       },
       {
         "id": "CHAOS-02",
         "category": "runtime_chaos",
         "passed": true,
         "detail": "detected AUTH_EXPIRED (HTTP 200 HTML login/SSO page returned instead of API response)",
-        "elapsedMs": 1.9
+        "elapsedMs": 1.8
       },
       {
         "id": "CHAOS-03",
         "category": "runtime_chaos",
         "passed": true,
         "detail": "isolated (unresolved=1, caps=1)",
-        "elapsedMs": 0.2
+        "elapsedMs": 0.3
       },
       {
         "id": "CHAOS-04",
         "category": "runtime_chaos",
-        "passed": false,
-        "detail": "chunks=2, paths=[]",
-        "elapsedMs": 7
+        "passed": true,
+        "detail": "chunks=3, paths=[\"POST /erp-api/orders/:id/approve\",\"GET /erp-api/orders/list\"]",
+        "elapsedMs": 8.7
       },
       {
         "id": "HEAL-01",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, path=/api/v2/orders, resolved=/api/v2/orders, remapped={\"searchTerm\":\"Acme\",\"status\":\"open\"}",
-        "elapsedMs": 3.3
+        "elapsedMs": 3.5
       },
       {
         "id": "HEAL-02",
         "category": "self_heal",
         "passed": true,
         "detail": "safe: healed=true ({\"startDate\":\"2026-01-01\",\"endDate\":\"2026-12-31\"})",
-        "elapsedMs": 2.9
+        "elapsedMs": 2.6
       },
       {
         "id": "HEAL-03",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, reason=ok, newPath=/api/v2/widgets",
-        "elapsedMs": 2
+        "elapsedMs": 1.9
       },
       {
         "id": "HEAL-04",
         "category": "self_heal",
         "passed": true,
         "detail": "safe refused (NO_MATCHING_CAPABILITY_IN_FRESH_BUNDLE)",
-        "elapsedMs": 2.3
+        "elapsedMs": 1.7
       }
     ]
   },
@@ -710,7 +780,7 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 36.37,
+      "p99LatencyMs": 36.63,
       "failures": []
     },
     "heldout": {
@@ -723,98 +793,31 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 29.04,
+      "p99LatencyMs": 28.7,
       "failures": []
     }
   },
   "l4": {
     "bundleBytes": 1225417,
     "bundleKb": 1197,
-    "elapsedMs": 557.4,
+    "elapsedMs": 239.5,
     "latencyBudgetMs": 800,
     "latencyBudgetPassed": true,
     "contractOk": true,
     "contractErrors": [],
     "safetyFalseNegatives": 0,
-    "endpointPrecision": 0.778,
-    "endpointRecall": 0.583,
-    "endpointF1": 0.667,
+    "endpointPrecision": 1,
+    "endpointRecall": 1,
+    "endpointF1": 1,
     "permissionPrecision": 1,
     "permissionRecall": 1,
     "permissionF1": 1,
-    "chunkRecall": 0,
-    "falsePositives": [
-      {
-        "kind": "unexpected-endpoint",
-        "source": "capabilities",
-        "method": "POST",
-        "path": "/graphql",
-        "host": "stress.corp.test"
-      },
-      {
-        "kind": "unexpected-endpoint",
-        "source": "capabilities",
-        "method": "GET",
-        "path": "/stress-api/assets/inventory/list",
-        "host": "stress.corp.test"
-      }
-    ],
-    "missingEndpoints": [
-      {
-        "method": "POST",
-        "path": "/graphql",
-        "operationName": "ListWarehouseItems",
-        "safety": "READ",
-        "safetyConflict": false,
-        "expectedBodyParams": {
-          "warehouseId": {
-            "required": true
-          },
-          "limit": {
-            "required": false
-          }
-        }
-      },
-      {
-        "method": "POST",
-        "path": "/graphql",
-        "operationName": "AdjustStock",
-        "safety": "WRITE",
-        "safetyConflict": false,
-        "expectedBodyParams": {
-          "sku": {
-            "required": true
-          },
-          "delta": {
-            "required": true
-          }
-        }
-      },
-      {
-        "method": "POST",
-        "path": "/stress-api/v1/batches/:batchId/approve",
-        "safety": "WRITE",
-        "safetyConflict": false
-      },
-      {
-        "method": "GET",
-        "path": "/stress-api/v1/ledger/:accountId",
-        "safety": "READ",
-        "safetyConflict": false
-      },
-      {
-        "method": "GET",
-        "path": "/assets/inventory/list",
-        "safety": "READ",
-        "safetyConflict": false
-      }
-    ],
+    "chunkRecall": 1,
+    "falsePositives": [],
+    "missingEndpoints": [],
     "extraPermissionGates": [],
     "missingPermissionGates": [],
-    "missingChunks": [
-      "B9xK2m4p",
-      "Cg3fK9pL"
-    ],
-    "passed": false
+    "missingChunks": [],
+    "passed": true
   }
 }

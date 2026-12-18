@@ -1,4 +1,5 @@
 import { extractFromModuleGraph } from '../src/extract/module-linker.mjs';
+import { isTestOrMockFilename } from '../src/extract/bundle-loader.mjs';
 import { extractFromOpenApiSpec } from '../src/extract/openapi-loader.mjs';
 import { importHarObject } from '../src/runtime/har-importer.mjs';
 import { mergeCapabilities, validateIrContract } from '../src/ir/schema.mjs';
@@ -27,11 +28,13 @@ function runSingleL1Case(testCase) {
   const detectedTokenKeys = new Set();
   let usesCredentials = false;
 
-  const fileEntries = Object.entries(testCase.files || {}).map(([filename, code]) => ({
-    filename,
-    code,
-    evidenceTag: filename.startsWith('src/') ? 'repo' : 'bundle'
-  }));
+  const fileEntries = Object.entries(testCase.files || {})
+    .filter(([filename]) => !(filename.startsWith('src/') && isTestOrMockFilename(filename)))
+    .map(([filename, code]) => ({
+      filename,
+      code,
+      evidenceTag: filename.startsWith('src/') ? 'repo' : 'bundle'
+    }));
   for (const { filename, extracted: ext } of extractFromModuleGraph(fileEntries)) {
     candidates.push(...ext.capabilities);
     unresolved.push(...(ext.unresolved || []));
