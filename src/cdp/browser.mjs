@@ -4,6 +4,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { extractPrincipalFromPayload, mergePrincipals } from '../runtime/capability-graph.mjs';
+import { buildCookieHeaderForUrl } from '../runtime/session-store.mjs';
 import { extractFromCode } from '../extract/ast-extractor.mjs';
 import { isVendorFilename } from '../extract/bundle-loader.mjs';
 import { connectWebSocket } from './ws-client.mjs';
@@ -221,7 +222,8 @@ export async function attachCdpBrowser({
   port = 9222,
   targetUrlMatch = '',
   forcePageLevel = false,
-  waitForDebuggerOnStart = false
+  waitForDebuggerOnStart = false,
+  allowBlankFallback = false
 } = {}) {
   const [listRes, verRes] = await Promise.all([
     fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(4000) }),
@@ -239,8 +241,30 @@ export async function attachCdpBrowser({
     return t.type === 'page' || t.type === 'iframe';
   };
   const pages = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl && isDebuggableHttpTarget(t));
-  const chosen =
-    (targetUrlMatch ? pages.find((t) => String(t.url || '').includes(targetUrlMatch)) : null) || pages[0];
+  let chosen = null;
+  if (targetUrlMatch) {
+    chosen = pages.find((t) => String(t.url || '').includes(targetUrlMatch)) || null;
+    if (!chosen && allowBlankFallback) {
+      chosen = pages.find((t) => isSandboxBlankUrl(t.url) || /^chrome:\/\/newtab/i.test(String(t.url || ''))) || null;
+    }
+    if (!chosen) {
+      const openTabs = pages.map((p) => {
+        try {
+          return new URL(String(p.url || '')).origin;
+        } catch {
+          return String(p.url || 'unknown');
+        }
+      });
+      /** @type {Error & { code?: string }} */
+      const err = new Error(
+        `CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching "${targetUrlMatch}" on port ${port} (refusing to attach to unrelated tabs: [${openTabs.join(', ') || 'none'}]). Open the target portal tab first or pass --navigate <url>.`
+      );
+      err.code = 'CDP_TARGET_TAB_NOT_FOUND';
+      throw err;
+    }
+  } else {
+    chosen = pages[0] || null;
+  }
   if (!chosen) {
     throw new Error(`No debuggable Chrome page tab found on port ${port}`);
   }
@@ -953,29 +977,6 @@ function getHeaderCaseInsensitive(headers, name) {
   return '';
 }
 
-function buildCookieHeaderForUrl(cookies, urlStr) {
-  if (!Array.isArray(cookies) || cookies.length === 0) return '';
-  let parsed;
-  try {
-    parsed = new URL(urlStr);
-  } catch {
-    return '';
-  }
-  const host = parsed.hostname.toLowerCase();
-  const pathname = parsed.pathname || '/';
-  const matched = [];
-  for (const c of cookies) {
-    if (!c?.name) continue;
-    const dom = String(c.domain || '').toLowerCase().replace(/^\./, '');
-    const domainOk = !dom || host === dom || host.endsWith(`.${dom}`);
-    const pathOk = !c.path || pathname.startsWith(c.path);
-    if (domainOk && pathOk) {
-      matched.push(`${c.name}=${c.value}`);
-    }
-  }
-  return matched.join('; ');
-}
-
 /**
  * Capture live XHR/Fetch network traffic + authenticated session cookies/CSRF/storage tokens via CDP.
  * Supports:
@@ -1008,7 +1009,8 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         port: Number(options.attachPort),
         targetUrlMatch: origin,
         forcePageLevel: Boolean(options.forcePageLevel),
-        waitForDebuggerOnStart: Boolean(options.waitForDebuggerOnStart)
+        waitForDebuggerOnStart: Boolean(options.waitForDebuggerOnStart),
+        allowBlankFallback: Boolean(options.navigateUrl)
       })
     : await launchCdpBrowser({
         headed: Boolean(options.headed),
@@ -1096,7 +1098,8 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     reconnectPromise = attachCdpBrowser({
       port: Number(options.attachPort),
       targetUrlMatch: origin,
-      forcePageLevel: true
+      forcePageLevel: true,
+      allowBlankFallback: Boolean(options.navigateUrl)
     })
       .then((fallbackBrowser) => {
         if (closingIntentionally) {

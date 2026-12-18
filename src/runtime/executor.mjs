@@ -271,7 +271,84 @@ export function findCompanionReadDetailCap(ir, writeCap, args = {}) {
   return { detailCap, readArgs: { [detailParamName]: entityId } };
 }
 
-async function buildRequestSpec(ir, cap, rawArgs = {}) {
+const SENSITIVE_BASENAME_RE =
+  /^(session\.json|\.env(?:\..+)?|id_rsa|id_ed25519|id_ecdsa|authorized_keys|known_hosts|credentials|passwd|shadow|\.npmrc|\.netrc|\.pypirc|\.zshrc|\.bashrc|\.bash_profile|\.profile)$/i;
+const SENSITIVE_DIR_SEGMENT_RE = /^(?:\.ssh|\.aws|\.gnupg|\.kube|\.git)$/i;
+const SENSITIVE_SYSTEM_PREFIX_RE = /^(?:\/etc\/|\/private\/etc\/|\/proc\/|\/sys\/|[a-z]:\\windows\\system32\\)/i;
+
+function fsSandboxError(message) {
+  /** @type {Error & { code?: string }} */
+  const err = new Error(message);
+  err.code = 'FS_SANDBOX_VIOLATION';
+  return err;
+}
+
+async function resolveRealOrNearestParent(absPath) {
+  try {
+    return await fs.realpath(absPath);
+  } catch {
+    const parent = path.dirname(absPath);
+    if (parent === absPath) return absPath;
+    const realParent = await resolveRealOrNearestParent(parent);
+    return path.join(realParent, path.basename(absPath));
+  }
+}
+
+function isPathInsideDir(targetPath, rootDir) {
+  const normTarget = path.resolve(targetPath);
+  const normRoot = path.resolve(rootDir);
+  return normTarget === normRoot || normTarget.startsWith(normRoot + path.sep);
+}
+
+/**
+ * Enforce local filesystem safety boundaries for multipart uploads (`filePath`) and
+ * binary/CSV exports (`saveToPath` / `__saveToPath`).
+ * Always blocks sensitive credential/system paths; when `allowedDirs` is provided
+ * (mandatory in MCP mode), strictly confines access inside those realpath-resolved roots.
+ */
+async function validateLocalFsPath(rawPath, { mode = 'read', allowedDirs = null } = {}) {
+  const raw = String(rawPath || '').trim();
+  if (!raw || raw.includes('\0')) {
+    throw fsSandboxError(`Invalid local ${mode} path`);
+  }
+  const abs = path.resolve(raw);
+  const realTarget = await resolveRealOrNearestParent(abs);
+  const normUnix = realTarget.split(path.sep).join('/');
+  const base = path.basename(realTarget);
+  const segments = realTarget.split(path.sep).filter(Boolean);
+
+  if (SENSITIVE_BASENAME_RE.test(base) || SENSITIVE_SYSTEM_PREFIX_RE.test(normUnix)) {
+    throw fsSandboxError(`Security block: local ${mode} access to sensitive file "${base}" is forbidden`);
+  }
+  if (segments.some((s) => SENSITIVE_DIR_SEGMENT_RE.test(s))) {
+    throw fsSandboxError(`Security block: local ${mode} access inside protected directory is forbidden`);
+  }
+
+  let matchedAllowedRoot = false;
+  if (Array.isArray(allowedDirs)) {
+    if (allowedDirs.length === 0) {
+      throw fsSandboxError(`Security block: local filesystem ${mode} is disabled in sandbox mode`);
+    }
+    for (const dir of allowedDirs) {
+      const realRoot = await resolveRealOrNearestParent(path.resolve(dir));
+      if (isPathInsideDir(realTarget, realRoot)) {
+        matchedAllowedRoot = true;
+        break;
+      }
+    }
+    if (!matchedAllowedRoot) {
+      throw fsSandboxError(`Security block: local ${mode} path "${raw}" escapes allowed sandbox directories`);
+    }
+  }
+
+  // Block touching internal ~/.webgraft state (apps/*/session.json, approvals/, audit.jsonl) unless inside an explicitly allowed sandbox root (e.g. downloads/)
+  if (!matchedAllowedRoot && segments.some((s) => s.toLowerCase() === '.webgraft')) {
+    throw fsSandboxError(`Security block: direct ${mode} access to .webgraft internal state is forbidden`);
+  }
+  return realTarget;
+}
+
+async function buildRequestSpec(ir, cap, rawArgs = {}, fsPolicy = {}) {
   const baseUrl = resolveApiOrigin(ir, cap);
   if (!baseUrl) throw new Error('Capability IR missing target.baseUrl');
 
@@ -284,6 +361,12 @@ async function buildRequestSpec(ir, cap, rawArgs = {}) {
       continue;
     }
     args[aliases[k] || k] = v;
+  }
+  if (saveToPath) {
+    saveToPath = await validateLocalFsPath(saveToPath, {
+      mode: 'write',
+      allowedDirs: fsPolicy.allowedWriteDirs ?? null
+    });
   }
 
   let resolvedPath = cap.pathTemplate;
@@ -353,7 +436,10 @@ async function buildRequestSpec(ir, cap, rawArgs = {}) {
           let bytesBuf;
           let fname = v.filename || 'upload.bin';
           if (v.filePath) {
-            const resolvedFile = path.resolve(String(v.filePath));
+            const resolvedFile = await validateLocalFsPath(String(v.filePath), {
+              mode: 'read',
+              allowedDirs: fsPolicy.allowedReadDirs ?? null
+            });
             bytesBuf = await fs.readFile(resolvedFile);
             fname = v.filename || path.basename(resolvedFile);
           } else {
@@ -650,6 +736,8 @@ export async function executeCapability({
   autoHeal = true,
   autoFallbackToPageFetch = true,
   pageFetchPool = null,
+  allowedReadDirs = null,
+  allowedWriteDirs = null,
   onPersistIr = null,
   onRefreshAuth = null,
   auditLogPath = null
@@ -708,7 +796,32 @@ export async function executeCapability({
     return gateFail;
   }
 
-  const reqSpec = await buildRequestSpec(ir, cap, args);
+  let reqSpec;
+  try {
+    reqSpec = await buildRequestSpec(ir, cap, args, { allowedReadDirs, allowedWriteDirs });
+  } catch (err) {
+    if (err?.code === 'FS_SANDBOX_VIOLATION') {
+      const fsBlock = {
+        ok: false,
+        blockedBySafetyGate: true,
+        error: 'FS_SANDBOX_VIOLATION',
+        capabilityId: cap.id,
+        safety: cap.safety,
+        message: err.message,
+        latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+      };
+      await appendAuditLog(auditLogPath, {
+        ts: new Date().toISOString(),
+        event: 'FS_SANDBOX_VIOLATION',
+        capabilityId: cap.id,
+        safety: cap.safety,
+        ok: false,
+        latencyMs: fsBlock.latencyMs
+      });
+      return fsBlock;
+    }
+    throw err;
+  }
   const preview = {
     method: reqSpec.method,
     url: reqSpec.url,
@@ -736,7 +849,7 @@ export async function executeCapability({
         : {}),
       ...(cap.headers || {})
     };
-    const headers = buildAuthHeaders(activeSession, extraHeaders);
+    const headers = buildAuthHeaders(activeSession, extraHeaders, { url: spec.url });
     const usePageFetch = forcePageFetch || cap.mode === 'page-fetch';
 
     if (usePageFetch) {
@@ -1035,6 +1148,7 @@ export async function executeCapability({
         const ticket = await createApprovalTicket({
           storeDir: approvalStoreDir,
           capability: cap,
+          origin: resolveApiOrigin(ir, cap),
           args,
           preview,
           reason,
@@ -1078,6 +1192,7 @@ export async function executeCapability({
         storeDir: approvalStoreDir,
         ticketId: approvalTicketId,
         capability: cap,
+        origin: resolveApiOrigin(ir, cap),
         args
       });
       if (!check.ok) {
@@ -1151,7 +1266,7 @@ export async function executeCapability({
     const sessionCap = ir.capabilities.find((c) => /\/session$/i.test(c.pathTemplate) && c.method === 'GET');
     if (sessionCap && activeSession) {
       const probeUrl = new URL(sessionCap.pathTemplate, ir.target.baseUrl).toString();
-      const probeRes = await fetch(probeUrl, { headers: buildAuthHeaders(activeSession) }).catch(() => null);
+      const probeRes = await fetch(probeUrl, { headers: buildAuthHeaders(activeSession, {}, { url: probeUrl }) }).catch(() => null);
       if (probeRes?.ok) {
         const probeJson = await probeRes.json().catch(() => null);
         if (probeJson?.csrfToken) {
@@ -1178,7 +1293,9 @@ export async function executeCapability({
   }
 
   // 2. Bundle-Diff Self-Healing on ENDPOINT_DRIFT (404) or SCHEMA_DRIFT (400)
-  if (anomaly && (anomaly.kind === 'ENDPOINT_DRIFT' || anomaly.kind === 'SCHEMA_DRIFT') && autoHeal) {
+  // SECURITY INVARIANT: NEVER auto-heal and fire a second mutating WRITE request after human approval!
+  // Approved writes are bound to the exact pre-drift path + args; drift on WRITE must fail closed for fresh approval.
+  if (anomaly && (anomaly.kind === 'ENDPOINT_DRIFT' || anomaly.kind === 'SCHEMA_DRIFT') && autoHeal && !capIsMutating) {
     const healed = await healCapabilityFromBundleDiff({
       ir,
       capability: cap,
@@ -1187,7 +1304,7 @@ export async function executeCapability({
     });
     if (healed.healed) {
       if (typeof onPersistIr === 'function') await onPersistIr(ir);
-      const retrySpec = await buildRequestSpec(ir, cap, healed.remappedArgs);
+      const retrySpec = await buildRequestSpec(ir, cap, healed.remappedArgs, { allowedReadDirs, allowedWriteDirs });
       attempt = await sendOnce(retrySpec, activeSession);
       anomaly = detectResponseAnomaly(attempt.status, attempt.data, ir.envelope);
       healReport = {

@@ -71,13 +71,56 @@ export function mergeSessions(prevSession, nextSession) {
   };
 }
 
-export function buildAuthHeaders(session, extra = {}) {
+export function buildCookieHeaderForUrl(cookies, urlStr, defaultOrigin = '') {
+  if (!Array.isArray(cookies) || cookies.length === 0) return '';
+  let parsed;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return '';
+  }
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname || '/';
+  const nowSec = Date.now() / 1000;
+  let defaultHost = '';
+  if (defaultOrigin) {
+    try {
+      defaultHost = new URL(defaultOrigin).hostname.toLowerCase();
+    } catch {
+      defaultHost = '';
+    }
+  }
+  const matched = [];
+  for (const c of cookies) {
+    if (!c?.name) continue;
+    if (typeof c.expires === 'number' && c.expires > 0 && c.expires < nowSec) continue;
+    if (c.secure === true && parsed.protocol !== 'https:' && host !== '127.0.0.1' && host !== 'localhost') continue;
+    const rawDom = String(c.domain || '').toLowerCase().replace(/^\./, '');
+    const effectiveDom = rawDom || defaultHost;
+    const domainOk = !effectiveDom || host === effectiveDom || host.endsWith(`.${effectiveDom}`);
+    const cPath = String(c.path || '/');
+    const normPath = cPath.length > 1 && cPath.endsWith('/') ? cPath.slice(0, -1) : cPath;
+    const pathOk =
+      normPath === '/' ||
+      pathname === normPath ||
+      pathname.startsWith(`${normPath}/`);
+    if (domainOk && pathOk) {
+      matched.push(`${c.name}=${c.value}`);
+    }
+  }
+  return matched.join('; ');
+}
+
+export function buildAuthHeaders(session, extra = {}, options = {}) {
   /** @type {Record<string, any>} */
   const headers = { ...extra };
   if (!session) return headers;
 
   if (Array.isArray(session.cookies) && session.cookies.length > 0) {
-    headers.cookie = session.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    const cookieHeader = options?.url
+      ? buildCookieHeaderForUrl(session.cookies, options.url, session.origin || '')
+      : session.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    if (cookieHeader) headers.cookie = cookieHeader;
   }
   if (session.bearerToken) {
     headers.authorization = `Bearer ${session.bearerToken}`;

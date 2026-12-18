@@ -39,6 +39,42 @@ function scoreCandidateMatch(oldCap, newCap) {
   return score;
 }
 
+const PARAM_SYNONYM_GROUPS = [
+  ['from', 'start', 'begin', 'since', 'min'],
+  ['to', 'end', 'finish', 'until', 'max'],
+  ['keyword', 'query', 'search', 'searchterm', 'q', 'term'],
+  ['page', 'pageno', 'pagenum', 'current'],
+  ['size', 'pagesize', 'limit', 'perpage']
+];
+
+function paramWordTokens(name) {
+  return String(name || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function semanticParamScore(oldKey, oldMeta, newKey, newMeta) {
+  if (oldMeta?.type && newMeta?.type && oldMeta.type !== 'unknown' && newMeta.type !== 'unknown' && oldMeta.type !== newMeta.type) {
+    return -1;
+  }
+  const aTokens = paramWordTokens(oldKey);
+  const bTokens = paramWordTokens(newKey);
+  const aSet = new Set(aTokens);
+  const bSet = new Set(bTokens);
+  let score = 0;
+  for (const t of aSet) {
+    if (bSet.has(t)) score += 2;
+  }
+  for (const group of PARAM_SYNONYM_GROUPS) {
+    const aHas = aTokens.some((t) => group.includes(t)) || group.includes(oldKey.toLowerCase());
+    const bHas = bTokens.some((t) => group.includes(t)) || group.includes(newKey.toLowerCase());
+    if (aHas && bHas) score += 4;
+  }
+  return score;
+}
+
 function inferParamRenames(oldMap = {}, newMap = {}) {
   const oldKeys = Object.keys(oldMap);
   const newKeys = Object.keys(newMap);
@@ -46,15 +82,37 @@ function inferParamRenames(oldMap = {}, newMap = {}) {
   const added = newKeys.filter((k) => !oldKeys.includes(k));
 
   const renames = {};
+  if (removed.length === 0 || added.length === 0) {
+    return { renames, ambiguous: false };
+  }
   if (removed.length === 1 && added.length === 1) {
+    const oldMeta = oldMap[removed[0]];
+    const newMeta = newMap[added[0]];
+    if (oldMeta?.type && newMeta?.type && oldMeta.type !== 'unknown' && newMeta.type !== 'unknown' && oldMeta.type !== newMeta.type) {
+      return { renames: {}, ambiguous: true };
+    }
     renames[removed[0]] = added[0];
-    return renames;
+    return { renames, ambiguous: false };
   }
-  // Multi-key heuristic: match by shared type or positional alignment
-  for (let i = 0; i < Math.min(removed.length, added.length); i++) {
-    renames[removed[i]] = added[i];
+
+  // Multi-key rename: NEVER blindly zip by array position! Require unambiguous semantic match.
+  const usedAdded = new Set();
+  for (const rk of removed) {
+    const scored = added
+      .filter((ak) => !usedAdded.has(ak))
+      .map((ak) => ({ ak, score: semanticParamScore(rk, oldMap[rk], ak, newMap[ak]) }))
+      .filter((x) => x.score >= 4)
+      .sort((a, b) => b.score - a.score);
+    if (scored.length === 0) {
+      return { renames: {}, ambiguous: true };
+    }
+    if (scored.length > 1 && scored[0].score === scored[1].score) {
+      return { renames: {}, ambiguous: true };
+    }
+    renames[rk] = scored[0].ak;
+    usedAdded.add(scored[0].ak);
   }
-  return renames;
+  return { renames, ambiguous: false };
 }
 
 /**
@@ -64,17 +122,17 @@ function inferParamRenames(oldMap = {}, newMap = {}) {
  * and returns remapped invocation arguments — ZERO UI clicking required!
  */
 export async function healCapabilityFromBundleDiff({ ir, capability, args = {}, session = null }) {
-  const baseUrl = ir.target?.baseUrl;
-  if (!baseUrl) {
+  const targetOrigin = capability?.origin || ir.target?.baseUrl;
+  if (!targetOrigin) {
     return { healed: false, reason: 'NO_TARGET_BASE_URL' };
   }
 
   const startedAt = performance.now();
-  const freshBundle = await analyzeLiveUrl(baseUrl, {
-    headers: buildAuthHeaders(session)
+  const freshBundle = await analyzeLiveUrl(targetOrigin, {
+    headers: buildAuthHeaders(session, {}, { url: targetOrigin })
   });
   const freshIr = mergeCapabilities(freshBundle.capabilities, {
-    baseUrl,
+    baseUrl: targetOrigin,
     apiBaseUrls: freshBundle.baseUrls,
     unresolved: freshBundle.unresolved,
     prefixHints: freshBundle.prefixHints,
@@ -103,9 +161,16 @@ export async function healCapabilityFromBundleDiff({ ir, capability, args = {}, 
     };
   }
 
-  const queryRenames = inferParamRenames(capability.queryParams, bestMatch.queryParams);
-  const bodyRenames = inferParamRenames(capability.bodyParams, bestMatch.bodyParams);
-  const allRenames = { ...queryRenames, ...bodyRenames };
+  const queryRenameRes = inferParamRenames(capability.queryParams, bestMatch.queryParams);
+  const bodyRenameRes = inferParamRenames(capability.bodyParams, bestMatch.bodyParams);
+  if (queryRenameRes.ambiguous || bodyRenameRes.ambiguous) {
+    return {
+      healed: false,
+      reason: 'AMBIGUOUS_MULTI_PARAM_DRIFT',
+      latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+    };
+  }
+  const allRenames = { ...queryRenameRes.renames, ...bodyRenameRes.renames };
 
   const pathChanged = capability.pathTemplate !== bestMatch.pathTemplate;
   const paramsChanged = Object.keys(allRenames).length > 0;
@@ -135,15 +200,21 @@ export async function healCapabilityFromBundleDiff({ ir, capability, args = {}, 
     healedAt: new Date().toISOString()
   };
 
-  // Patch IR in-place
+  // Patch IR in-place (keeping resolvedPathTemplate & runManifest.chunkHashes in sync)
   capability.pathTemplate = bestMatch.pathTemplate;
+  capability.resolvedPathTemplate = bestMatch.resolvedPathTemplate || bestMatch.pathTemplate;
   capability.canonicalKey = bestMatch.canonicalKey;
   capability.queryParams = bestMatch.queryParams;
   capability.bodyParams = bestMatch.bodyParams;
   capability.pathParams = bestMatch.pathParams;
   capability.paramAliases = { ...(capability.paramAliases || {}), ...allRenames };
-  ir.target.bundleHash = freshBundle.bundleHash;
-  ir.target.chunkCount = freshBundle.chunkCount;
+  if (!capability.origin || capability.origin === ir.target?.baseUrl) {
+    ir.target.bundleHash = freshBundle.bundleHash;
+    ir.target.chunkCount = freshBundle.chunkCount;
+  }
+  if (ir.runManifest && freshBundle.chunkHashes) {
+    ir.runManifest.chunkHashes = { ...(ir.runManifest.chunkHashes || {}), ...freshBundle.chunkHashes };
+  }
   ir.healHistory = [...(ir.healHistory || []), diff];
 
   return {

@@ -264,6 +264,9 @@ export async function requestNativeOsApproval({
       }
       return { approved: false, code: 'APPROVAL_DENIED_BY_HUMAN', message: 'User explicitly denied this write action in the approval dialog.' };
     } catch (err) {
+      if (err?.killed || err?.signal === 'SIGTERM') {
+        return { approved: false, code: 'APPROVAL_TIMEOUT', message: 'Human approval dialog timed out (fail-closed).' };
+      }
       return { approved: false, unavailable: true, code: 'OS_DIALOG_UNAVAILABLE', message: err.message };
     }
   }
@@ -318,11 +321,12 @@ export function canonicalizeValue(val) {
  * Cryptographic fingerprint binding an approval ticket to the EXACT capability, HTTP method,
  * resolved URL/path, and canonicalized arguments. Prevents argument tampering after approval.
  */
-export function computeActionFingerprint({ capabilityId, method, pathTemplate, args = {} }) {
+export function computeActionFingerprint({ capabilityId, method, pathTemplate, origin = '', args = {} }) {
   const payload = JSON.stringify({
     capabilityId: String(capabilityId || ''),
     method: String(method || '').toUpperCase(),
     pathTemplate: String(pathTemplate || ''),
+    origin: String(origin || '').trim().toLowerCase(),
     args: canonicalizeValue(args || {})
   });
   return crypto.createHash('sha256').update(payload).digest('hex');
@@ -336,6 +340,7 @@ function ticketFilePath(storeDir, ticketId) {
 export async function createApprovalTicket({
   storeDir,
   capability,
+  origin = '',
   args = {},
   preview = {},
   reason = '',
@@ -346,10 +351,12 @@ export async function createApprovalTicket({
   await fs.mkdir(storeDir, { recursive: true, mode: 0o700 });
   const ticketId = `wg_${crypto.randomBytes(5).toString('hex')}`;
   const now = Date.now();
+  const effectiveOrigin = String(capability.origin || origin || '').trim().toLowerCase();
   const fingerprint = computeActionFingerprint({
     capabilityId: capability.id,
     method: capability.method,
     pathTemplate: capability.pathTemplate,
+    origin: effectiveOrigin,
     args
   });
 
@@ -359,6 +366,7 @@ export async function createApprovalTicket({
     capabilityId: capability.id,
     method: capability.method,
     pathTemplate: capability.pathTemplate,
+    origin: effectiveOrigin || undefined,
     safety: capability.safety,
     safetyConflict: Boolean(capability.safetyConflict),
     schemaCompleteness: schemaCompleteness || capability.schemaCompleteness || undefined,
@@ -439,7 +447,7 @@ export async function decideApprovalTicket({ storeDir, ticketId, decision, decid
  * Strictly verify that a ticket was approved by a human, is not expired or replayed,
  * AND cryptographically matches the exact capability + arguments being executed.
  */
-export async function verifyAndConsumeApproval({ storeDir, ticketId, capability, args = {} }) {
+export async function verifyAndConsumeApproval({ storeDir, ticketId, capability, origin = '', args = {} }) {
   if (!ticketId) {
     return { ok: false, code: 'APPROVAL_MISSING', message: 'Missing human approval ticket ID' };
   }
@@ -466,23 +474,41 @@ export async function verifyAndConsumeApproval({ storeDir, ticketId, capability,
     return { ok: false, code: 'APPROVAL_EXPIRED', message: `Ticket "${ticketId}" expired at ${ticket.expiresAt}` };
   }
 
+  const effectiveOrigin = String(capability.origin || origin || '').trim().toLowerCase();
   const actualFingerprint = computeActionFingerprint({
     capabilityId: capability.id,
     method: capability.method,
     pathTemplate: capability.pathTemplate,
+    origin: effectiveOrigin,
     args
   });
   if (actualFingerprint !== ticket.fingerprint) {
     return {
       ok: false,
       code: 'APPROVAL_ARGS_MISMATCH',
-      message: `Security block: requested action/args do not match human-approved ticket "${ticketId}"!`
+      message: `Security block: requested action/args/origin do not match human-approved ticket "${ticketId}"!`
     };
   }
 
-  // Consume atomically (single-use)
-  ticket.status = 'CONSUMED';
-  ticket.consumedAt = new Date().toISOString();
-  await fs.writeFile(ticketFilePath(storeDir, ticketId), JSON.stringify(ticket, null, 2), { mode: 0o600 });
+  // Consume atomically (single-use) via OS-kernel O_CREAT | O_EXCL claim file to prevent TOCTOU races
+  const safeId = String(ticketId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const claimPath = path.join(storeDir, `${safeId}.consumed.lock`);
+  let claimHandle = null;
+  try {
+    claimHandle = await fs.open(claimPath, 'wx', 0o600);
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      return { ok: false, code: 'APPROVAL_ALREADY_CONSUMED', message: `Ticket "${ticketId}" was already used (single-use)` };
+    }
+    throw err;
+  }
+  try {
+    ticket.status = 'CONSUMED';
+    ticket.consumedAt = new Date().toISOString();
+    await fs.writeFile(ticketFilePath(storeDir, ticketId), JSON.stringify(ticket, null, 2), { mode: 0o600 });
+    await claimHandle.writeFile(ticket.consumedAt, 'utf8');
+  } finally {
+    await claimHandle.close().catch(() => {});
+  }
   return { ok: true, ticket };
 }

@@ -139,11 +139,17 @@ export function createMcpHandler({
   trustHostPrompt = false,
   allowInteractiveReauth = false,
   nativeApprovalHandler = null, // optional test hook for os-dialog mode
-  cdpCaptureHook = null // optional hook for fast automated tests
+  cdpCaptureHook = null, // optional hook for fast automated tests
+  allowedUploadDirs = [], // opt-in local upload directories for MCP multipart filePath
+  allowedDownloadDirs = null // defaults to [<homeDir>/downloads]
 } = {}) {
   const effectiveHome = homeDir ? path.resolve(homeDir) : resolveWebGraftHome();
   const effectiveApprovalsDir = approvalStoreDir || path.join(effectiveHome, 'approvals');
   const effectiveAuditPath = auditLogPath || path.join(effectiveHome, 'audit.jsonl');
+  const effectiveAllowedReadDirs = Array.isArray(allowedUploadDirs) ? allowedUploadDirs : [];
+  const effectiveAllowedWriteDirs = Array.isArray(allowedDownloadDirs)
+    ? allowedDownloadDirs
+    : [path.join(effectiveHome, 'downloads')];
   const mcpPageFetchPool = createPageFetchPool({ idleTtlMs: 45000 });
 
   // Optional single-app pinned mode (when caller passes an explicit ir object)
@@ -565,6 +571,8 @@ export function createMcpHandler({
             args: toolArgs.args || {},
             session: app.session,
             allowedSafety: 'read',
+            allowedReadDirs: effectiveAllowedReadDirs,
+            allowedWriteDirs: effectiveAllowedWriteDirs,
             pageFetchPool: mcpPageFetchPool,
             auditLogPath: effectiveAuditPath,
             onRefreshAuth: buildRefreshHandler(),
@@ -613,6 +621,8 @@ export function createMcpHandler({
             args: toolArgs.args || {},
             session: app.session,
             allowedSafety: 'write',
+            allowedReadDirs: effectiveAllowedReadDirs,
+            allowedWriteDirs: effectiveAllowedWriteDirs,
             approvalMode: resolvedApprovalMode,
             approvalTicketId: String(toolArgs.approvalTicketId || ''),
             approvalStoreDir: effectiveApprovalsDir,

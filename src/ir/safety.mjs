@@ -302,18 +302,39 @@ export function classifySafetyDetailed({
       TOKEN_NOUNS.has(pathWords[pathWords.length - 1]);
 
     if (getConflictWriteVerbs.length > 0 && !isTokenFetchPath) {
-      // Check if an explicit read verb precedes the write token in the same identifier stream (e.g. getUpdateLogs, listSendHistory)
-      const isReadPrefixed = (tokenList) => {
+      // Only suppress a write token when an explicit read verb precedes it in the SAME segment/symbol
+      // AND it modifies a read/history noun (e.g. listSendHistory, getUpdateLogs) rather than a separate
+      // action path segment (e.g. GET /api/v1/view/users/delete/:id or GET /api/v1/check/revoke/:id).
+      const isBenignReadCompound = (tokenList) => {
         const firstReadIdx = tokenList.findIndex((w) => READ_VERBS.has(w));
-        const firstWriteIdx = tokenList.findIndex((w, i) => GET_CONFLICT_WRITE_VERBS.has(w) && !isContextualPayQualifier(tokenList, i));
-        return firstReadIdx !== -1 && firstWriteIdx !== -1 && firstReadIdx < firstWriteIdx;
+        const firstWriteIdx = tokenList.findIndex(
+          (w, i) => GET_CONFLICT_WRITE_VERBS.has(w) && !isContextualPayQualifier(tokenList, i)
+        );
+        if (firstReadIdx === -1 || firstWriteIdx === -1 || firstReadIdx >= firstWriteIdx) return false;
+        const hasDangerousInSeg = tokenList.some(
+          (w, i) => DANGEROUS_VERBS.has(w) && !isContextualPayQualifier(tokenList, i)
+        );
+        const hasHistoryOrLogNoun = tokenList.some(
+          (w, i) => i > firstWriteIdx && /^(history|log|logs|record|records|list|detail|details|count|status|audit|info|summary|report)$/i.test(w)
+        );
+        if (hasDangerousInSeg && !hasHistoryOrLogNoun) return false;
+        return hasHistoryOrLogNoun || !hasDangerousInSeg;
       };
-      const conflictInPath =
-        pathWords.some((w, i) => GET_CONFLICT_WRITE_VERBS.has(w) && !isContextualPayQualifier(pathWords, i)) &&
-        !isReadPrefixed(pathWords);
+
+      const pathSegments = String(pathTemplate || '')
+        .split('?')[0]
+        .split('/')
+        .filter((seg) => seg && !seg.startsWith(':'));
+      const conflictInPath = pathSegments.some((seg) => {
+        const segWords = splitIdentifierWords(seg);
+        const hasWrite = segWords.some(
+          (w, i) => GET_CONFLICT_WRITE_VERBS.has(w) && !isContextualPayQualifier(segWords, i)
+        );
+        return hasWrite && !isBenignReadCompound(segWords);
+      });
       const conflictInSymbol =
         symbolWords.some((w, i) => GET_CONFLICT_WRITE_VERBS.has(w) && !isContextualPayQualifier(symbolWords, i)) &&
-        !isReadPrefixed(symbolWords);
+        !isBenignReadCompound(symbolWords);
 
       if (conflictInPath || conflictInSymbol) {
         const isDanger =
