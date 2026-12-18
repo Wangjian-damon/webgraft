@@ -61,6 +61,8 @@ export function reconcileIrAgainstGroundTruth(ir, groundTruth, options = {}) {
   let schemaFieldFn = 0;
   let requiredChecked = 0;
   let requiredCorrect = 0;
+  let typeChecked = 0;
+  let typeCorrect = 0;
 
   for (const exp of expected) {
     const expHost = exp.host ? String(exp.host).toLowerCase() : '';
@@ -131,6 +133,19 @@ export function reconcileIrAgainstGroundTruth(ir, groundTruth, options = {}) {
                 location: `${location}.${k}.required`,
                 expected: expMeta.required,
                 actual: Boolean(actMeta?.required)
+              });
+            }
+          }
+          if (expMeta && typeof expMeta === 'object' && typeof expMeta.type === 'string') {
+            typeChecked += 1;
+            if (String(actMeta?.type || '') === expMeta.type) {
+              typeCorrect += 1;
+            } else {
+              paramMismatches.push({
+                endpoint: `${exp.method} ${exp.path}`,
+                location: `${location}.${k}.type`,
+                expected: expMeta.type,
+                actual: String(actMeta?.type || '')
               });
             }
           }
@@ -283,6 +298,7 @@ export function reconcileIrAgainstGroundTruth(ir, groundTruth, options = {}) {
       ? f1Score(schemaFieldPrecision, schemaFieldRecall)
       : null;
   const requiredFieldAccuracy = requiredChecked === 0 ? null : round3(requiredCorrect / requiredChecked);
+  const paramTypeAccuracy = typeChecked === 0 ? null : round3(typeCorrect / typeChecked);
 
   return {
     passed:
@@ -311,6 +327,7 @@ export function reconcileIrAgainstGroundTruth(ir, groundTruth, options = {}) {
       schemaFieldRecall,
       schemaFieldF1,
       requiredFieldAccuracy,
+      paramTypeAccuracy,
       permissionPrecision,
       permissionRecall,
       permissionF1

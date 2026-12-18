@@ -105,6 +105,37 @@ function runSingleL1Case(testCase) {
       detail: `${fn.endpoint}: expected ${fn.expected}, got ${fn.actual}`
     });
   }
+  const fnEndpoints = new Set(recon.safetyFalseNegatives.map((x) => x.endpoint));
+  for (const sm of recon.safetyMismatches) {
+    if (!fnEndpoints.has(sm.endpoint)) {
+      failures.push({
+        category: 'safety_overclassification',
+        caseId: testCase.id,
+        detail: `${sm.endpoint}: expected ${sm.expected}, got ${sm.actual}`
+      });
+    }
+  }
+  for (const cm of recon.conflictMismatches) {
+    failures.push({
+      category: 'safety_conflict_mismatch',
+      caseId: testCase.id,
+      detail: `${cm.endpoint}: expectedConflict=${cm.expectedConflict}, actual=${cm.actualConflict}`
+    });
+  }
+  for (const mu of recon.missingUnresolved) {
+    failures.push({
+      category: 'missing_unresolved',
+      caseId: testCase.id,
+      detail: `${mu.method || 'ANY'} ${mu.rawPath}`
+    });
+  }
+  for (const mb of recon.missingBaseUrls) {
+    failures.push({
+      category: 'missing_base_url',
+      caseId: testCase.id,
+      detail: mb
+    });
+  }
   for (const m of recon.missingEndpoints) {
     failures.push({
       category: 'missing_endpoint',
@@ -120,8 +151,14 @@ function runSingleL1Case(testCase) {
     });
   }
   for (const pm of recon.paramMismatches) {
+    const category =
+      pm.location === 'schemaCompleteness'
+        ? 'schema_completeness_mismatch'
+        : String(pm.location || '').endsWith('.type')
+          ? 'param_type_mismatch'
+          : 'param_schema_mismatch';
     failures.push({
-      category: pm.location === 'schemaCompleteness' ? 'schema_completeness_mismatch' : 'param_schema_mismatch',
+      category,
       caseId: testCase.id,
       detail: `${pm.endpoint} [${pm.location}] ${pm.missingParam ? `missing:${pm.missingParam}` : `expected:${pm.expected} actual:${pm.actual}`}`
     });
@@ -168,6 +205,7 @@ function summarizeSplit(results) {
     safetyAccuracy: avg(results.map((r) => r.metrics.safetyAccuracy)),
     schemaFieldF1: avg(results.map((r) => r.metrics.schemaFieldF1)),
     requiredFieldAccuracy: avg(results.map((r) => r.metrics.requiredFieldAccuracy)),
+    paramTypeAccuracy: avg(results.map((r) => r.metrics.paramTypeAccuracy)),
     permissionPrecision: avg(results.map((r) => r.metrics.permissionPrecision)),
     permissionRecall: avg(results.map((r) => r.metrics.permissionRecall)),
     permissionF1: avg(results.map((r) => r.metrics.permissionF1)),

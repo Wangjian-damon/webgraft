@@ -1,5 +1,5 @@
 /**
- * WebGraft-Bench L1 Held-Out Lockbox Corpus (3 unseen enterprise stacks).
+ * WebGraft-Bench v2 L1 Held-Out Lockbox Corpus (4 unseen enterprise stacks).
  * Rules: NEVER add stack-specific one-off regexes for these cases;
  * evaluate them ONLY to check generalization and detect overfitting.
  */
@@ -186,6 +186,163 @@ export { runPipeline, listAssetDeploys, checkMainHealth, checkRegistryHealth, wp
       ],
       expectedUnresolved: [],
       forbiddenNoisePaths: []
+    }
+  },
+
+  {
+    id: 'heldout-mongo-ulid-scoped',
+    stack: 'Rspack + Modern TS + OpenAPI oneOf + HAR 1.2 (ObjectId / ULID / Prefix IDs)',
+    baseUrl: 'https://ops-cloud.saas.test',
+    files: {
+      'dist/obs-bundle.js': `function runbookMod(id) {
+  const p = "/api/v1";
+  return fetch(p + "/docs/" + encodeURIComponent(id));
+}
+function pipelineMod(runId) {
+  const p = "/api/v2";
+  return fetch(p + "/runs/" + encodeURIComponent(runId));
+}
+function projectMod(projCode) {
+  const p = "/api/v1";
+  return fetch(p + "/projects/" + encodeURIComponent(projCode) + "/summary");
+}
+const UI_SHARED = {
+  PERM_RUNBOOK_EXEC: "obs:runbook:execute",
+  COLOR_RED: "crimson",
+  VIEW_GRID: "grid",
+  SORT_ASC: "asc"
+};
+export const allowExec = () => checkAccess(UI_SHARED.PERM_RUNBOOK_EXEC);
+const chunkHashes = { 7: "de12fa34", 9: "be56cd78" };
+export const resolveChunk = (k) => "chunks/" + k + "." + chunkHashes[k] + ".js";
+export { runbookMod, pipelineMod, projectMod };`,
+      'src/api/alerts.ts': `interface BaseScope {
+  workspaceId: string;
+}
+interface MuteAlertReq extends BaseScope {
+  alertId: string;
+  durationMin?: number | null;
+}
+type AckIncidentReq = {
+  incidentId: string;
+  ackNote?: string | null;
+  escalate?: boolean | null;
+};
+export const ackIncident = ({ incidentId, ackNote, escalate }: AckIncidentReq) =>
+  fetch('/api/v1/incidents/ack', { method: 'POST', body: JSON.stringify({ incidentId, ackNote, escalate }) });
+export const muteAlert = (req: MuteAlertReq) =>
+  fetch('/api/v1/alerts/mute', { method: 'POST', body: JSON.stringify(req) });`
+    },
+    expectedChunkHashes: ['de12fa34', 'be56cd78'],
+    openApiSpec: {
+      openapi: '3.0.3',
+      servers: [{ url: '/api/v1' }],
+      components: {
+        schemas: {
+          SlackTarget: {
+            type: 'object',
+            required: ['workspaceId', 'channel'],
+            properties: {
+              workspaceId: { type: 'string' },
+              channel: { type: 'string' }
+            }
+          },
+          PagerTarget: {
+            type: 'object',
+            required: ['workspaceId', 'serviceKey'],
+            properties: {
+              workspaceId: { type: 'string' },
+              serviceKey: { type: 'string' }
+            }
+          }
+        }
+      },
+      paths: {
+        '/webhooks/dispatch': {
+          post: {
+            operationId: 'dispatchWebhook',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: {
+                    oneOf: [
+                      { $ref: '#/components/schemas/SlackTarget' },
+                      { $ref: '#/components/schemas/PagerTarget' }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    harObject: {
+      log: {
+        version: '1.2',
+        entries: [
+          {
+            _resourceType: 'fetch',
+            request: { method: 'GET', url: 'https://ops-cloud.saas.test/api/v1/docs/65f1a2b3c4d5e6f708192a3b', headers: [] },
+            response: { status: 200, headers: [{ name: 'content-type', value: 'application/json' }], content: { mimeType: 'application/json', text: '{"ok":true}' } }
+          },
+          {
+            _resourceType: 'fetch',
+            request: { method: 'GET', url: 'https://ops-cloud.saas.test/api/v2/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV', headers: [] },
+            response: { status: 200, headers: [{ name: 'content-type', value: 'application/json' }], content: { mimeType: 'application/json', text: '{"ok":true}' } }
+          },
+          {
+            _resourceType: 'fetch',
+            request: { method: 'GET', url: 'https://ops-cloud.saas.test/api/v1/projects/PRJ-4209/summary', headers: [] },
+            response: { status: 200, headers: [{ name: 'content-type', value: 'application/json' }], content: { mimeType: 'application/json', text: '{"ok":true}' } }
+          }
+        ]
+      }
+    },
+    groundTruth: {
+      expectedEndpoints: [
+        { method: 'GET', path: '/api/v1/docs/:id', safety: 'READ', safetyConflict: false },
+        { method: 'GET', path: '/api/v2/runs/:runId', safety: 'READ', safetyConflict: false },
+        { method: 'GET', path: '/api/v1/projects/:projCode/summary', safety: 'READ', safetyConflict: false },
+        {
+          method: 'POST',
+          path: '/api/v1/incidents/ack',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            incidentId: { required: true, type: 'string' },
+            ackNote: { required: false, type: 'string' },
+            escalate: { required: false, type: 'boolean' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/api/v1/alerts/mute',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            workspaceId: { required: true, type: 'string' },
+            alertId: { required: true, type: 'string' },
+            durationMin: { required: false, type: 'number' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/api/v1/webhooks/dispatch',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedSchemaCompleteness: 'full',
+          expectedBodyParams: {
+            workspaceId: { required: true, type: 'string' },
+            channel: { required: false, type: 'string' },
+            serviceKey: { required: false, type: 'string' }
+          }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: [],
+      expectedPermissionGates: ['obs:runbook:execute']
     }
   }
 ];

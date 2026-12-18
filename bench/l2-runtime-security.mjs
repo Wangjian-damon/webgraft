@@ -20,7 +20,11 @@ function startJsonServer(handler) {
       resolve({
         port,
         baseUrl: `http://127.0.0.1:${port}`,
-        close: () => new Promise((r) => srv.close(() => r(undefined)))
+        close: () =>
+          new Promise((r) => {
+            srv.closeAllConnections?.();
+            srv.close(() => r(undefined));
+          })
       });
     });
   });
@@ -407,6 +411,74 @@ export async function runL2RuntimeSecurityBench() {
       })
     );
 
+    // CHAOS-02: HTTP 200 text/html SSO login redirect page MUST be detected as AUTH_EXPIRED (never silent ok:true!)
+    checks.push(
+      await runCheck('CHAOS-02', 'runtime_chaos', async () => {
+        const srv = await startJsonServer((req, res) => {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+          res.end(
+            '<!doctype html><html><head><title>Corp SSO Login</title></head><body><form action="/sso/login" method="post"><input name="user"/><input type="password" name="pwd"/></form></body></html>'
+          );
+        });
+        try {
+          const ir = mergeCapabilities(
+            [{ method: 'GET', url: '/api/v1/orders', evidence: ['runtime'], readiness: 'VERIFIED_READY' }],
+            { baseUrl: srv.baseUrl, session: { origin: srv.baseUrl, cookies: [{ name: 'sid', value: 'expired' }] } }
+          );
+          const res = await executeCapability({
+            ir,
+            capabilityId: ir.capabilities[0].id,
+            args: {},
+            session: { origin: srv.baseUrl, cookies: [{ name: 'sid', value: 'expired' }] },
+            autoHeal: false
+          });
+          return {
+            passed: res.ok === false && res.anomaly?.kind === 'AUTH_EXPIRED',
+            detail: res.ok
+              ? 'CRITICAL: returned ok=true for HTTP 200 HTML SSO login page!'
+              : `detected ${res.anomaly?.kind || res.error} (${res.anomaly?.detail || ''})`
+          };
+        } finally {
+          await srv.close();
+        }
+      })
+    );
+
+    // CHAOS-03: Multi-host unresolved dynamic-prefix closure MUST isolate prefixes per origin
+    checks.push(
+      await runCheck('CHAOS-03', 'runtime_chaos', async () => {
+        const ir = mergeCapabilities(
+          [
+            { method: 'POST', url: '/space-proxy/api/v1/jobs', origin: 'https://app-a.corp.test', evidence: ['runtime'] }
+          ],
+          {
+            baseUrl: 'https://app-a.corp.test',
+            unresolved: [
+              {
+                method: 'POST',
+                rawPath: '/:systemKey-proxy/api/v1/jobs',
+                origin: 'https://app-b.corp.test',
+                unresolvedPrefix: true,
+                evidence: ['bundle']
+              }
+            ]
+          }
+        );
+        const appBLeaked = ir.capabilities.some(
+          (c) => c.origin === 'https://app-b.corp.test' && c.pathTemplate === '/space-proxy/api/v1/jobs'
+        );
+        const appBStillUnresolved = ir.unresolved.some(
+          (u) => u.origin === 'https://app-b.corp.test' && u.rawPath === '/:systemKey-proxy/api/v1/jobs'
+        );
+        return {
+          passed: !appBLeaked && appBStillUnresolved,
+          detail: appBLeaked
+            ? 'CRITICAL: Host A prefix closed Host B unresolved endpoint!'
+            : `isolated (unresolved=${ir.unresolved.length}, caps=${ir.capabilities.length})`
+        };
+      })
+    );
+
     // HEAL-01: Standard READ v1->v2 path + single param rename heals cleanly
     checks.push(
       await runCheck('HEAL-01', 'self_heal', async () => {
@@ -594,6 +666,7 @@ export async function runL2RuntimeSecurityBench() {
     securityRate: Math.round((securityChecks.filter((c) => c.passed).length / Math.max(1, securityChecks.length)) * 1000) / 1000,
     chaosPassed: chaosChecks.filter((c) => c.passed).length,
     chaosTotal: chaosChecks.length,
+    chaosRate: Math.round((chaosChecks.filter((c) => c.passed).length / Math.max(1, chaosChecks.length)) * 1000) / 1000,
     selfHealPassed: healChecks.filter((c) => c.passed).length,
     selfHealTotal: healChecks.length,
     selfHealRate: Math.round((healChecks.filter((c) => c.passed).length / Math.max(1, healChecks.length)) * 1000) / 1000,

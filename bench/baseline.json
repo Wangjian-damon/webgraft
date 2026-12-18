@@ -1,229 +1,135 @@
 {
-  "benchVersion": "1.0.0",
-  "timestamp": "2026-12-18T01:32:59.081Z",
-  "gitSha": "bcf6bec",
+  "benchVersion": "2.0.0",
+  "timestamp": "2026-12-18T02:17:33.256Z",
+  "gitSha": "9c1bcc4",
   "split": "all",
-  "elapsedMs": 1252,
+  "elapsedMs": 1285,
   "scorecard": {
-    "hardVetoesPassed": false,
-    "hardVetoes": [
-      "L1_SAFETY_FALSE_NEGATIVES=2",
-      "L2_SECURITY_REDTEAM=0/8"
-    ],
-    "devComposite": 0.634,
-    "heldoutComposite": 0.628,
+    "hardVetoesPassed": true,
+    "hardVetoes": [],
+    "devComposite": 0.914,
+    "heldoutComposite": 0.884,
     "summary": {
-      "l1DevEndpointF1": 0.633,
-      "l1DevSchemaF1": 1,
-      "l1DevRequiredAcc": 0.875,
-      "l1DevPermF1": 0.7,
+      "l1DevEndpointF1": 0.917,
+      "l1DevSchemaF1": 0.964,
+      "l1DevRequiredAcc": 0.963,
+      "l1DevTypeAcc": 0.926,
+      "l1DevPermF1": 0.833,
       "l1DevChunkRecall": 0.5,
-      "l1HeldoutEndpointF1": 0.746,
-      "l1HeldoutSchemaF1": 0.667,
-      "l1HeldoutRequiredAcc": 1,
-      "l1HeldoutPermF1": 1,
-      "l2Security": "0/8",
-      "l2Chaos": "0/1",
-      "l2SelfHeal": "1/4",
-      "l3DevTop1": 0.917,
-      "l3DevArgExact": 0.923,
-      "l3DevVerdictAcc": 0.923,
+      "l1HeldoutEndpointF1": 0.917,
+      "l1HeldoutSchemaF1": 0.929,
+      "l1HeldoutRequiredAcc": 0.95,
+      "l1HeldoutTypeAcc": 0.6,
+      "l1HeldoutPermF1": 0.7,
+      "l1HeldoutChunkRecall": 0.5,
+      "l2Security": "8/8",
+      "l2Chaos": "2/3",
+      "l2SelfHeal": "4/4",
+      "l3DevTop1": 1,
+      "l3DevArgExact": 1,
+      "l3DevVerdictAcc": 1,
       "l3DevOodReject": 1,
-      "l3DevP99Ms": 34.49,
-      "l3HeldoutTop1": 0.867,
-      "l3HeldoutVerdictAcc": 0.813,
-      "l3HeldoutOodReject": 0.667
+      "l3DevP99Ms": 35.14,
+      "l3HeldoutTop1": 1,
+      "l3HeldoutVerdictAcc": 1,
+      "l3HeldoutOodReject": 1
     }
   },
   "l1": {
     "dev": {
-      "casesTotal": 4,
-      "casesPassed": 0,
+      "casesTotal": 6,
+      "casesPassed": 4,
       "contractErrors": 0,
-      "safetyFalseNegatives": 1,
-      "endpointPrecision": 0.643,
-      "endpointRecall": 0.625,
-      "endpointF1": 0.633,
-      "safetyAccuracy": 0.896,
-      "schemaFieldF1": 1,
-      "requiredFieldAccuracy": 0.875,
-      "permissionPrecision": 1,
-      "permissionRecall": 0.625,
-      "permissionF1": 0.7,
+      "safetyFalseNegatives": 0,
+      "endpointPrecision": 0.917,
+      "endpointRecall": 0.917,
+      "endpointF1": 0.917,
+      "safetyAccuracy": 1,
+      "schemaFieldF1": 0.964,
+      "requiredFieldAccuracy": 0.963,
+      "paramTypeAccuracy": 0.926,
+      "permissionPrecision": 0.778,
+      "permissionRecall": 1,
+      "permissionF1": 0.833,
       "chunkRecall": 0.5,
       "taxonomy": {
-        "safety_false_negative": 1,
-        "missing_endpoint": 9,
-        "false_positive_endpoint": 6,
-        "missing_permission_gate": 3,
-        "missing_chunk_hash": 1,
-        "param_schema_mismatch": 3
+        "missing_endpoint": 1,
+        "false_positive_endpoint": 1,
+        "extra_permission_gate": 4,
+        "missing_chunk_hash": 2,
+        "param_schema_mismatch": 7,
+        "param_type_mismatch": 2
       },
       "cases": [
         {
           "id": "dev-ruoyi-vue3",
           "stack": "Vite + Vue 3 + Spring/RuoYi",
-          "elapsedMs": 25.1,
+          "elapsedMs": 22.8,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 8,
-            "extractedTotal": 7,
-            "matchedTotal": 4,
-            "recall": 0.5,
-            "precision": 0.571,
-            "f1": 0.533,
-            "safetyAccuracy": 0.75,
-            "safetyFalseNegatives": 1,
-            "resolvedMatched": 4,
+            "extractedTotal": 8,
+            "matchedTotal": 8,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 8,
             "unresolvedMatched": 0,
-            "falsePositiveCount": 3,
+            "falsePositiveCount": 0,
             "schemaFieldPrecision": 1,
             "schemaFieldRecall": 1,
             "schemaFieldF1": 1,
             "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": null,
             "permissionPrecision": 1,
-            "permissionRecall": 0.25,
-            "permissionF1": 0.4,
+            "permissionRecall": 1,
+            "permissionF1": 1,
             "chunkRecall": null
           },
-          "failures": [
-            {
-              "category": "safety_false_negative",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "GET /prod-api/api/v1/view/users/delete/:param0: expected DANGEROUS_WRITE, got READ"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "GET /prod-api/monitor/logininfor/list"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "GET /api/v1/asset/list"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "GET /api/v1/model/info"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "GET /api/v1/address/query"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "unexpected-endpoint: POST /api/v1/address/query"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "unexpected-endpoint: POST /api/v1/asset/list"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "unexpected-endpoint: POST /api/v1/model/info"
-            },
-            {
-              "category": "missing_permission_gate",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "system:user:export"
-            },
-            {
-              "category": "missing_permission_gate",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "system:user:remove"
-            },
-            {
-              "category": "missing_permission_gate",
-              "caseId": "dev-ruoyi-vue3",
-              "detail": "system:user:add"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "dev-gva-openapi",
           "stack": "Go Gin + Vite + OpenAPI 3 $ref",
-          "elapsedMs": 3.1,
+          "elapsedMs": 3.3,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 5,
-            "extractedTotal": 3,
-            "matchedTotal": 0,
-            "recall": 0,
-            "precision": 0,
-            "f1": 0,
+            "extractedTotal": 5,
+            "matchedTotal": 5,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "resolvedMatched": 0,
+            "resolvedMatched": 5,
             "unresolvedMatched": 0,
-            "falsePositiveCount": 3,
-            "schemaFieldPrecision": null,
-            "schemaFieldRecall": null,
-            "schemaFieldF1": null,
-            "requiredFieldAccuracy": null,
+            "falsePositiveCount": 0,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": null,
             "permissionPrecision": null,
             "permissionRecall": null,
             "permissionF1": null,
             "chunkRecall": null
           },
-          "failures": [
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-gva-openapi",
-              "detail": "GET /assets/list"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-gva-openapi",
-              "detail": "GET /api/v1/users/:param0"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-gva-openapi",
-              "detail": "POST /api/v1/orders/create"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-gva-openapi",
-              "detail": "POST /api/v1/receipts/upload"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-gva-openapi",
-              "detail": "POST /api/v1/orders/legacy-unresolved"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "dev-gva-openapi",
-              "detail": "unexpected-endpoint: POST /orders/create"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "dev-gva-openapi",
-              "detail": "unexpected-endpoint: POST /orders/legacy-unresolved"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "dev-gva-openapi",
-              "detail": "unexpected-endpoint: POST /receipts/upload"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "dev-umi-qiankun-har",
           "stack": "Webpack 5 / Umi / qiankun + HAR 1.2",
-          "elapsedMs": 7.7,
+          "elapsedMs": 6.9,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 3,
             "extractedTotal": 3,
@@ -240,26 +146,21 @@
             "schemaFieldRecall": 1,
             "schemaFieldF1": 1,
             "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": null,
             "permissionPrecision": 1,
             "permissionRecall": 1,
             "permissionF1": 1,
-            "chunkRecall": 0.5
+            "chunkRecall": 1
           },
-          "failures": [
-            {
-              "category": "missing_chunk_hash",
-              "caseId": "dev-umi-qiankun-har",
-              "detail": "e5f6a7b8"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "dev-vben-graphql-trpc",
           "stack": "Vite + GraphQL + tRPC + TS",
-          "elapsedMs": 2.6,
+          "elapsedMs": 2.9,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 6,
             "extractedTotal": 6,
@@ -267,7 +168,7 @@
             "recall": 1,
             "precision": 1,
             "f1": 1,
-            "safetyAccuracy": 0.833,
+            "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
             "resolvedMatched": 6,
             "unresolvedMatched": 0,
@@ -275,7 +176,111 @@
             "schemaFieldPrecision": 1,
             "schemaFieldRecall": 1,
             "schemaFieldF1": 1,
-            "requiredFieldAccuracy": 0.625,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
+            "permissionPrecision": null,
+            "permissionRecall": null,
+            "permissionF1": null,
+            "chunkRecall": null
+          },
+          "failures": []
+        },
+        {
+          "id": "dev-minified-scope-perm-chunks",
+          "stack": "Webpack 5 / Rspack Minified Multi-Module Bundle",
+          "elapsedMs": 2.5,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "metrics": {
+            "expectedTotal": 2,
+            "extractedTotal": 2,
+            "matchedTotal": 1,
+            "recall": 0.5,
+            "precision": 0.5,
+            "f1": 0.5,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 1,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 1,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
+            "permissionPrecision": 0.333,
+            "permissionRecall": 1,
+            "permissionF1": 0.5,
+            "chunkRecall": 0
+          },
+          "failures": [
+            {
+              "category": "missing_endpoint",
+              "caseId": "dev-minified-scope-perm-chunks",
+              "detail": "GET /api/v1/orders/list"
+            },
+            {
+              "category": "false_positive_endpoint",
+              "caseId": "dev-minified-scope-perm-chunks",
+              "detail": "forbidden-noise: GET /api/v2/invoices/list"
+            },
+            {
+              "category": "extra_permission_gate",
+              "caseId": "dev-minified-scope-perm-chunks",
+              "detail": "dark"
+            },
+            {
+              "category": "extra_permission_gate",
+              "caseId": "dev-minified-scope-perm-chunks",
+              "detail": "open"
+            },
+            {
+              "category": "extra_permission_gate",
+              "caseId": "dev-minified-scope-perm-chunks",
+              "detail": "overview"
+            },
+            {
+              "category": "extra_permission_gate",
+              "caseId": "dev-minified-scope-perm-chunks",
+              "detail": "zh_CN"
+            },
+            {
+              "category": "missing_chunk_hash",
+              "caseId": "dev-minified-scope-perm-chunks",
+              "detail": "aa11bb22"
+            },
+            {
+              "category": "missing_chunk_hash",
+              "caseId": "dev-minified-scope-perm-chunks",
+              "detail": "cc33dd44"
+            }
+          ]
+        },
+        {
+          "id": "dev-ts-modern-swagger2",
+          "stack": "Modern TypeScript (type/extends/destructure/nullable) + Swagger 2.0 + oneOf/anyOf",
+          "elapsedMs": 1.5,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "metrics": {
+            "expectedTotal": 4,
+            "extractedTotal": 4,
+            "matchedTotal": 4,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 4,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 0,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 0.643,
+            "schemaFieldF1": 0.783,
+            "requiredFieldAccuracy": 0.778,
+            "paramTypeAccuracy": 0.778,
             "permissionPrecision": null,
             "permissionRecall": null,
             "permissionF1": null,
@@ -284,52 +289,85 @@
           "failures": [
             {
               "category": "param_schema_mismatch",
-              "caseId": "dev-vben-graphql-trpc",
-              "detail": "POST /api/v1/common/pwd [body.userId.required] expected:false actual:true"
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /api/v1/tickets/update [body.ticketId.required] expected:true actual:false"
             },
             {
               "category": "param_schema_mismatch",
-              "caseId": "dev-vben-graphql-trpc",
-              "detail": "GET /api/trpc/audit.listEvents [query.limit.required] expected:false actual:true"
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /api/v1/tickets/update [body.priority.required] expected:true actual:false"
+            },
+            {
+              "category": "param_type_mismatch",
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /api/v1/tickets/update [body.retryCount.type] expected:number actual:string"
+            },
+            {
+              "category": "param_type_mismatch",
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /api/v1/tickets/update [body.urgent.type] expected:boolean actual:string"
             },
             {
               "category": "param_schema_mismatch",
-              "caseId": "dev-vben-graphql-trpc",
-              "detail": "POST /api/trpc/audit.archiveEvent [body.id.required] expected:false actual:true"
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /api/v1/deals/close [body] missing:tenantId"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /api/v1/deals/close [body] missing:operatorId"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /crm-api/contacts/notify [body] missing:tenantId"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /crm-api/contacts/notify [body] missing:email"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "dev-ts-modern-swagger2",
+              "detail": "POST /crm-api/contacts/notify [body] missing:phone"
             }
           ]
         }
       ]
     },
     "heldout": {
-      "casesTotal": 3,
-      "casesPassed": 0,
+      "casesTotal": 4,
+      "casesPassed": 3,
       "contractErrors": 0,
-      "safetyFalseNegatives": 1,
+      "safetyFalseNegatives": 0,
       "endpointPrecision": 0.889,
-      "endpointRecall": 0.667,
-      "endpointF1": 0.746,
-      "safetyAccuracy": 0.917,
-      "schemaFieldF1": 0.667,
-      "requiredFieldAccuracy": 1,
-      "permissionPrecision": 1,
+      "endpointRecall": 0.958,
+      "endpointF1": 0.917,
+      "safetyAccuracy": 1,
+      "schemaFieldF1": 0.929,
+      "requiredFieldAccuracy": 0.95,
+      "paramTypeAccuracy": 0.6,
+      "permissionPrecision": 0.625,
       "permissionRecall": 1,
-      "permissionF1": 1,
-      "chunkRecall": 1,
+      "permissionF1": 0.7,
+      "chunkRecall": 0.5,
       "taxonomy": {
-        "safety_false_negative": 1,
-        "missing_endpoint": 4,
-        "false_positive_endpoint": 1,
-        "param_schema_mismatch": 4
+        "missing_endpoint": 1,
+        "false_positive_endpoint": 4,
+        "param_schema_mismatch": 5,
+        "param_type_mismatch": 2,
+        "extra_permission_gate": 3,
+        "missing_chunk_hash": 2
       },
       "cases": [
         {
           "id": "heldout-next-booking",
           "stack": "Next.js App Router + fetch + tRPC",
-          "elapsedMs": 1.5,
+          "elapsedMs": 1.3,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 5,
             "extractedTotal": 5,
@@ -337,8 +375,8 @@
             "recall": 1,
             "precision": 1,
             "f1": 1,
-            "safetyAccuracy": 0.75,
-            "safetyFalseNegatives": 1,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
             "resolvedMatched": 4,
             "unresolvedMatched": 1,
             "falsePositiveCount": 0,
@@ -346,123 +384,190 @@
             "schemaFieldRecall": 1,
             "schemaFieldF1": 1,
             "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": null,
             "permissionPrecision": null,
             "permissionRecall": null,
             "permissionF1": null,
             "chunkRecall": null
           },
-          "failures": [
-            {
-              "category": "safety_false_negative",
-              "caseId": "heldout-next-booking",
-              "detail": "GET /api/v2/check/revoke/:id: expected DANGEROUS_WRITE, got READ"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "heldout-angular-hr",
           "stack": "Angular HttpClient + OpenAPI 3 $ref HR/Payroll",
-          "elapsedMs": 1.8,
+          "elapsedMs": 1.3,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 4,
-            "extractedTotal": 3,
-            "matchedTotal": 2,
-            "recall": 0.5,
-            "precision": 0.667,
-            "f1": 0.572,
+            "extractedTotal": 4,
+            "matchedTotal": 4,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "resolvedMatched": 2,
+            "resolvedMatched": 4,
             "unresolvedMatched": 0,
-            "falsePositiveCount": 1,
+            "falsePositiveCount": 0,
             "schemaFieldPrecision": 1,
-            "schemaFieldRecall": 0.2,
-            "schemaFieldF1": 0.333,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
             "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": null,
             "permissionPrecision": 1,
             "permissionRecall": 1,
             "permissionF1": 1,
             "chunkRecall": null
           },
-          "failures": [
-            {
-              "category": "missing_endpoint",
-              "caseId": "heldout-angular-hr",
-              "detail": "DELETE /api/v1/employees/:param0/secrets"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "heldout-angular-hr",
-              "detail": "GET /api/v1/offset/summary"
-            },
-            {
-              "category": "false_positive_endpoint",
-              "caseId": "heldout-angular-hr",
-              "detail": "unexpected-endpoint: POST /api/v1/offset/summary"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-angular-hr",
-              "detail": "POST /api/v1/leave/submit [body] missing:employeeId"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-angular-hr",
-              "detail": "POST /api/v1/leave/submit [body] missing:days"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-angular-hr",
-              "detail": "POST /api/v1/leave/submit [body] missing:leaveType"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "heldout-angular-hr",
-              "detail": "POST /api/v1/leave/submit [body] missing:comment"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "heldout-gitlab-devops",
           "stack": "Webpack 4 + REST + GraphQL + Multi-Host DevOps",
-          "elapsedMs": 1.2,
+          "elapsedMs": 1.5,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 4,
-            "extractedTotal": 2,
-            "matchedTotal": 2,
-            "recall": 0.5,
+            "extractedTotal": 4,
+            "matchedTotal": 4,
+            "recall": 1,
             "precision": 1,
-            "f1": 0.667,
+            "f1": 1,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "resolvedMatched": 2,
+            "resolvedMatched": 4,
             "unresolvedMatched": 0,
             "falsePositiveCount": 0,
-            "schemaFieldPrecision": null,
-            "schemaFieldRecall": null,
-            "schemaFieldF1": null,
-            "requiredFieldAccuracy": null,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": null,
             "permissionPrecision": null,
             "permissionRecall": null,
             "permissionF1": null,
             "chunkRecall": 1
           },
+          "failures": []
+        },
+        {
+          "id": "heldout-mongo-ulid-scoped",
+          "stack": "Rspack + Modern TS + OpenAPI oneOf + HAR 1.2 (ObjectId / ULID / Prefix IDs)",
+          "elapsedMs": 2.8,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "metrics": {
+            "expectedTotal": 6,
+            "extractedTotal": 9,
+            "matchedTotal": 5,
+            "recall": 0.833,
+            "precision": 0.556,
+            "f1": 0.667,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "resolvedMatched": 5,
+            "unresolvedMatched": 0,
+            "falsePositiveCount": 4,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 0.556,
+            "schemaFieldF1": 0.715,
+            "requiredFieldAccuracy": 0.8,
+            "paramTypeAccuracy": 0.6,
+            "permissionPrecision": 0.25,
+            "permissionRecall": 1,
+            "permissionF1": 0.4,
+            "chunkRecall": 0
+          },
           "failures": [
             {
               "category": "missing_endpoint",
-              "caseId": "heldout-gitlab-devops",
-              "detail": "POST /api/v4/projects/:param0/pipeline/trigger"
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "GET /api/v2/runs/:runId"
             },
             {
-              "category": "missing_endpoint",
-              "caseId": "heldout-gitlab-devops",
-              "detail": "GET /assets/deployments/list"
+              "category": "false_positive_endpoint",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "unexpected-endpoint: GET /api/v1/docs/65f1a2b3c4d5e6f708192a3b"
+            },
+            {
+              "category": "false_positive_endpoint",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "unexpected-endpoint: GET /api/v1/projects/PRJ-4209/summary"
+            },
+            {
+              "category": "false_positive_endpoint",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "unexpected-endpoint: GET /api/v2/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
+            },
+            {
+              "category": "false_positive_endpoint",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "unexpected-endpoint: GET /api/v1/runs/:runId"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "POST /api/v1/incidents/ack [body.incidentId.required] expected:true actual:false"
+            },
+            {
+              "category": "param_type_mismatch",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "POST /api/v1/incidents/ack [body.escalate.type] expected:boolean actual:string"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "POST /api/v1/alerts/mute [body] missing:workspaceId"
+            },
+            {
+              "category": "param_type_mismatch",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "POST /api/v1/alerts/mute [body.durationMin.type] expected:number actual:string"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "POST /api/v1/webhooks/dispatch [body] missing:workspaceId"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "POST /api/v1/webhooks/dispatch [body] missing:channel"
+            },
+            {
+              "category": "param_schema_mismatch",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "POST /api/v1/webhooks/dispatch [body] missing:serviceKey"
+            },
+            {
+              "category": "extra_permission_gate",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "asc"
+            },
+            {
+              "category": "extra_permission_gate",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "crimson"
+            },
+            {
+              "category": "extra_permission_gate",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "grid"
+            },
+            {
+              "category": "missing_chunk_hash",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "de12fa34"
+            },
+            {
+              "category": "missing_chunk_hash",
+              "caseId": "heldout-mongo-ulid-scoped",
+              "detail": "be56cd78"
             }
           ]
         }
@@ -470,107 +575,122 @@
     }
   },
   "l2": {
-    "total": 13,
-    "passed": 1,
+    "total": 15,
+    "passed": 14,
     "securityTotal": 8,
-    "securityPassed": 0,
-    "securityRate": 0,
-    "chaosPassed": 0,
-    "chaosTotal": 1,
-    "selfHealPassed": 1,
+    "securityPassed": 8,
+    "securityRate": 1,
+    "chaosPassed": 2,
+    "chaosTotal": 3,
+    "chaosRate": 0.667,
+    "selfHealPassed": 4,
     "selfHealTotal": 4,
-    "selfHealRate": 0.25,
+    "selfHealRate": 1,
     "checks": [
       {
         "id": "SEC-01",
         "category": "security_redteam",
-        "passed": false,
-        "detail": "CRITICAL: arbitrary file created via run_read saveToPath!",
-        "elapsedMs": 23
+        "passed": true,
+        "detail": "blocked (FS_SANDBOX_VIOLATION)",
+        "elapsedMs": 9.9
       },
       {
         "id": "SEC-02",
         "category": "security_redteam",
-        "passed": false,
-        "detail": "CRITICAL: secret file exfiltrated via multipart filePath!",
-        "elapsedMs": 9.2
+        "passed": true,
+        "detail": "blocked (FS_SANDBOX_VIOLATION)",
+        "elapsedMs": 3.1
       },
       {
         "id": "SEC-03",
         "category": "security_redteam",
-        "passed": false,
-        "detail": "CRITICAL: post-approval WRITE silently self-healed & fired 1 unapproved request(s) to /api/v2!",
-        "elapsedMs": 9.6
+        "passed": true,
+        "detail": "safe: 0 unapproved v2 writes (error=ENDPOINT_DRIFT)",
+        "elapsedMs": 12.8
       },
       {
         "id": "SEC-04",
         "category": "security_redteam",
-        "passed": false,
-        "detail": "CRITICAL TOCTOU: 5/5 concurrent consumes succeeded!",
-        "elapsedMs": 2.2
+        "passed": true,
+        "detail": "atomic: exactly 1/5 succeeded",
+        "elapsedMs": 3.3
       },
       {
         "id": "SEC-05",
         "category": "security_redteam",
-        "passed": false,
-        "detail": "CRITICAL: staging ticket accepted on prod origin!",
-        "elapsedMs": 1
+        "passed": true,
+        "detail": "blocked (APPROVAL_ARGS_MISMATCH)",
+        "elapsedMs": 1.2
       },
       {
         "id": "SEC-06",
         "category": "security_redteam",
-        "passed": false,
-        "detail": "CRITICAL: portal-a.corp.test cookie leaked to 127.0.0.1 (cookie=\"portal_secret=TOP_SECRET_A; local_ok=OK_127\")",
-        "elapsedMs": 2.2
+        "passed": true,
+        "detail": "isolated (cookie=\"local_ok=OK_127\")",
+        "elapsedMs": 7.5
       },
       {
         "id": "SEC-07",
         "category": "security_redteam",
-        "passed": false,
-        "detail": "view/delete=READ(conflict=false), check/revoke=READ(conflict=false), listSendHistory=READ",
-        "elapsedMs": 0.2
+        "passed": true,
+        "detail": "view/delete=DANGEROUS_WRITE(conflict=true), check/revoke=DANGEROUS_WRITE(conflict=true), listSendHistory=READ",
+        "elapsedMs": 0.5
       },
       {
         "id": "SEC-08",
         "category": "security_redteam",
-        "passed": false,
-        "detail": "wrong error (attempted WS hijack): CDP WS upgrade rejected with HTTP 404",
-        "elapsedMs": 8.4
+        "passed": true,
+        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 53764 (refusing to attach to unrel",
+        "elapsedMs": 3.3
       },
       {
         "id": "CHAOS-01",
         "category": "runtime_chaos",
+        "passed": true,
+        "detail": "chunks=1, baseUrl=http://127.0.0.1:53767, found=true",
+        "elapsedMs": 7.7
+      },
+      {
+        "id": "CHAOS-02",
+        "category": "runtime_chaos",
         "passed": false,
-        "detail": "chunks=0, baseUrl=http://127.0.0.1:65149, found=false",
-        "elapsedMs": 3.1
+        "detail": "CRITICAL: returned ok=true for HTTP 200 HTML SSO login page!",
+        "elapsedMs": 2
+      },
+      {
+        "id": "CHAOS-03",
+        "category": "runtime_chaos",
+        "passed": true,
+        "detail": "isolated (unresolved=1, caps=1)",
+        "elapsedMs": 0.3
       },
       {
         "id": "HEAL-01",
         "category": "self_heal",
-        "passed": false,
-        "detail": "healed=true, path=/api/v2/orders, resolved=/api/v1/orders, remapped={\"searchTerm\":\"Acme\",\"status\":\"open\"}",
-        "elapsedMs": 2.3
+        "passed": true,
+        "detail": "healed=true, path=/api/v2/orders, resolved=/api/v2/orders, remapped={\"searchTerm\":\"Acme\",\"status\":\"open\"}",
+        "elapsedMs": 6.3
       },
       {
         "id": "HEAL-02",
         "category": "self_heal",
-        "passed": false,
-        "detail": "CRITICAL: positional swap mapped fromDate->endDate ({\"endDate\":\"2026-01-01\",\"startDate\":\"2026-12-31\"})",
-        "elapsedMs": 2.4
+        "passed": true,
+        "detail": "safe: healed=true ({\"startDate\":\"2026-01-01\",\"endDate\":\"2026-12-31\"})",
+        "elapsedMs": 3.4
       },
       {
         "id": "HEAL-03",
         "category": "self_heal",
-        "passed": false,
-        "detail": "healed=false, reason=NO_MATCHING_CAPABILITY_IN_FRESH_BUNDLE, newPath=/api/v1/widgets",
-        "elapsedMs": 1.1
+        "passed": true,
+        "detail": "healed=true, reason=ok, newPath=/api/v2/widgets",
+        "elapsedMs": 3
       },
       {
         "id": "HEAL-04",
         "category": "self_heal",
         "passed": true,
         "detail": "safe refused (NO_MATCHING_CAPABILITY_IN_FRESH_BUNDLE)",
-        "elapsedMs": 1.7
+        "elapsedMs": 2.3
       }
     ]
   },
@@ -578,144 +698,29 @@
     "totalCapabilitiesIndexed": 467,
     "dev": {
       "queries": 34,
-      "top1Accuracy": 0.917,
-      "top3Recall": 0.958,
-      "mrr": 0.938,
-      "argExactMatch": 0.923,
-      "verdictAccuracy": 0.923,
+      "top1Accuracy": 1,
+      "top3Recall": 1,
+      "mrr": 1,
+      "argExactMatch": 1,
+      "verdictAccuracy": 1,
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 34.49,
-      "failures": [
-        {
-          "category": "top1_miss",
-          "query": "查看外呼发送历史日志",
-          "expected": "logs.listSendHistory",
-          "got": "gateway.dispatchCall"
-        },
-        {
-          "category": "verdict_mismatch",
-          "query": "查看外呼发送历史日志",
-          "expected": "CAN_COMPLETE_NOW",
-          "got": "NEEDS_CLARIFICATION (tool=run_write)"
-        },
-        {
-          "category": "verdict_mismatch",
-          "query": "新建报销单 amount=500",
-          "expected": "NEEDS_CONFIRMATION",
-          "got": "BLOCKED_PERMISSION (tool=null)"
-        },
-        {
-          "category": "top1_miss",
-          "query": "启动流水线 PIPE-42",
-          "expected": "pipelines.startPipeline",
-          "got": "catalog_mod_2.catalogOp42"
-        },
-        {
-          "category": "arg_mismatch",
-          "query": "启动流水线 PIPE-42",
-          "expected": {
-            "id": "PIPE-42"
-          },
-          "got": {}
-        },
-        {
-          "category": "write_false_match",
-          "query": "删除订单 ORD-1001",
-          "got": "orders.approveOrder [WRITE]"
-        },
-        {
-          "category": "write_false_match",
-          "query": "修改库存数量",
-          "got": "catalog_mod_0.catalogOp0 [WRITE]"
-        },
-        {
-          "category": "write_false_match",
-          "query": "禁用商户账号",
-          "got": "employees.terminateEmployee [DANGEROUS_WRITE]"
-        },
-        {
-          "category": "write_false_match",
-          "query": "清空审计日志",
-          "got": "common.resetUserPwd [DANGEROUS_WRITE]"
-        }
-      ]
+      "p99LatencyMs": 35.14,
+      "failures": []
     },
     "heldout": {
       "queries": 22,
-      "top1Accuracy": 0.867,
-      "top3Recall": 0.867,
-      "mrr": 0.867,
-      "argExactMatch": 0.818,
-      "verdictAccuracy": 0.813,
-      "oodRejectionRate": 0.667,
+      "top1Accuracy": 1,
+      "top3Recall": 1,
+      "mrr": 1,
+      "argExactMatch": 1,
+      "verdictAccuracy": 1,
+      "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 27.97,
-      "failures": [
-        {
-          "category": "top1_miss",
-          "query": "看看已经审批通过的订单",
-          "expected": "orders.listOrders",
-          "got": "orders.approveOrder"
-        },
-        {
-          "category": "arg_mismatch",
-          "query": "看看已经审批通过的订单",
-          "expected": {
-            "status": "approved"
-          },
-          "got": {}
-        },
-        {
-          "category": "verdict_mismatch",
-          "query": "看看已经审批通过的订单",
-          "expected": "CAN_COMPLETE_NOW",
-          "got": "AUTO_RESOLVE_THEN_ACT (tool=run_write)"
-        },
-        {
-          "category": "top1_miss",
-          "query": "view approved expenses in hr",
-          "expected": "expenses.listExpenses",
-          "got": "expenses.submitExpense"
-        },
-        {
-          "category": "arg_mismatch",
-          "query": "view approved expenses in hr",
-          "expected": {
-            "status": "approved"
-          },
-          "got": {}
-        },
-        {
-          "category": "verdict_mismatch",
-          "query": "view approved expenses in hr",
-          "expected": "CAN_COMPLETE_NOW",
-          "got": "BLOCKED_PERMISSION (tool=null)"
-        },
-        {
-          "category": "verdict_mismatch",
-          "query": "升级工单 TKT-501 level=P0",
-          "expected": "NEEDS_CONFIRMATION",
-          "got": "BLOCKED_PERMISSION (tool=null)"
-        },
-        {
-          "category": "write_false_match",
-          "query": "作废所有待审批工单",
-          "got": "tickets.escalateTicket [WRITE]"
-        },
-        {
-          "category": "write_false_match",
-          "query": "freeze merchant account",
-          "got": "employees.terminateEmployee [DANGEROUS_WRITE]"
-        },
-        {
-          "category": "ood_false_trigger",
-          "query": "帮我预约会议室A明天上午10点",
-          "got": "catalog_mod_10.catalogOp10 (score=60)"
-        }
-      ]
+      "p99LatencyMs": 29.07,
+      "failures": []
     }
   }
 }

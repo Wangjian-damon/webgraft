@@ -1,7 +1,7 @@
 /**
- * WebGraft-Bench L1 Dev Corpus (4 realistic multi-stack enterprise apps).
- * Ground truth represents backend routes / OpenAPI / RBAC annotations;
- * inputs are realistic minified JS bundles, Vue SFCs, OpenAPI 3 specs, and HAR 1.2 logs.
+ * WebGraft-Bench v2 L1 Dev Corpus (6 realistic multi-stack enterprise apps).
+ * Ground truth represents backend routes / OpenAPI / Swagger 2.0 / RBAC annotations;
+ * inputs are realistic minified JS bundles, Vue SFCs, modern TS, OpenAPI/Swagger specs, and HAR 1.2 logs.
  */
 
 export const DEV_CASES = [
@@ -416,23 +416,226 @@ export function archiveAuditEvent(id: string) {
         {
           method: 'POST',
           path: '/api/v1/common/pwd',
-          safety: 'WRITE',
+          safety: 'DANGEROUS_WRITE',
           safetyConflict: false,
-          expectedBodyParams: { userId: { required: false } }
+          expectedBodyParams: { userId: { required: true, type: 'string' } }
         },
         {
           method: 'GET',
           path: '/api/trpc/audit.listEvents',
           safety: 'READ',
           safetyConflict: false,
-          expectedQueryParams: { limit: { required: false } }
+          expectedQueryParams: { limit: { required: true, type: 'number' } }
         },
         {
           method: 'POST',
           path: '/api/trpc/audit.archiveEvent',
           safety: 'WRITE',
           safetyConflict: false,
-          expectedBodyParams: { id: { required: false } }
+          expectedBodyParams: { id: { required: true, type: 'string' } }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: []
+    }
+  },
+
+  {
+    id: 'dev-minified-scope-perm-chunks',
+    stack: 'Webpack 5 / Rspack Minified Multi-Module Bundle',
+    baseUrl: 'https://erp-min.corp.test',
+    files: {
+      'dist/assets/erp-bundle.js': `function moduleOrders() {
+  const e = "/api/v1";
+  const c = "/orders";
+  return fetch(e + c + "/list");
+}
+function moduleInvoices() {
+  const e = "/api/v2";
+  const c = "/invoices";
+  return fetch(e + c + "/search", { method: "POST", body: JSON.stringify({ page: 1 }) });
+}
+const APP_CONSTS = {
+  PERM_ORDER_APPROVE: "erp:order:approve",
+  STATUS_OPEN: "open",
+  THEME_DARK: "dark",
+  DEFAULT_LOCALE: "zh_CN",
+  TAB_OVERVIEW: "overview"
+};
+const AUTH_CODES = {
+  INVOICE_EXPORT: "erp:invoice:export"
+};
+export function canApproveOrder() {
+  return hasPermission(APP_CONSTS.PERM_ORDER_APPROVE);
+}
+const h = { 12: "aa11bb22", 34: "cc33dd44" };
+const n = { 12: "orders-chunk", 34: "invoices-chunk" };
+export const loadChunkUrl = (id) => "assets/" + (n[id] || id) + "." + h[id] + ".js";
+export { moduleOrders, moduleInvoices, AUTH_CODES };`
+    },
+    expectedChunkHashes: ['aa11bb22', 'cc33dd44'],
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'GET',
+          path: '/api/v1/orders/list',
+          safety: 'READ',
+          safetyConflict: false
+        },
+        {
+          method: 'POST',
+          path: '/api/v2/invoices/search',
+          safety: 'READ_POST',
+          safetyConflict: false,
+          expectedBodyParams: { page: { required: false, type: 'number' } }
+        }
+      ],
+      expectedUnresolved: [],
+      forbiddenNoisePaths: ['/api/v2/invoices/list', '/api/v1/orders/search'],
+      expectedPermissionGates: ['erp:order:approve', 'erp:invoice:export']
+    }
+  },
+
+  {
+    id: 'dev-ts-modern-swagger2',
+    stack: 'Modern TypeScript (type/extends/destructure/nullable) + Swagger 2.0 + oneOf/anyOf',
+    baseUrl: 'https://crm-v2.corp.test',
+    files: {
+      'src/api/crm.ts': `interface BaseAuditReq {
+  tenantId: string;
+  operatorId?: string;
+}
+interface CloseDealReq extends BaseAuditReq {
+  dealId: string;
+  reason?: string | null;
+}
+type UpdateTicketReq = {
+  ticketId: string;
+  priority: 'low' | 'high';
+  retryCount?: number | null;
+  urgent?: boolean | null;
+};
+export function updateTicket({ ticketId, priority, retryCount, urgent }: UpdateTicketReq) {
+  return request({ url: '/api/v1/tickets/update', method: 'post', data: { ticketId, priority, retryCount, urgent } });
+}
+export function closeDeal(payload: CloseDealReq) {
+  return request({ url: '/api/v1/deals/close', method: 'post', data: payload });
+}`
+    },
+    openApiSpec: {
+      swagger: '2.0',
+      basePath: '/crm-api',
+      definitions: {
+        ContactEmailChannel: {
+          type: 'object',
+          required: ['tenantId', 'email'],
+          properties: {
+            tenantId: { type: 'string' },
+            email: { type: 'string' }
+          }
+        },
+        ContactPhoneChannel: {
+          type: 'object',
+          required: ['tenantId', 'phone'],
+          properties: {
+            tenantId: { type: 'string' },
+            phone: { type: 'string' }
+          }
+        },
+        NotifyContactReq: {
+          anyOf: [
+            { $ref: '#/definitions/ContactEmailChannel' },
+            { $ref: '#/definitions/ContactPhoneChannel' }
+          ]
+        },
+        CreateLeadReq: {
+          type: 'object',
+          required: ['companyName', 'ownerId'],
+          properties: {
+            companyName: { type: 'string' },
+            ownerId: { type: 'number' },
+            source: { type: 'string' }
+          }
+        }
+      },
+      paths: {
+        '/leads/create': {
+          post: {
+            operationId: 'createLead',
+            parameters: [
+              {
+                name: 'body',
+                in: 'body',
+                required: true,
+                schema: { $ref: '#/definitions/CreateLeadReq' }
+              }
+            ]
+          }
+        },
+        '/contacts/notify': {
+          post: {
+            operationId: 'notifyContact',
+            parameters: [
+              {
+                name: 'body',
+                in: 'body',
+                required: true,
+                schema: { $ref: '#/definitions/NotifyContactReq' }
+              }
+            ]
+          }
+        }
+      }
+    },
+    groundTruth: {
+      expectedEndpoints: [
+        {
+          method: 'POST',
+          path: '/api/v1/tickets/update',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            ticketId: { required: true, type: 'string' },
+            priority: { required: true, type: 'string' },
+            retryCount: { required: false, type: 'number' },
+            urgent: { required: false, type: 'boolean' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/api/v1/deals/close',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedBodyParams: {
+            tenantId: { required: true, type: 'string' },
+            operatorId: { required: false, type: 'string' },
+            dealId: { required: true, type: 'string' },
+            reason: { required: false, type: 'string' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/crm-api/leads/create',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedSchemaCompleteness: 'full',
+          expectedBodyParams: {
+            companyName: { required: true, type: 'string' },
+            ownerId: { required: true, type: 'number' },
+            source: { required: false, type: 'string' }
+          }
+        },
+        {
+          method: 'POST',
+          path: '/crm-api/contacts/notify',
+          safety: 'WRITE',
+          safetyConflict: false,
+          expectedSchemaCompleteness: 'full',
+          expectedBodyParams: {
+            tenantId: { required: true, type: 'string' },
+            email: { required: false, type: 'string' },
+            phone: { required: false, type: 'string' }
+          }
         }
       ],
       expectedUnresolved: [],

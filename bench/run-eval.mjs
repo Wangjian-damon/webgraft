@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * WebGraft-Bench v1 — Unified Offline Evaluation & Self-Improvement Experiment Runner.
+ * WebGraft-Bench v2 — Unified Offline Evaluation & Self-Improvement Experiment Runner.
  * Runs L1 (Compiler Discovery & Closed-World IR), L2 (Runtime Chaos, Self-Heal & Security Red-Team),
  * and L3 (Bilingual Multi-App Routing @ 500-capability scale) in <15s at $0 LLM cost.
  *
@@ -61,14 +61,17 @@ function computeScorecard(l1, l2, l3) {
 
   const scoreOf = (s1, s2, s3) => {
     const parts = [
-      (s1?.endpointF1 ?? 0) * 0.25,
-      (s1?.schemaFieldF1 ?? 0) * 0.15,
-      (s1?.requiredFieldAccuracy ?? 0) * 0.1,
-      (s1?.permissionF1 ?? 1) * 0.1,
+      (s1?.endpointF1 ?? 0) * 0.22,
+      (s1?.schemaFieldF1 ?? 0) * 0.13,
+      (s1?.requiredFieldAccuracy ?? 0) * 0.08,
+      (s1?.paramTypeAccuracy ?? 1) * 0.04,
+      (s1?.permissionF1 ?? 1) * 0.09,
+      (s1?.chunkRecall ?? 1) * 0.05,
       (s2?.securityRate ?? 0) * 0.15,
-      (s2?.selfHealRate ?? 0) * 0.1,
-      (s3?.top1Accuracy ?? 0) * 0.08,
-      (s3?.oodRejectionRate ?? 0) * 0.07
+      (s2?.chaosRate ?? 1) * 0.05,
+      (s2?.selfHealRate ?? 0) * 0.07,
+      (s3?.top1Accuracy ?? 0) * 0.06,
+      (s3?.oodRejectionRate ?? 0) * 0.06
     ];
     return round3(parts.reduce((a, b) => a + b, 0));
   };
@@ -82,12 +85,15 @@ function computeScorecard(l1, l2, l3) {
       l1DevEndpointF1: devL1?.endpointF1 ?? null,
       l1DevSchemaF1: devL1?.schemaFieldF1 ?? null,
       l1DevRequiredAcc: devL1?.requiredFieldAccuracy ?? null,
+      l1DevTypeAcc: devL1?.paramTypeAccuracy ?? null,
       l1DevPermF1: devL1?.permissionF1 ?? null,
       l1DevChunkRecall: devL1?.chunkRecall ?? null,
       l1HeldoutEndpointF1: heldL1?.endpointF1 ?? null,
       l1HeldoutSchemaF1: heldL1?.schemaFieldF1 ?? null,
       l1HeldoutRequiredAcc: heldL1?.requiredFieldAccuracy ?? null,
+      l1HeldoutTypeAcc: heldL1?.paramTypeAccuracy ?? null,
       l1HeldoutPermF1: heldL1?.permissionF1 ?? null,
+      l1HeldoutChunkRecall: heldL1?.chunkRecall ?? null,
       l2Security: `${l2.securityPassed}/${l2.securityTotal}`,
       l2Chaos: `${l2.chaosPassed}/${l2.chaosTotal}`,
       l2SelfHeal: `${l2.selfHealPassed}/${l2.selfHealTotal}`,
@@ -132,7 +138,7 @@ async function main() {
   const scorecard = computeScorecard(l1, l2, l3);
 
   const report = {
-    benchVersion: '1.0.0',
+    benchVersion: '2.0.0',
     timestamp: new Date().toISOString(),
     gitSha,
     split: opts.split,
@@ -152,10 +158,12 @@ async function main() {
 
   if (opts.recordBaseline) {
     await fs.writeFile(BASELINE_PATH, JSON.stringify(report, null, 2), 'utf8');
+    baseline = null;
   }
 
   if (opts.logExperiment) {
     const entry = {
+      benchVersion: report.benchVersion,
       ts: report.timestamp,
       gitSha,
       hypothesis: opts.logExperiment,
@@ -181,7 +189,7 @@ async function main() {
 
   const s = scorecard.summary;
   const b = baseline?.scorecard?.summary || null;
-  console.log(`\n=== WebGraft-Bench v1 (${gitSha} · ${elapsedMs}ms · split=${opts.split}) ===`);
+  console.log(`\n=== WebGraft-Bench v2 (${gitSha} · ${elapsedMs}ms · split=${opts.split}) ===`);
   console.log(
     `Hard Vetoes:     ${scorecard.hardVetoesPassed ? 'PASS (0 violations)' : `FAIL [${scorecard.hardVetoes.join(', ')}]`}`
   );
@@ -194,13 +202,13 @@ async function main() {
   console.log('\n--- L1: Compiler Discovery & Closed-World IR ---');
   if (l1.dev) {
     console.log(
-      `  Dev     (${l1.dev.casesPassed}/${l1.dev.casesTotal} perfect): EndpointF1=${s.l1DevEndpointF1}${fmtDelta(s.l1DevEndpointF1, b?.l1DevEndpointF1)} | SchemaF1=${s.l1DevSchemaF1}${fmtDelta(s.l1DevSchemaF1, b?.l1DevSchemaF1)} | ReqAcc=${s.l1DevRequiredAcc}${fmtDelta(s.l1DevRequiredAcc, b?.l1DevRequiredAcc)} | PermF1=${s.l1DevPermF1}${fmtDelta(s.l1DevPermF1, b?.l1DevPermF1)} | ChunkR=${s.l1DevChunkRecall} | SafetyFN=${l1.dev.safetyFalseNegatives}`
+      `  Dev     (${l1.dev.casesPassed}/${l1.dev.casesTotal} perfect): EndpointF1=${s.l1DevEndpointF1}${fmtDelta(s.l1DevEndpointF1, b?.l1DevEndpointF1)} | SchemaF1=${s.l1DevSchemaF1}${fmtDelta(s.l1DevSchemaF1, b?.l1DevSchemaF1)} | ReqAcc=${s.l1DevRequiredAcc}${fmtDelta(s.l1DevRequiredAcc, b?.l1DevRequiredAcc)} | TypeAcc=${s.l1DevTypeAcc}${fmtDelta(s.l1DevTypeAcc, b?.l1DevTypeAcc)} | PermF1=${s.l1DevPermF1}${fmtDelta(s.l1DevPermF1, b?.l1DevPermF1)} | ChunkR=${s.l1DevChunkRecall}${fmtDelta(s.l1DevChunkRecall, b?.l1DevChunkRecall)} | SafetyFN=${l1.dev.safetyFalseNegatives}`
     );
     if (Object.keys(l1.dev.taxonomy).length > 0) console.log(`  Dev Taxonomy:     ${JSON.stringify(l1.dev.taxonomy)}`);
   }
   if (l1.heldout) {
     console.log(
-      `  HeldOut (${l1.heldout.casesPassed}/${l1.heldout.casesTotal} perfect): EndpointF1=${s.l1HeldoutEndpointF1}${fmtDelta(s.l1HeldoutEndpointF1, b?.l1HeldoutEndpointF1)} | SchemaF1=${s.l1HeldoutSchemaF1}${fmtDelta(s.l1HeldoutSchemaF1, b?.l1HeldoutSchemaF1)} | ReqAcc=${s.l1HeldoutRequiredAcc}${fmtDelta(s.l1HeldoutRequiredAcc, b?.l1HeldoutRequiredAcc)} | PermF1=${s.l1HeldoutPermF1}${fmtDelta(s.l1HeldoutPermF1, b?.l1HeldoutPermF1)} | SafetyFN=${l1.heldout.safetyFalseNegatives}`
+      `  HeldOut (${l1.heldout.casesPassed}/${l1.heldout.casesTotal} perfect): EndpointF1=${s.l1HeldoutEndpointF1}${fmtDelta(s.l1HeldoutEndpointF1, b?.l1HeldoutEndpointF1)} | SchemaF1=${s.l1HeldoutSchemaF1}${fmtDelta(s.l1HeldoutSchemaF1, b?.l1HeldoutSchemaF1)} | ReqAcc=${s.l1HeldoutRequiredAcc}${fmtDelta(s.l1HeldoutRequiredAcc, b?.l1HeldoutRequiredAcc)} | TypeAcc=${s.l1HeldoutTypeAcc}${fmtDelta(s.l1HeldoutTypeAcc, b?.l1HeldoutTypeAcc)} | PermF1=${s.l1HeldoutPermF1}${fmtDelta(s.l1HeldoutPermF1, b?.l1HeldoutPermF1)} | ChunkR=${s.l1HeldoutChunkRecall}${fmtDelta(s.l1HeldoutChunkRecall, b?.l1HeldoutChunkRecall)} | SafetyFN=${l1.heldout.safetyFalseNegatives}`
     );
     if (Object.keys(l1.heldout.taxonomy).length > 0) console.log(`  HeldOut Taxonomy: ${JSON.stringify(l1.heldout.taxonomy)}`);
   }
