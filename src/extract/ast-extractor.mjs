@@ -162,46 +162,70 @@ function extractLeadingJsDoc(source, nodeStart) {
     .trim();
 }
 
-function tsTypeToSimple(node) {
+function extractTsLiteralMembers(members = [], code = '') {
+  const fields = {};
+  for (const member of members || []) {
+    if (member.type === 'TSPropertySignature') {
+      const name = getPropertyKeyName(member.key);
+      if (name) {
+        const inner = tsTypeToSimple(member.typeAnnotation?.typeAnnotation, code);
+        fields[name] = {
+          type: inner.type,
+          required: !member.optional,
+          enum: inner.enum,
+          description: code ? extractLeadingJsDoc(code, member.start) : undefined
+        };
+      }
+    }
+  }
+  return fields;
+}
+
+function tsTypeToSimple(node, code = '') {
   if (!node) return { type: 'unknown' };
   switch (node.type) {
+    case 'TSParenthesizedType':
+      return tsTypeToSimple(node.typeAnnotation, code);
     case 'TSStringKeyword':
       return { type: 'string' };
     case 'TSNumberKeyword':
       return { type: 'number' };
     case 'TSBooleanKeyword':
       return { type: 'boolean' };
+    case 'TSNullKeyword':
+    case 'TSUndefinedKeyword':
+    case 'TSVoidKeyword':
+      return { type: 'null' };
     case 'TSUnionType': {
+      const nonNullish = (node.types || []).filter(
+        (t) => t && t.type !== 'TSNullKeyword' && t.type !== 'TSUndefinedKeyword' && t.type !== 'TSVoidKeyword'
+      );
+      if (nonNullish.length === 0) return { type: 'unknown' };
       const literals = [];
-      for (const t of node.types || []) {
+      let allLiterals = true;
+      for (const t of nonNullish) {
         if (t.type === 'TSLiteralType' && t.literal?.type === 'Literal') {
           literals.push(t.literal.value);
+        } else {
+          allLiterals = false;
         }
       }
+      if (literals.length > 0 && allLiterals) return { type: typeof literals[0], enum: literals };
+      if (nonNullish.length === 1) return tsTypeToSimple(nonNullish[0], code);
+      const resolvedTypes = nonNullish.map((t) => tsTypeToSimple(t, code));
+      const uniqueTypes = [...new Set(resolvedTypes.map((r) => r.type).filter((t) => t && t !== 'unknown'))];
+      if (uniqueTypes.length === 1) return { type: uniqueTypes[0] };
       if (literals.length > 0) return { type: typeof literals[0], enum: literals };
       return { type: 'string' };
     }
     case 'TSArrayType':
       return { type: 'array' };
-    case 'TSTypeLiteral': {
-      const fields = {};
-      for (const member of node.members || []) {
-        if (member.type === 'TSPropertySignature') {
-          const name = getPropertyKeyName(member.key);
-          if (name) {
-            const inner = tsTypeToSimple(member.typeAnnotation?.typeAnnotation);
-            fields[name] = {
-              type: inner.type,
-              required: !member.optional,
-              enum: inner.enum
-            };
-          }
-        }
-      }
-      return { type: 'object', fields };
-    }
+    case 'TSTypeLiteral':
+      return { type: 'object', fields: extractTsLiteralMembers(node.members, code) };
     case 'TSTypeReference':
       return { type: 'ref', refName: node.typeName?.name || '' };
+    case 'TSIntersectionType':
+      return { type: 'intersection', members: node.types || [] };
     default:
       return { type: 'unknown' };
   }
@@ -307,9 +331,16 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
   // Pass 1: Build lightweight intra-file constant / enum / TS interface / client / auth tables
   const stringConsts = new Map();
+  const collidingStringConsts = new Set();
+  const scopeStringConsts = new Map(); // fnNode | 'program' -> Map<name, string>
   const dynamicStringConsts = new Map(); // name -> { value, leadingDynamic }
+  const scopeDynamicStringConsts = new Map(); // fnNode | 'program' -> Map<name, { value, leadingDynamic }>
   const objectConsts = new Map(); // name -> Map<prop, string>
-  const tsInterfaces = new Map(); // InterfaceName -> { fieldName: { type, required, description, enum } }
+  const scopeObjectConsts = new Map(); // fnNode | 'program' -> Map<name, Map<prop, string>>
+  const tsInterfaceDefs = new Map(); // InterfaceName -> { fields, extendsNames: string[] }
+  const tsTypeAliasNodes = new Map(); // TypeName -> TS type AST node
+  const tsResolvedFieldsCache = new Map(); // TypeName -> fieldMap | null
+  const fnParamNamesCache = new WeakMap(); // fnNode -> Set<string>
   const baseUrls = new Set();
   const prefixHints = [];
   const clientBaseUrls = new Map(); // varName -> { prefix, dynamic }
@@ -339,20 +370,101 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     }
   }
 
-  function evalStringExprDetailed(rawNode, depth = 0, paramCounter = { n: 0 }, fnParams = new Set(), trackUsage = true) {
+  function getFnParamNames(fnNode) {
+    if (!fnNode) return new Set();
+    if (fnParamNamesCache.has(fnNode)) return fnParamNamesCache.get(fnNode);
+    const names = new Set();
+    for (const p of fnNode.params || []) {
+      const target = p.type === 'AssignmentPattern' ? p.left : p;
+      if (target?.type === 'Identifier') {
+        names.add(target.name);
+      } else if (target?.type === 'ObjectPattern') {
+        for (const prop of target.properties || []) {
+          if (prop.type === 'Property') {
+            const val = prop.value?.type === 'AssignmentPattern' ? prop.value.left : prop.value;
+            if (val?.type === 'Identifier') names.add(val.name);
+          } else if (prop.type === 'RestElement' && prop.argument?.type === 'Identifier') {
+            names.add(prop.argument.name);
+          }
+        }
+      } else if (target?.type === 'RestElement' && target.argument?.type === 'Identifier') {
+        names.add(target.argument.name);
+      }
+    }
+    fnParamNamesCache.set(fnNode, names);
+    return names;
+  }
+
+  function recordScopedStringConst(scopeKey, name, val) {
+    if (!scopeStringConsts.has(scopeKey)) scopeStringConsts.set(scopeKey, new Map());
+    scopeStringConsts.get(scopeKey).set(name, val);
+    if (stringConsts.has(name) && stringConsts.get(name) !== val) {
+      collidingStringConsts.add(name);
+      stringConsts.delete(name);
+    } else if (!collidingStringConsts.has(name)) {
+      stringConsts.set(name, val);
+    }
+  }
+
+  function recordScopedDynamicConst(scopeKey, name, val) {
+    if (!scopeDynamicStringConsts.has(scopeKey)) scopeDynamicStringConsts.set(scopeKey, new Map());
+    scopeDynamicStringConsts.get(scopeKey).set(name, val);
+    if (!collidingStringConsts.has(name)) {
+      dynamicStringConsts.set(name, val);
+    }
+  }
+
+  function evalStringExprDetailed(
+    rawNode,
+    depth = 0,
+    paramCounter = { n: 0 },
+    fnParams = new Set(),
+    trackUsage = true,
+    fnStack = []
+  ) {
     const node = unwrapExpr(rawNode);
     if (!node || depth > 8) return null;
     if (node.type === 'Literal' && typeof node.value === 'string') {
       return { value: node.value, leadingDynamic: false };
     }
     if (node.type === 'Identifier') {
-      if (!fnParams.has(node.name) && stringConsts.has(node.name)) {
-        if (trackUsage) usedStringConsts.add(node.name);
-        return { value: stringConsts.get(node.name), leadingDynamic: false };
+      let shadowedByParam = false;
+      for (let i = fnStack.length - 1; i >= 0; i--) {
+        const fn = fnStack[i];
+        const localStr = scopeStringConsts.get(fn)?.get(node.name);
+        if (localStr !== undefined) {
+          if (trackUsage) usedStringConsts.add(node.name);
+          return { value: localStr, leadingDynamic: false };
+        }
+        const localDyn = scopeDynamicStringConsts.get(fn)?.get(node.name);
+        if (localDyn !== undefined) {
+          if (trackUsage) usedStringConsts.add(node.name);
+          return { ...localDyn };
+        }
+        if (getFnParamNames(fn).has(node.name)) {
+          shadowedByParam = true;
+          break;
+        }
       }
-      if (!fnParams.has(node.name) && dynamicStringConsts.has(node.name)) {
-        if (trackUsage) usedStringConsts.add(node.name);
-        return { ...dynamicStringConsts.get(node.name) };
+      if (!shadowedByParam && !fnParams.has(node.name)) {
+        const progStr = scopeStringConsts.get('program')?.get(node.name);
+        if (progStr !== undefined) {
+          if (trackUsage) usedStringConsts.add(node.name);
+          return { value: progStr, leadingDynamic: false };
+        }
+        const progDyn = scopeDynamicStringConsts.get('program')?.get(node.name);
+        if (progDyn !== undefined) {
+          if (trackUsage) usedStringConsts.add(node.name);
+          return { ...progDyn };
+        }
+        if (!collidingStringConsts.has(node.name) && stringConsts.has(node.name)) {
+          if (trackUsage) usedStringConsts.add(node.name);
+          return { value: stringConsts.get(node.name), leadingDynamic: false };
+        }
+        if (!collidingStringConsts.has(node.name) && dynamicStringConsts.has(node.name)) {
+          if (trackUsage) usedStringConsts.add(node.name);
+          return { ...dynamicStringConsts.get(node.name) };
+        }
       }
       const name = node.name !== 'id' && /^[a-z]{1,2}$/.test(node.name) ? `param${paramCounter.n++}` : node.name;
       return { value: `:${name}`, leadingDynamic: true };
@@ -360,11 +472,27 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     if (node.type === 'MemberExpression' && !node.computed) {
       const objName = node.object?.type === 'Identifier' ? node.object.name : null;
       const propName = getPropertyKeyName(node.property);
-      if (objName && propName && !fnParams.has(objName) && objectConsts.has(objName)) {
-        const val = objectConsts.get(objName).get(propName);
-        if (typeof val === 'string') {
-          if (trackUsage) usedObjectConstKeys.add(`${objName}.${propName}`);
-          return { value: val, leadingDynamic: false };
+      if (objName && propName) {
+        let shadowedObj = false;
+        for (let i = fnStack.length - 1; i >= 0; i--) {
+          const fn = fnStack[i];
+          const localObj = scopeObjectConsts.get(fn)?.get(objName);
+          if (localObj?.has(propName)) {
+            if (trackUsage) usedObjectConstKeys.add(`${objName}.${propName}`);
+            return { value: localObj.get(propName), leadingDynamic: false };
+          }
+          if (getFnParamNames(fn).has(objName)) {
+            shadowedObj = true;
+            break;
+          }
+        }
+        if (!shadowedObj && !fnParams.has(objName)) {
+          const progObj = scopeObjectConsts.get('program')?.get(objName);
+          const val = progObj?.get(propName) ?? objectConsts.get(objName)?.get(propName);
+          if (typeof val === 'string') {
+            if (trackUsage) usedObjectConstKeys.add(`${objName}.${propName}`);
+            return { value: val, leadingDynamic: false };
+          }
         }
       }
       if (propName && propName.length > 1) return { value: `:${propName}`, leadingDynamic: true };
@@ -377,15 +505,15 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         (cName === 'encodeURIComponent' || cName === 'encodeURI' || cName === 'String' || cName === 'Number') &&
         node.arguments?.length > 0
       ) {
-        const inner = evalStringExprDetailed(node.arguments[0], depth + 1, paramCounter, fnParams, trackUsage);
+        const inner = evalStringExprDetailed(node.arguments[0], depth + 1, paramCounter, fnParams, trackUsage, fnStack);
         if (inner) return inner;
         return { value: `:param${paramCounter.n++}`, leadingDynamic: true };
       }
       return null;
     }
     if (node.type === 'BinaryExpression' && node.operator === '+') {
-      const left = evalStringExprDetailed(node.left, depth + 1, paramCounter, fnParams, trackUsage);
-      const right = evalStringExprDetailed(node.right, depth + 1, paramCounter, fnParams, trackUsage);
+      const left = evalStringExprDetailed(node.left, depth + 1, paramCounter, fnParams, trackUsage, fnStack);
+      const right = evalStringExprDetailed(node.right, depth + 1, paramCounter, fnParams, trackUsage, fnStack);
       if (left !== null && right !== null) {
         const leadingDynamic =
           left.leadingDynamic || ((left.value === '' || left.value === '/') && right.leadingDynamic);
@@ -408,7 +536,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         acc += node.quasis[i].value?.cooked ?? node.quasis[i].value?.raw ?? '';
         if (i < node.expressions.length) {
           const expr = unwrapExpr(node.expressions[i]);
-          const evaled = evalStringExprDetailed(expr, depth + 1, paramCounter, fnParams, trackUsage);
+          const evaled = evalStringExprDetailed(expr, depth + 1, paramCounter, fnParams, trackUsage, fnStack);
           if (evaled) {
             if (i === 0 && (q0 === '' || q0 === '/') && evaled.leadingDynamic) {
               leadingDynamic = true;
@@ -425,8 +553,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     return null;
   }
 
-  function evalStringExpr(rawNode, depth = 0, paramCounter = { n: 0 }, fnParams = new Set()) {
-    return evalStringExprDetailed(rawNode, depth, paramCounter, fnParams)?.value ?? null;
+  function evalStringExpr(rawNode, depth = 0, paramCounter = { n: 0 }, fnParams = new Set(), fnStack = []) {
+    return evalStringExprDetailed(rawNode, depth, paramCounter, fnParams, true, fnStack)?.value ?? null;
   }
 
   function looksLikeApiUrl(str) {
@@ -488,6 +616,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       if (!key) continue;
       const valNode = unwrapExpr(prop.value);
       let type = 'string';
+      let required = false;
+      let enumVals;
+      let description;
       let example;
       if (valNode?.type === 'Literal') {
         type = valNode.value === null ? 'string' : typeof valNode.value;
@@ -497,9 +628,13 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       } else if (valNode?.type === 'ObjectExpression') {
         type = 'object';
       } else if (valNode?.type === 'Identifier' && fnSchemas?.[valNode.name]?.kind === 'scalar') {
-        type = fnSchemas[valNode.name].meta.type || 'string';
+        const meta = fnSchemas[valNode.name].meta || {};
+        type = meta.type || 'string';
+        required = Boolean(meta.required);
+        enumVals = meta.enum;
+        description = meta.description;
       }
-      fields[key] = { type, required: false, example };
+      fields[key] = { type, required, enum: enumVals, description, example };
     }
     return fields;
   }
@@ -512,8 +647,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   const composedVarNodes = [];
   const clientCreateNodes = [];
 
-  // Pass 1 walk: constants, enums, TS interfaces, lazy chunks, baseURLs, static auth hints
-  walkAst(program, (node) => {
+  // Pass 1 walk: constants, enums, TS interfaces/type aliases, lazy chunks, baseURLs, static auth hints
+  walkAst(program, (node, ctx) => {
+    const scopeKey = ctx.fnStack?.[ctx.fnStack.length - 1] || 'program';
     if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.init) {
       const name = node.id.name;
       const init = unwrapExpr(node.init);
@@ -523,7 +659,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
       if (init?.type === 'Literal' && typeof init.value === 'string') {
         const val = init.value;
-        if (shouldStoreStr(val)) stringConsts.set(name, val);
+        if (shouldStoreStr(val)) recordScopedStringConst(scopeKey, name, val);
         const gql = parseGraphqlString(val);
         if (gql) gqlStrings.set(name, gql);
         if (
@@ -537,7 +673,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         }
       } else if (init?.type === 'TemplateLiteral' && init.expressions.length === 0) {
         const val = init.quasis[0]?.value?.cooked ?? '';
-        if (shouldStoreStr(val)) stringConsts.set(name, val);
+        if (shouldStoreStr(val)) recordScopedStringConst(scopeKey, name, val);
         const gql = parseGraphqlString(val);
         if (gql) gqlStrings.set(name, gql);
         if (isValidBasePrefix(val) && PREFIX_VAR_NAME_RE.test(name) && !ENDPOINT_VAR_NOISE_RE.test(name)) {
@@ -545,9 +681,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           addPrefixHint({ prefix: val, dynamic: false, source: `const:${name}` });
         }
       } else if (init?.type === 'BinaryExpression' && init.operator === '+') {
-        composedVarNodes.push({ name, init });
+        composedVarNodes.push({ name, init, scopeKey, fnStack: ctx.fnStack || [] });
       } else if (init?.type === 'TemplateLiteral' && init.expressions.length > 0) {
-        composedVarNodes.push({ name, init });
+        composedVarNodes.push({ name, init, scopeKey, fnStack: ctx.fnStack || [] });
       } else if (init?.type === 'CallExpression' || init?.type === 'NewExpression') {
         clientCreateNodes.push({ name, init });
       } else if (init?.type === 'ObjectExpression') {
@@ -564,6 +700,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           }
         }
         if (map.size > 0) {
+          if (!scopeObjectConsts.has(scopeKey)) scopeObjectConsts.set(scopeKey, new Map());
+          scopeObjectConsts.get(scopeKey).set(name, map);
           objectConsts.set(name, map);
           objectConstNodes.set(name, nodeMap);
         }
@@ -646,24 +784,20 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     }
 
-    // TypeScript Interface declarations (for rich --repo schema inference)
+    // TypeScript Interface declarations (including `extends Base` heritage)
     if (node.type === 'TSInterfaceDeclaration' && node.id?.name) {
-      const fields = {};
-      for (const member of node.body?.body || []) {
-        if (member.type === 'TSPropertySignature') {
-          const propName = getPropertyKeyName(member.key);
-          if (propName) {
-            const t = tsTypeToSimple(member.typeAnnotation?.typeAnnotation);
-            fields[propName] = {
-              type: t.type,
-              required: !member.optional,
-              enum: t.enum,
-              description: extractLeadingJsDoc(code, member.start)
-            };
-          }
-        }
+      const fields = extractTsLiteralMembers(node.body?.body || [], code);
+      const extendsNames = [];
+      for (const h of node.extends || []) {
+        const baseName = h?.expression?.type === 'Identifier' ? h.expression.name : '';
+        if (baseName) extendsNames.push(baseName);
       }
-      tsInterfaces.set(node.id.name, fields);
+      tsInterfaceDefs.set(node.id.name, { fields, extendsNames });
+    }
+
+    // TypeScript Type Alias declarations (`type Foo = { ... }` / `type Bar = Base & { ... }`)
+    if (node.type === 'TSTypeAliasDeclaration' && node.id?.name && node.typeAnnotation) {
+      tsTypeAliasNodes.set(node.id.name, node.typeAnnotation);
     }
 
     // Static ES import
@@ -748,17 +882,17 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   });
 
   // Pass 1b: Resolve composed string constants (e.g. const API = BASE + '/v1' or const PREFIX = `/${proxy}/api/v1`)
-  for (const { name, init } of composedVarNodes) {
-    const res = evalStringExprDetailed(init, 0, { n: 0 }, new Set(), false);
+  for (const { name, init, scopeKey, fnStack } of composedVarNodes) {
+    const res = evalStringExprDetailed(init, 0, { n: 0 }, new Set(), false, fnStack || []);
     if (!res || !res.value || res.value.length > 180) continue;
     if (!res.leadingDynamic && !res.value.includes(':')) {
-      stringConsts.set(name, res.value);
+      recordScopedStringConst(scopeKey || 'program', name, res.value);
       if (isValidBasePrefix(res.value) && PREFIX_VAR_NAME_RE.test(name) && !ENDPOINT_VAR_NOISE_RE.test(name)) {
         baseUrls.add(res.value);
         addPrefixHint({ prefix: res.value, dynamic: false, source: `const:${name}` });
       }
     } else if (res.leadingDynamic && looksLikeDynamicApiUrl(res.value)) {
-      dynamicStringConsts.set(name, res);
+      recordScopedDynamicConst(scopeKey || 'program', name, res);
       addPrefixHint({ prefix: res.value, dynamic: true, source: `const:${name}` });
     }
   }
@@ -1036,21 +1170,105 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     }
   });
 
+  function resolveTsNamedFields(typeName, visited = new Set()) {
+    if (!typeName || visited.has(typeName)) return null;
+    if (tsResolvedFieldsCache.has(typeName)) return tsResolvedFieldsCache.get(typeName);
+    const nextVisited = new Set(visited);
+    nextVisited.add(typeName);
+
+    if (tsInterfaceDefs.has(typeName)) {
+      const def = tsInterfaceDefs.get(typeName);
+      let merged = {};
+      for (const baseName of def.extendsNames || []) {
+        const baseFields = resolveTsNamedFields(baseName, nextVisited);
+        if (baseFields) merged = { ...merged, ...baseFields };
+      }
+      merged = { ...merged, ...(def.fields || {}) };
+      tsResolvedFieldsCache.set(typeName, merged);
+      return merged;
+    }
+
+    if (tsTypeAliasNodes.has(typeName)) {
+      const fields = resolveTsTypeToFields(tsTypeAliasNodes.get(typeName), nextVisited);
+      tsResolvedFieldsCache.set(typeName, fields);
+      return fields;
+    }
+
+    return null;
+  }
+
+  function resolveTsTypeToFields(typeNode, visited = new Set()) {
+    if (!typeNode) return null;
+    const simple = tsTypeToSimple(typeNode, code);
+    if (simple.type === 'object' && simple.fields) {
+      return simple.fields;
+    }
+    if (simple.type === 'ref' && simple.refName) {
+      return resolveTsNamedFields(simple.refName, visited);
+    }
+    if (simple.type === 'intersection' && Array.isArray(simple.members)) {
+      let merged = {};
+      let foundAny = false;
+      for (const m of simple.members) {
+        const sub = resolveTsTypeToFields(m, visited);
+        if (sub && Object.keys(sub).length > 0) {
+          merged = { ...merged, ...sub };
+          foundAny = true;
+        }
+      }
+      return foundAny ? merged : null;
+    }
+    return null;
+  }
+
   // Helper: inspect TS parameter annotations on the enclosing function (in --repo mode)
   function inferRepoFnParamSchemas(fnNode) {
     const out = {};
     if (!fnNode || !Array.isArray(fnNode.params)) return out;
     for (const p of fnNode.params) {
-      const name = p.type === 'Identifier' ? p.name : p.left?.type === 'Identifier' ? p.left.name : null;
-      const ann = p.typeAnnotation?.typeAnnotation || p.left?.typeAnnotation?.typeAnnotation;
-      if (!name || !ann) continue;
-      const simple = tsTypeToSimple(ann);
-      if (simple.type === 'ref' && tsInterfaces.has(simple.refName)) {
-        out[name] = { kind: 'object', fields: tsInterfaces.get(simple.refName), source: 'repo-ts' };
-      } else if (simple.type === 'object' && simple.fields) {
-        out[name] = { kind: 'object', fields: simple.fields, source: 'repo-ts' };
+      const isDefaultParam = p.type === 'AssignmentPattern';
+      const target = isDefaultParam ? p.left : p;
+      const ann = p.typeAnnotation?.typeAnnotation || target?.typeAnnotation?.typeAnnotation;
+      if (!target || !ann) continue;
+
+      if (target.type === 'ObjectPattern') {
+        const objFields = resolveTsTypeToFields(ann);
+        if (objFields) {
+          for (const prop of target.properties || []) {
+            if (prop.type !== 'Property') continue;
+            const propKey = getPropertyKeyName(prop.key);
+            if (!propKey || !objFields[propKey]) continue;
+            const hasPropDefault = prop.value?.type === 'AssignmentPattern';
+            const localNode = hasPropDefault ? prop.value.left : prop.value;
+            const localName = localNode?.type === 'Identifier' ? localNode.name : propKey;
+            const fieldMeta = objFields[propKey];
+            out[localName] = {
+              kind: 'scalar',
+              meta: {
+                type: fieldMeta.type || 'string',
+                enum: fieldMeta.enum,
+                required: hasPropDefault || isDefaultParam ? false : Boolean(fieldMeta.required),
+                description: fieldMeta.description
+              },
+              source: 'repo-ts'
+            };
+          }
+        }
+        continue;
+      }
+
+      const name = target.type === 'Identifier' ? target.name : null;
+      if (!name) continue;
+      const objFields = resolveTsTypeToFields(ann);
+      if (objFields) {
+        out[name] = { kind: 'object', fields: objFields, source: 'repo-ts' };
       } else {
-        out[name] = { kind: 'scalar', meta: { type: simple.type, enum: simple.enum, required: !p.optional }, source: 'repo-ts' };
+        const simple = tsTypeToSimple(ann, code);
+        out[name] = {
+          kind: 'scalar',
+          meta: { type: simple.type, enum: simple.enum, required: !p.optional && !isDefaultParam },
+          source: 'repo-ts'
+        };
       }
     }
     return out;
@@ -1511,11 +1729,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
     const fnSchemas = inferRepoFnParamSchemas(ctx.fnNode);
     const bindings = collectFnBindings(ctx.fnNode, fnSchemas);
-    const fnParams = new Set();
-    for (const p of ctx.fnNode?.params || []) {
-      const pn = p.type === 'Identifier' ? p.name : p.left?.type === 'Identifier' ? p.left.name : null;
-      if (pn) fnParams.add(pn);
-    }
+    const fnParams = getFnParamNames(ctx.fnNode);
+    const fnStack = ctx.fnStack || [];
     const jsDoc =
       extractLeadingJsDoc(code, ctx.exportNode?.start) ||
       extractLeadingJsDoc(code, ctx.fnNode?.start) ||
@@ -1569,13 +1784,13 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       if ((urlKey === 'path' || urlKey === 'api' || urlKey === 'uri') && (hasRouterKey || !hasRequestSignal)) return false;
       if (hasRouterKey && !methodNode && !dataNode && !paramsNode) return false;
 
-      const urlEval = evalStringExprDetailed(urlNode, 0, { n: 0 }, fnParams);
+      const urlEval = evalStringExprDetailed(urlNode, 0, { n: 0 }, fnParams, true, fnStack);
       if (!urlEval) return false;
 
       let methodStr = forcedMethod;
       let methodExplicit = Boolean(forcedMethod);
       if (!methodStr && methodNode) {
-        const mVal = evalStringExpr(methodNode, 0, { n: 0 }, fnParams);
+        const mVal = evalStringExpr(methodNode, 0, { n: 0 }, fnParams, fnStack);
         methodStr = normalizeMethod(mVal);
         if (!methodStr) return false; // Explicitly reject invalid methods like method: "render"
         methodExplicit = true;
@@ -1591,7 +1806,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
       let explicitBase = calleeWrapperPrefix || null;
       if (baseUrlNode) {
-        const bEval = evalStringExprDetailed(baseUrlNode, 0, { n: 0 }, fnParams);
+        const bEval = evalStringExprDetailed(baseUrlNode, 0, { n: 0 }, fnParams, true, fnStack);
         if (bEval?.value) {
           explicitBase = { prefix: bEval.value, dynamic: bEval.leadingDynamic || bEval.value.includes(':') };
         }
@@ -1631,7 +1846,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         callee.object?.name === 'window' &&
         getPropertyKeyName(callee.property) === 'fetch')
     ) {
-      const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams);
+      const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams, true, fnStack);
       if (urlEval) {
         let methodStr = 'GET';
         let methodExplicit = false;
@@ -1643,7 +1858,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             if (prop.type !== 'Property') continue;
             const k = getPropertyKeyName(prop.key);
             if (k === 'method') {
-              const normM = normalizeMethod(evalStringExpr(prop.value, 0, { n: 0 }, fnParams));
+              const normM = normalizeMethod(evalStringExpr(prop.value, 0, { n: 0 }, fnParams, fnStack));
               if (normM) {
                 methodStr = normM;
                 methodExplicit = true;
@@ -1689,7 +1904,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           if (tryConfigObject(args[0], forcedMethod, forcedMethod ? 'direct-call' : 'wrapper-call')) return;
         }
         // Standard style: axios.post(url, data, config), axios.get(url, config), or Umi request(url, { method, params, data })
-        const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams);
+        const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams, true, fnStack);
         if (urlEval) {
           let methodStr = forcedMethod || 'GET';
           let methodExplicit = Boolean(forcedMethod);
@@ -1704,7 +1919,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
               if (prop.type !== 'Property') continue;
               const k = getPropertyKeyName(prop.key);
               if (k === 'method') {
-                const parsedM = normalizeMethod(evalStringExpr(prop.value, 0, { n: 0 }, fnParams));
+                const parsedM = normalizeMethod(evalStringExpr(prop.value, 0, { n: 0 }, fnParams, fnStack));
                 if (parsedM) {
                   methodStr = parsedM;
                   methodExplicit = true;
@@ -1803,7 +2018,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
     // Pattern 2.7: Known wrapper function called with string URL as arg 0: myRequest('/resource-ql', payload)
     if (calleeWrapperPrefix && args[0]?.type !== 'ObjectExpression') {
-      const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams);
+      const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams, true, fnStack);
       if (urlEval) {
         const bodyInfo = args[1] ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName) : { fields: {}, graphql: null, schemaSources: [] };
         const methodStr = calleeWrapperPrefix.defaultMethod || (args[1] ? 'POST' : 'GET');
@@ -1884,16 +2099,13 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
     const fnSchemas = inferRepoFnParamSchemas(ctx.fnNode);
     const bindings = collectFnBindings(ctx.fnNode, fnSchemas);
-    const fnParams = new Set();
-    for (const p of ctx.fnNode?.params || []) {
-      const pn = p.type === 'Identifier' ? p.name : p.left?.type === 'Identifier' ? p.left.name : null;
-      if (pn) fnParams.add(pn);
-    }
+    const fnParams = getFnParamNames(ctx.fnNode);
+    const fnStack = ctx.fnStack || [];
 
     let methodStr = null;
     let methodExplicit = false;
     if (methodNode) {
-      const mVal = evalStringExpr(methodNode, 0, { n: 0 }, fnParams);
+      const mVal = evalStringExpr(methodNode, 0, { n: 0 }, fnParams, fnStack);
       methodStr = normalizeMethod(mVal);
       if (!methodStr) return; // Reject invalid non-HTTP methods (e.g. method: "render")
       methodExplicit = true;
@@ -1902,12 +2114,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       methodExplicit = false;
     }
 
-    const urlEval = evalStringExprDetailed(urlNode, 0, { n: 0 }, fnParams);
+    const urlEval = evalStringExprDetailed(urlNode, 0, { n: 0 }, fnParams, true, fnStack);
     if (!urlEval) return;
 
     let explicitBase = null;
     if (baseUrlNode) {
-      const bEval = evalStringExprDetailed(baseUrlNode, 0, { n: 0 }, fnParams);
+      const bEval = evalStringExprDetailed(baseUrlNode, 0, { n: 0 }, fnParams, true, fnStack);
       if (bEval?.value) {
         explicitBase = { prefix: bEval.value, dynamic: bEval.leadingDynamic || bEval.value.includes(':') };
       }

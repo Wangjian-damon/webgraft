@@ -8,6 +8,43 @@ import { unwrapExpr, getStaticString, getPropertyKeyName, walkAst } from './ast-
  */
 export function extractWebpackChunkMaps(program) {
   const discovered = new Set();
+  const scopedObjects = new Map(); // fnNode | 'program' -> Map<name, ObjectExpression>
+
+  walkAst(program, (node, ctx) => {
+    const scopeKey = ctx.fnStack?.[ctx.fnStack.length - 1] || 'program';
+    if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.init) {
+      const init = unwrapExpr(node.init);
+      if (init?.type === 'ObjectExpression' && (init.properties?.length || 0) > 0) {
+        if (!scopedObjects.has(scopeKey)) scopedObjects.set(scopeKey, new Map());
+        scopedObjects.get(scopeKey).set(node.id.name, init);
+      }
+    } else if (
+      node.type === 'AssignmentExpression' &&
+      node.left?.type === 'Identifier' &&
+      node.right
+    ) {
+      const right = unwrapExpr(node.right);
+      if (right?.type === 'ObjectExpression' && (right.properties?.length || 0) > 0) {
+        if (!scopedObjects.has(scopeKey)) scopedObjects.set(scopeKey, new Map());
+        scopedObjects.get(scopeKey).set(node.left.name, right);
+      }
+    }
+  });
+
+  function resolveObjectNode(rawNode, ctx = null) {
+    const o = unwrapExpr(rawNode);
+    if (!o) return null;
+    if (o.type === 'ObjectExpression') return o;
+    if (o.type === 'Identifier') {
+      const stack = ctx?.fnStack || [];
+      for (let i = stack.length - 1; i >= 0; i--) {
+        const hit = scopedObjects.get(stack[i])?.get(o.name);
+        if (hit) return hit;
+      }
+      return scopedObjects.get('program')?.get(o.name) || null;
+    }
+    return null;
+  }
 
   function flattenAdd(node, out = []) {
     const n = unwrapExpr(node);
@@ -98,7 +135,7 @@ export function extractWebpackChunkMaps(program) {
     return map.size > 0 ? map : null;
   }
 
-  function inspectChunkParts(parts) {
+  function inspectChunkParts(parts, ctx = null) {
     if (parts.length < 3 || parts.length > 12) return;
     const suffix = getStaticString(parts[parts.length - 1]);
     if (!suffix || !/\.(?:async\.)?js$/i.test(suffix)) return;
@@ -120,17 +157,18 @@ export function extractWebpackChunkMaps(program) {
       const p = unwrapExpr(parts[i]);
       if (!p) continue;
       if (p.type === 'MemberExpression' && p.computed) {
-        const hm = extractHexMap(p.object, allowSingle);
+        const objNode = resolveObjectNode(p.object, ctx);
+        const hm = extractHexMap(objNode, allowSingle);
         if (hm) {
           hashMap = hm;
         } else {
-          const nm = extractNameMap(p.object);
+          const nm = extractNameMap(objNode);
           if (nm) nameMap = nm;
         }
       } else if (p.type === 'LogicalExpression' && p.operator === '||') {
         const left = unwrapExpr(p.left);
         if (left?.type === 'MemberExpression' && left.computed) {
-          const nm = extractNameMap(left.object);
+          const nm = extractNameMap(resolveObjectNode(left.object, ctx));
           if (nm) nameMap = nm;
         }
       } else if (p.type === 'ConditionalExpression') {
@@ -157,11 +195,11 @@ export function extractWebpackChunkMaps(program) {
     }
   }
 
-  walkAst(program, (node) => {
+  walkAst(program, (node, ctx) => {
     if (node.type === 'BinaryExpression' && node.operator === '+') {
-      inspectChunkParts(flattenAdd(node));
+      inspectChunkParts(flattenAdd(node), ctx);
     } else if (node.type === 'TemplateLiteral' && node.expressions?.length > 0) {
-      inspectChunkParts(flattenTemplate(node));
+      inspectChunkParts(flattenTemplate(node), ctx);
     } else if (node.type === 'ConditionalExpression') {
       // Direct full-path ternary emitted by Webpack 5 / Rsbuild for 1-2 async chunks:
       // e === 483 ? "static/js/async/483.a1b2c3d4.js" : ...

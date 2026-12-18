@@ -43,6 +43,22 @@ function isPlausiblePermissionCode(raw) {
   return /^[A-Za-z][A-Za-z0-9_.:/-]{1,95}$/.test(s);
 }
 
+function isStructuredPermissionCode(raw) {
+  if (!isPlausiblePermissionCode(raw)) return false;
+  const s = raw.trim();
+  // Exclude standard BCP-47 / ISO locale tags like zh_CN, en_US, ja-JP
+  if (/^[a-z]{2}[_-][A-Z]{2}$/.test(s)) return false;
+  // Colon-delimited (e.g. erp:order:approve, system:user:export)
+  if (/^[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_*-]+)+$/.test(s)) return true;
+  // Dot-delimited permission codes (e.g. order.approve, admin.users.edit)
+  if (/^[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)+$/.test(s)) return true;
+  // ALL_CAPS underscore/hyphen codes (e.g. BUSINESS_PRODUCTION_EDIT, JOB_RUN_APPROVE)
+  if (/^[A-Z][A-Z0-9]*(?:[_-][A-Z0-9]+)+$/.test(s)) return true;
+  // Explicit snake_case / camel_action permission identifiers (e.g. orgMerchant_add, menu_space_prod)
+  if (/^[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+$/.test(s) && s.length >= 6) return true;
+  return false;
+}
+
 export function extractPermissionGates({ program, code = '', filename, gateSource = "static", lineOffsets, stringConsts, objectConsts, objectConstNodes }) {
   const permissionGates = [];
   const referencedPermTableNames = new Set();
@@ -372,18 +388,44 @@ export function extractPermissionGates({ program, code = '', filename, gateSourc
     }
   });
 
-  // 5. Permission constant tables (named like PERMISSIONS/AUTH_CODES or directly referenced in a permission check)
+  // 5. Permission constant tables (named like PERMISSIONS/AUTH_CODES, or homogeneous minified tables referenced in a permission check)
   for (const [objName, propMap] of objectConsts.entries()) {
-    if (!PERMISSION_TABLE_NAME_RE.test(objName) && !referencedPermTableNames.has(objName)) continue;
+    const isNamedPermTable = PERMISSION_TABLE_NAME_RE.test(objName);
+    const isReferencedTable = referencedPermTableNames.has(objName);
+    if (!isNamedPermTable && !isReferencedTable) continue;
     const nodeMap = objectConstNodes.get(objName);
-    for (const [propKey, val] of propMap.entries()) {
-      if (typeof val !== 'string' || KNOWN_API_PREFIX_RE.test(val) || val.startsWith('/')) continue;
-      pushPermissionGate({
-        code: val,
-        kind: 'constant-table',
-        element: `${objName}.${propKey}`,
-        astNode: nodeMap?.get(propKey) || null
-      });
+    const entries = [...propMap.entries()].filter(
+      ([, val]) => typeof val === 'string' && !KNOWN_API_PREFIX_RE.test(val) && !val.startsWith('/')
+    );
+    if (entries.length === 0) continue;
+
+    if (isNamedPermTable) {
+      for (const [propKey, val] of entries) {
+        pushPermissionGate({
+          code: val,
+          kind: 'constant-table',
+          element: `${objName}.${propKey}`,
+          astNode: nodeMap?.get(propKey) || null
+        });
+      }
+      continue;
+    }
+
+    // For unnamed / general objects referenced in hasPermission(obj.KEY), avoid flooding FPs from mixed bags
+    // (e.g. { PERM_EDIT: 'order:edit', STATUS_OPEN: 'open', THEME_DARK: 'dark', LOCALE: 'zh_CN' }):
+    // emit the whole table ONLY if >=80% of its values are structured permission codes (minified perm table);
+    // otherwise only emit keys whose own property name matches PERMISSION_TABLE_NAME_RE with a structured code.
+    const structuredCount = entries.filter(([, val]) => isStructuredPermissionCode(val)).length;
+    const isHomogeneousPermTable = entries.length >= 2 && structuredCount / entries.length >= 0.8;
+    for (const [propKey, val] of entries) {
+      if (isHomogeneousPermTable || (PERMISSION_TABLE_NAME_RE.test(propKey) && isStructuredPermissionCode(val))) {
+        pushPermissionGate({
+          code: val,
+          kind: 'constant-table',
+          element: `${objName}.${propKey}`,
+          astNode: nodeMap?.get(propKey) || null
+        });
+      }
     }
   }
   return permissionGates;

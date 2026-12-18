@@ -73,8 +73,6 @@ export function walkAst(node, visit, context = { fnName: '' }) {
   let nextContext = context;
   if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportDefaultDeclaration') {
     nextContext = { ...context, exportNode: node };
-  } else if (node.type === 'FunctionDeclaration' && node.id?.name) {
-    nextContext = { ...context, fnName: node.id.name, fnNode: node };
   } else if (
     node.type === 'VariableDeclarator' &&
     node.id?.type === 'Identifier' &&
@@ -90,6 +88,15 @@ export function walkAst(node, visit, context = { fnName: '' }) {
   ) {
     const keyName = getPropertyKeyName(node.key);
     if (keyName) nextContext = { ...context, fnName: keyName, fnNode: node.value, declNode: node };
+  } else if (
+    node.type === 'FunctionDeclaration' ||
+    node.type === 'FunctionExpression' ||
+    node.type === 'ArrowFunctionExpression'
+  ) {
+    const prevStack = context.fnStack || [];
+    const nextStack = prevStack[prevStack.length - 1] === node ? prevStack : [...prevStack, node];
+    const fnName = node.id?.name || context.fnName || '';
+    nextContext = { ...context, fnName, fnNode: node, fnStack: nextStack };
   }
 
   visit(node, nextContext);
