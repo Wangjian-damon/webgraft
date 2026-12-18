@@ -187,7 +187,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const concurrency = options.concurrency ?? 12;
   const maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024;
   const headers = {
-    'user-agent': 'webgraft/0.6 (+authorized-analyzer)',
+    'user-agent': 'webgraft/0.7 (+authorized-analyzer)',
     ...(options.headers || {})
   };
 

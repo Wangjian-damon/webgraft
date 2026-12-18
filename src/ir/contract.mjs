@@ -1,5 +1,5 @@
 /**
- * Executable IR Contract Validator for WebGraft `schemaVersion: "0.6.0"`.
+ * Executable IR Contract Validator for WebGraft `schemaVersion: "0.7.0"`.
  * Verifies structural completeness, cold-scan honesty, stats consistency,
  * and secret-isolation invariants across CLI, MCP, tests, and release gates.
  */
@@ -52,7 +52,7 @@ function findUnredactedSecretInExample(keyName, val, pathLabel, fail, depth = 0)
 }
 
 /**
- * Validate a compiled WebGraft Capability Graph IR against the v0.6.0 contract.
+ * Validate a compiled WebGraft Capability Graph IR against the v0.7.0 contract.
  * @param {any} ir
  * @param {{ requireElapsedMs?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[], warnings: string[] }}
@@ -68,8 +68,8 @@ export function validateIrContract(ir, options = {}) {
   }
 
   // 1. Top-level schemaVersion & timestamps
-  if (ir.schemaVersion !== '0.6.0') {
-    fail(`schemaVersion must be "0.6.0", got ${JSON.stringify(ir.schemaVersion)}`);
+  if (ir.schemaVersion !== '0.7.0') {
+    fail(`schemaVersion must be "0.7.0", got ${JSON.stringify(ir.schemaVersion)}`);
   }
   if (typeof ir.generatedAt !== 'string' || !ir.generatedAt) {
     fail('generatedAt must be a non-empty ISO timestamp string');
@@ -80,7 +80,7 @@ export function validateIrContract(ir, options = {}) {
   if (!rm || typeof rm !== 'object') {
     fail('runManifest is required');
   } else {
-    if (rm.schemaVersion !== '0.6.0') fail(`runManifest.schemaVersion must be "0.6.0", got ${JSON.stringify(rm.schemaVersion)}`);
+    if (rm.schemaVersion !== '0.7.0') fail(`runManifest.schemaVersion must be "0.7.0", got ${JSON.stringify(rm.schemaVersion)}`);
     if (!VALID_RUN_MODES.has(rm.mode)) fail(`runManifest.mode invalid: ${JSON.stringify(rm.mode)}`);
     if (typeof rm.authCaptured !== 'boolean') fail('runManifest.authCaptured must be boolean');
     if (options.requireElapsedMs && (typeof rm.elapsedMs !== 'number' || !Number.isFinite(rm.elapsedMs) || rm.elapsedMs < 0)) {
@@ -306,7 +306,7 @@ export function validateIrContract(ir, options = {}) {
 }
 
 /**
- * Throw a descriptive error if an IR violates the v0.6.0 contract.
+ * Throw a descriptive error if an IR violates the v0.7.0 contract.
  * @param {any} ir
  * @param {string} [label]
  * @param {{ requireElapsedMs?: boolean }} [options]
@@ -314,7 +314,7 @@ export function validateIrContract(ir, options = {}) {
 export function assertIrContract(ir, label = 'IR', options = {}) {
   const res = validateIrContract(ir, options);
   if (!res.ok) {
-    throw new Error(`${label} failed v0.6.0 contract validation (${res.errors.length} error(s)):\n  - ${res.errors.join('\n  - ')}`);
+    throw new Error(`${label} failed v0.7.0 contract validation (${res.errors.length} error(s)):\n  - ${res.errors.join('\n  - ')}`);
   }
   return res;
 }

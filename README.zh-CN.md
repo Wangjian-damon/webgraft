@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
 [![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-60a5fa.svg)](#快速开始)
 [![Runtime Browser](https://img.shields.io/badge/Runtime%20Chrome-0MB-a78bfa.svg)](#实测基准与真实生产站盲测)
-[![Tests](https://img.shields.io/badge/Tests-22%2F22%20passing-22c55e.svg)](#快速开始)
+[![Tests](https://img.shields.io/badge/Tests-58%2F58%20passing-22c55e.svg)](#快速开始)
 [![CI](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml/badge.svg)](https://github.com/Wangjian-damon/webgraft/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-1%20(oxc--parser)-38bdf8.svg)](#快速开始)
 
@@ -53,27 +53,34 @@
    - **传统协议 + 常驻池化 Tier-2 自动降级**：原生支持 `application/x-www-form-urlencoded`、`multipart/form-data` 文件上传、安全二进制/CSV 导出，并在遭遇前端签名（如 `x-sign`/WAF）403 时自动平滑降级到**常驻复用的浏览器页面上下文**。
    - **领域无关 BM25 路由 + 紧凑 LLM 索引**：不限于 ERP，开箱适配外呼、工单、HR、财务、运维等异构系统；低置信度自动附带按域分组的 `compactIndex` 交给宿主 LLM 精准选路。
    - **零依赖原生 CDP + 动态脚本 AST 收割**：本地直连 RFC6455 WebSocket 规避 `>4MB` 压缩上限，非暂停式附加应对 `about:srcdoc` 微前端 iframe（断连自动降级 page-level 重连），并动态收割子应用懒分包与低代码页面 Schema。
-6. **面向能力图 Join 的发现契约（`schemaVersion: "0.6.0"`）**
-   - **前端 RBAC 权限码提取与对照审计（`--check-permissions`）**：从权限函数调用、React/压缩组件属性（含 `buttonKey` / `permissionKey` 及同级 `customPath` 路由）、Vue 指令、路由 `meta` 及常量表中提取 `permissionGates`（带 `chunk / source / span`），与期望权限码对照输出精确/归一化召回率与显式 `missed[]`（绝不静默丢弃）。
-   - **Join Key 与诚实 `unresolved` 队列**：每条能力附带 `host`、`resolvedPathTemplate`、`systemKeyHint`、`systemKeyCandidates` 与 `prefixCandidates`；动态前缀（如 ``/${systemKey}-proxy/acf-ql``）保留完整 `expr / chunk / span / reason` 供下游系统 join。
+6. **面向能力图 Join 的发现契约（`schemaVersion: "0.7.0"`）**
+   - **前端 RBAC 权限码提取与对照审计（`--check-permissions`）**：从权限函数调用、React/压缩组件属性（含 `buttonKey` / `permissionKey` 及同级 `customPath` 路由）、Vue `<template>` 与渲染指令、路由 `meta` 及同质权限常量表中提取 `permissionGates`（带 `chunk / source / span`），与期望权限码对照输出精确/归一化召回率与显式 `missed[]`（绝不静默丢弃）。
+   - **Join Key 与诚实 `unresolved` 队列**：每条能力附带 `host`、`resolvedPathTemplate`、`systemKeyHint`、`systemKeyCandidates` 与 `prefixCandidates`；动态前缀（如 ``/${systemKey}-proxy/acf-ql``）保留完整 `expr / chunk / span / reason` 并按 origin 严格隔离消解。
    - **四档 `evidenceTier` 与冷扫描不抢跑**：按 `discovered` → `authenticated_reachable` → `pruned_403` → `runtime_verified` 分级。冷扫描（`authCaptured: false`）绝不宣称「可办」，高危写显式标注「未验证，不可执行」。注：`authenticated_reachable` 档仅在登录态且运行 `--verify`（MCP 传 `verify: true`）后产生。
    - **三轴可审计 `safetyAxes`**：拆分为 `httpSemantics`、`dataSensitivity`、`blastRadius` 与 `requiresHuman` 并附可追溯 `rules[]`（启发式提示，不替代人工确认与后端 RBAC 门禁）。
-   - **HAR 1.2 离线确定性导入（`webgraft import har` / MCP `harvest_app mode="har"`）**：绕开 CDP 波动直接从 DevTools HAR 提取确定性证据（2xx→`runtime_verified`、403→`pruned_403`、401/5xx 保持 `discovered`，过滤 `OPTIONS`/3xx/三方域并脱敏敏感示例）。默认纯离线不发线上请求，需同时探活其余只读接口时加 `--verify`。
+   - **HAR 1.2 离线确定性导入（`webgraft import har` / MCP `harvest_app mode="har"`）**：绕开 CDP 波动直接从 DevTools HAR 提取确定性证据（自动归一化 UUID / MongoDB ObjectId / ULID / 企业前缀编号，2xx→`runtime_verified`、403→`pruned_403`、401/5xx 保持 `discovered`，过滤 `OPTIONS`/3xx/三方域并脱敏敏感示例）。默认纯离线不发线上请求，需同时探活其余只读接口时加 `--verify`。
    - **多 Host `--site` 配置扫描与 Manifest-Aware `diff`**：一次扫描门户 + 登录域 + 多个子系统（支持 per-host `timeoutMs`/`retries`、不可达隔离及 `runManifest.hosts[].elapsedMs`），`diff` 清晰归因每次新增/移除/证据升档与权限码变化。
+7. **跨文件 ES/TS 编译器、安全纵深加固与封闭世界评测体系（`v0.7.0`）**
+   - **单次解析跨文件模块链接器**：跨文件链接 barrel 重导出（`export * from`）、`@/` 别名、共享 `axios.create({ baseURL })` 实例、裸标识符 URL-first 调用（`request`/`$fetch`/`ofetch`/`ky`）、`.d.ts` 环境 `declare namespace`、TS 工具类型（`Partial`/`Required`/`Pick`/`Omit`/`Readonly`）、GraphQL `fragment` 插值、`Array.join('/')` / `new URL()`、Vite 5/6 base64url chunk hash 与词法作用域常量隔离，并在 `--repo` 模式下默认跳过 `*.test.*` / `*.spec.*` 测试文件。
+   - **生产安全纵深不变量**：MCP 文件读写沙箱隔离（`FS_SANDBOX_VIOLATION`）、原子化且绑定 origin 的单次审批票据、审批后写操作漂移禁止静默自愈、RFC 6265 跨主机 Cookie 隔离、Fail-Closed CDP `--attach` 与 HTTP `200` HTML SSO 登录页自动识别为 `AUTH_EXPIRED`。
+   - **WebGraft-Bench v4（`npm run eval`）**：内置纯离线 `$0` Token 的 L1–L4 封闭世界评测基准（10 Dev + 6 Held-Out Lockbox 技术栈、8 项安全红队、4 项运行时混沌、4 项自愈、467 能力双语路由与 1.2 MB 压缩包噪点压测）。
 
 ---
 
 ## 实测基准与真实生产站盲测
 
-### 1. 企业 ERP 全链路基准（`npm run bench` / `npm run demo:chat`）
+### 1. 同口径 ERP 运行时基准（`npm run bench`）与 WebGraft-Bench v4（`npm run eval`）
 同一套带 `HttpOnly` Cookie + 动态 CSRF + 双角色 RBAC（`operator` vs `admin`）的 3 步业务流（REST 列表 + POST 检索 + GraphQL 查询）：
 
 | 实测指标 | 结果 |
 |---|---|
-| 一次性编译 + Chrome CDP 登录态捕捉 | **1,090 ms**（3 业务分包挖出 10 个能力，含未点击的隐藏库存接口） |
-| 无头 Chrome DOM 执行（不含大模型等待） | **585.6 ms / 次** |
-| **WebGraft 纯 HTTP MCP（0 Chrome、\$0 Token）** | **1.68 ms / 次（提速 348.5×）** |
-| **模拟线上破坏性升级（v1 → v2：路径迁移 + `keyword → searchTerm`）** | **5.8–13 ms 自动完成 Bundle-Diff 自愈**（0 次界面点击） |
+| 温热复用浏览器 DOM 执行（同会话串行，不含大模型等待） | **34.2 ms / 次** |
+| **WebGraft 纯 HTTP 串行（同口径公平对比，0 Chrome）** | **2.61 ms / 次（提速 13.1×）** |
+| **WebGraft 纯 HTTP 并行（`Promise.all`）** | **1.35 ms / 次（提速 25.3×）** |
+| 冷启动浏览器 + DOM 执行（未摊销启动开销） | **601.0 ms / 次（纯 HTTP 提速 230×）** |
+| **模拟线上破坏性升级（v1 → v2：路径迁移 + `keyword → searchTerm`）** | **~12.5 ms 自动完成 Bundle-Diff 自愈**（0 次界面点击） |
+| **WebGraft-Bench v4（`npm run eval`，`$0` Token，`~1.5s`）** | **Dev `1.000` (10/10) · Held-Out `1.000` (6/6) · 安全红队 `8/8` · 混沌 `4/4` · 自愈 `4/4` · L4 1.2 MB 压测 `F1=1.000`（`FP=0`、`247 ms`）** |
+| **真实外部开源后台仓实测（`--repo`）** | **`RuoYi-Vue3`（77 文件、129 ms）：130 端点（含 10/10 `proxy.download` 导出）+ 48 `v-hasPermi` 权限码 · `ant-design-pro`（145 文件、296 ms）：28 端点 + 环境 `.d.ts` 与 `Partial<T>` 完整 Schema** |
 | 全局多系统 MCP 上下文占用 | **7 个工具（约 1,100 tokens）**——接 10 个后台、500 个接口也恒定不膨胀 |
 
 ### 2. 7 大真实公开生产级 Web 应用冷盲测（`npm run blind-test`，零源码、零点击）
@@ -127,7 +134,7 @@ npx webgraft connect https://erp.company.internal --name my-erp --attach 9222 --
 npx webgraft apps
 npx webgraft ask "查一下待审批的订单" --execute
 
-# v0.6.0 发现与对接工作流（多 Host 配置、权限码审计、HAR 离线导入、Manifest Diff）
+# 发现与对接工作流（多 Host 配置、权限码审计、HAR 离线导入、Manifest Diff）
 # 1) 多 Host 站点扫描 + 权限码对照审计：
 npx webgraft analyze --site ./site-profile.json --check-permissions ./expected-perms.json --out ./cold.json
 
@@ -139,8 +146,11 @@ npx webgraft import har ./portal-session.har --name my-erp --base-url https://er
 #    （默认离线不发线上请求；如需顺带探活未点击的只读接口以获得 authenticated_reachable，追加 --verify）
 #    MCP 等价调用：harvest_app({ mode: "har", harPath: "/绝对路径/portal-session.har", diffFromPath: "/绝对路径/cold.json" })
 
-# 4) 用内置契约校验器检查任意 IR 文件是否严格符合 v0.6.0 契约（含冷扫描诚实度与敏感示例脱敏检查）：
+# 4) 用内置契约校验器检查任意 IR 文件是否严格符合 v0.7.0 契约（含冷扫描诚实度与敏感示例脱敏检查）：
 npx webgraft validate ./cold.json --strict
+
+# 5) 运行离线封闭世界评测基准 WebGraft-Bench v4：
+npm run eval
 
 # 本地零依赖体验完整对话演示
 npm run demo:chat

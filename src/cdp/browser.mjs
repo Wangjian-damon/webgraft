@@ -1543,7 +1543,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       try {
         const u = new URL(item.url);
         if (u.origin !== origin && !allowedApiOrigins.includes(u.origin)) continue;
-        const fbHeaders = { 'user-agent': 'webgraft/0.6 (+authorized-analyzer)', referer: `${origin}/` };
+        const fbHeaders = { 'user-agent': 'webgraft/0.7 (+authorized-analyzer)', referer: `${origin}/` };
         const ck = buildCookieHeaderForUrl(cookies, item.url);
         if (ck) fbHeaders.cookie = ck;
         const fbRes = await fetch(item.url, { headers: fbHeaders, signal: AbortSignal.timeout(2000) });
@@ -1750,7 +1750,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
           return;
         }
         const headers = {
-          'user-agent': 'webgraft/0.6 (+authorized-analyzer)',
+          'user-agent': 'webgraft/0.7 (+authorized-analyzer)',
           referer: `${origin}/`
         };
         // Strictly send portal auth ONLY to exact same origin or explicitly declared apiBaseUrls (never across multi-tenant suffixes like .aliyuncs.com)

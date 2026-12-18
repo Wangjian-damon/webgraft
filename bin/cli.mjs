@@ -132,7 +132,7 @@ function resolveIrAndSessionPaths(flags, homeDir) {
 }
 
 function usage() {
-  console.log(`webgraft (v0.6.0) — Zero-UI Pure-HTTP Bridge, Capability Portrait & Discovery Compiler for Any Web App
+  console.log(`webgraft (v0.7.0) — Zero-UI Pure-HTTP Bridge, Capability Portrait & Discovery Compiler for Any Web App
 
 Usage:
   webgraft mcp [--strict-tickets] [--trust-host-prompt] [--home ~/.webgraft] [--ir capabilities.json]
