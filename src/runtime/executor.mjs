@@ -163,17 +163,22 @@ export function validatePreFlight(cap, rawArgs = {}) {
     ...Object.entries(cap.bodyParams || {}).map(([k, m]) => ({ location: 'body', name: k, meta: m }))
   ];
 
-  // Fail-closed RPC Action Pinning: block attempts to override a pinned RPC action discriminator (prevents action smuggling)
+  // Fail-closed RPC Action Pinning (case-insensitive to block Method=/ACTION= smuggling)
   const pinnedRpc = cap.actionParam && cap.actionParam.name && cap.actionParam.value ? cap.actionParam : null;
-  if (pinnedRpc && args[pinnedRpc.name] !== undefined && String(args[pinnedRpc.name]) !== String(pinnedRpc.value)) {
-    violations.push({
-      field: pinnedRpc.name,
-      location: pinnedRpc.in === 'body' ? 'body' : 'query',
-      code: 'RPC_ACTION_MISMATCH',
-      expected: pinnedRpc.value,
-      actual: args[pinnedRpc.name],
-      message: `Cannot override pinned RPC action "${pinnedRpc.name}=${pinnedRpc.value}" with "${args[pinnedRpc.name]}"`
-    });
+  if (pinnedRpc) {
+    const pinnedLower = pinnedRpc.name.toLowerCase();
+    for (const [argKey, argVal] of Object.entries(args)) {
+      if (argKey.toLowerCase() === pinnedLower && argVal !== undefined && String(argVal) !== String(pinnedRpc.value)) {
+        violations.push({
+          field: argKey,
+          location: pinnedRpc.in === 'body' ? 'body' : 'query',
+          code: 'RPC_ACTION_MISMATCH',
+          expected: pinnedRpc.value,
+          actual: argVal,
+          message: `Cannot override pinned RPC action "${pinnedRpc.name}=${pinnedRpc.value}" with "${argKey}=${argVal}"`
+        });
+      }
+    }
   }
 
   for (const { location, name, meta } of allParams) {
@@ -197,7 +202,7 @@ export function validatePreFlight(cap, rawArgs = {}) {
 
     if (val === undefined || val === null || val === '') continue;
 
-    if (Array.isArray(meta.enum) && meta.enum.length > 0 && !meta.enum.includes(val)) {
+    if (Array.isArray(meta.enum) && meta.enum.length > 0 && !meta.enum.includes(val) && !meta.enum.includes(String(val))) {
       const formattedAllowed = meta.enum
         .map((v) => (meta.enumLabels?.[v] ? `${v}(${meta.enumLabels[v]})` : String(v)))
         .join(', ');
@@ -439,17 +444,22 @@ async function buildRequestSpec(ir, cap, rawArgs = {}, fsPolicy = {}) {
   let contentType = '';
   let previewBody = undefined;
 
-  // Enforce & auto-inject pinned RPC action discriminator (prevents RPC action smuggling & removes boilerplate)
+  // Enforce & auto-inject pinned RPC action discriminator case-insensitively (blocks case-variant smuggling)
   const pinnedRpc = cap.actionParam && cap.actionParam.name && cap.actionParam.value ? cap.actionParam : null;
   if (pinnedRpc) {
-    if (args[pinnedRpc.name] !== undefined && String(args[pinnedRpc.name]) !== String(pinnedRpc.value)) {
-      throw new Error(
-        `RPC_ACTION_MISMATCH: Cannot override pinned RPC action "${pinnedRpc.name}=${pinnedRpc.value}" with "${args[pinnedRpc.name]}"`
-      );
+    const pinnedLower = pinnedRpc.name.toLowerCase();
+    for (const [argKey, argVal] of Object.entries(args)) {
+      if (argKey.toLowerCase() === pinnedLower) {
+        if (argVal !== undefined && String(argVal) !== String(pinnedRpc.value)) {
+          throw new Error(
+            `RPC_ACTION_MISMATCH: Cannot override pinned RPC action "${pinnedRpc.name}=${pinnedRpc.value}" with "${argKey}=${argVal}"`
+          );
+        }
+        usedKeys.add(argKey); // strip case-variant duplicates from query & body
+      }
     }
     if (pinnedRpc.in === 'query') {
       url.searchParams.set(pinnedRpc.name, String(pinnedRpc.value));
-      usedKeys.add(pinnedRpc.name);
     }
   }
 

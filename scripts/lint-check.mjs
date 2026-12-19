@@ -81,8 +81,8 @@ async function main() {
   const toolsReply = await mcp.handleRequest({ id: 2, method: 'tools/list' });
   const tools = toolsReply?.result?.tools || [];
   const toolsChars = JSON.stringify(tools).length;
-  if (tools.length !== 7) {
-    errors.push(`Expected 7 MCP tools, got ${tools.length}`);
+  if (tools.length !== 8) {
+    errors.push(`Expected 8 MCP tools, got ${tools.length}`);
   }
   if (toolsChars >= 4800) {
     errors.push(`MCP tool schema budget exceeded: ${toolsChars} chars (limit < 4800)`);

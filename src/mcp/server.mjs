@@ -3,6 +3,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { captureSessionViaCdp, createPageFetchPool } from '../cdp/browser.mjs';
 import { executeCapability } from '../runtime/executor.mjs';
+import { executeWorkflow } from '../runtime/workflow-runner.mjs';
 import { loadSession, mergeSessions, redactSession, saveSession } from '../runtime/session-store.mjs';
 import { renderCapabilitiesPlaybook } from '../runtime/playbook.mjs';
 import { canUseNativeOsDialog } from '../runtime/approval.mjs';
@@ -123,6 +124,21 @@ const BRIDGE_TOOLS = [
         approvalTicketId: { type: 'string' }
       }
     }
+  },
+  {
+    name: 'run_workflow',
+    description: 'Execute a compiled multi-step Composite Workflow (runs pre-flight reads & token bindings silently, collapses writes into 1 human approval).',
+    inputSchema: {
+      type: 'object',
+      required: ['workflowId'],
+      properties: {
+        appId: { type: 'string' },
+        workflowId: { type: 'string' },
+        impactSummary: { type: 'string' },
+        args: { type: 'object', additionalProperties: true },
+        approvalTicketId: { type: 'string' }
+      }
+    }
   }
 ];
 
@@ -188,7 +204,12 @@ export function createMcpHandler({
       if (loaded) return loaded;
     }
 
-    if (pinnedApp && (!capabilityId || (pinnedApp.ir.capabilities || []).some((c) => c.id === capabilityId))) {
+    if (
+      pinnedApp &&
+      (!capabilityId ||
+        (pinnedApp.ir.capabilities || []).some((c) => c.id === capabilityId) ||
+        (pinnedApp.ir.workflows || []).some((w) => w.id === capabilityId))
+    ) {
       const s = pinnedApp.session || (pinnedApp.paths.sessionPath ? await loadSession(pinnedApp.paths.sessionPath) : null);
       return { ...pinnedApp, session: s };
     }
@@ -200,7 +221,11 @@ export function createMcpHandler({
       return { ...only, session: s };
     }
     if (capabilityId) {
-      const matched = apps.find((a) => (a.ir.capabilities || []).some((c) => c.id === capabilityId));
+      const matched = apps.find(
+        (a) =>
+          (a.ir.capabilities || []).some((c) => c.id === capabilityId) ||
+          (a.ir.workflows || []).some((w) => w.id === capabilityId)
+      );
       if (matched) {
         const s = matched.session || (matched.paths?.sessionPath ? await loadSession(matched.paths.sessionPath) : null);
         return { ...matched, session: s };
@@ -482,6 +507,15 @@ export function createMcpHandler({
             baseUrl: a.meta.baseUrl,
             principal: a.session?.principal || a.ir?.personalProfile || a.meta?.principal || undefined,
             stats: a.ir.stats,
+            workflows:
+              Array.isArray(a.ir?.workflows) && a.ir.workflows.length > 0
+                ? a.ir.workflows.map((w) => ({
+                    id: w.id,
+                    goal: w.goal || w.id,
+                    requiresApproval: Boolean(w.approvalCollapse?.requiresApproval),
+                    inputs: (w.inputs || []).map((i) => i.name)
+                  }))
+                : undefined,
             hasSession: Boolean(a.session?.cookies?.length || a.session?.bearerToken),
             playbookUri: `webgraft://apps/${a.meta.appId}/playbook`
           }))
@@ -498,6 +532,7 @@ export function createMcpHandler({
       } else if (toolName === 'describe_capability') {
         const app = await resolveTargetApp(toolArgs.appId, toolArgs.capabilityId);
         const cap = app?.ir?.capabilities?.find((c) => c.id === toolArgs.capabilityId);
+        const wf = !cap ? app?.ir?.workflows?.find((w) => w.id === toolArgs.capabilityId) : null;
         payload = cap
           ? {
               appId: app.meta.appId,
@@ -515,6 +550,7 @@ export function createMcpHandler({
               requiresBrowserContext: cap.requiresBrowserContext || undefined,
               protocol: cap.protocol,
               operationName: cap.operationName,
+              actionKey: cap.actionKey || undefined,
               resolvedFromUnresolved: cap.resolvedFromUnresolved || undefined,
               safety: cap.safety,
               safetyAxes: cap.safetyAxes || undefined,
@@ -535,7 +571,18 @@ export function createMcpHandler({
               bodyParams: cap.bodyParams,
               sampleResponse: cap.sampleResponse || undefined
             }
-          : { error: 'NOT_FOUND', appId: toolArgs.appId || null, capabilityId: toolArgs.capabilityId };
+          : wf
+            ? {
+                kind: 'workflow',
+                appId: app.meta.appId,
+                id: wf.id,
+                goal: wf.goal,
+                recommendedTool: 'run_workflow',
+                inputs: wf.inputs,
+                stepsCount: wf.steps?.length || 0,
+                approvalCollapse: wf.approvalCollapse
+              }
+            : { error: 'NOT_FOUND', appId: toolArgs.appId || null, capabilityId: toolArgs.capabilityId };
       } else if (toolName === 'run_read') {
         const app = await resolveTargetApp(toolArgs.appId, toolArgs.capabilityId);
         if (!app) {
@@ -636,6 +683,46 @@ export function createMcpHandler({
             onPersistIr: app.paths?.irPath
               ? async (updated) => fs.writeFile(app.paths.irPath, JSON.stringify(updated, null, 2))
               : null
+          });
+        }
+      } else if (toolName === 'run_workflow') {
+        const allApps = await resolveAllApps();
+        let app = toolArgs.appId ? await resolveTargetApp(toolArgs.appId) : null;
+        if (!app && toolArgs.workflowId) {
+          app = allApps.find((a) => (a.ir?.workflows || []).some((w) => w.id === toolArgs.workflowId)) || null;
+        }
+        if (!app) {
+          payload = {
+            ok: false,
+            error: 'WORKFLOW_NOT_FOUND',
+            message: `Workflow "${toolArgs.workflowId || ''}" not found in any connected app.`
+          };
+        } else {
+          const allSessions = [];
+          for (const a of allApps) {
+            const s = a.session || (a.paths?.sessionPath ? await loadSession(a.paths.sessionPath) : null);
+            if (s) allSessions.push(s);
+          }
+          const primarySession =
+            app.session || (app.paths?.sessionPath ? await loadSession(app.paths.sessionPath) : null);
+          const resolvedApprovalMode = strictTickets
+            ? 'ticket'
+            : trustHostPrompt
+              ? 'host-native'
+              : 'os-dialog';
+          payload = await executeWorkflow({
+            ir: app.ir,
+            appName: app.meta.name || app.meta.appId,
+            workflowId: String(toolArgs.workflowId || ''),
+            args: toolArgs.args || {},
+            session: primarySession,
+            allSessions,
+            approvalMode: resolvedApprovalMode,
+            approvalTicketId: String(toolArgs.approvalTicketId || ''),
+            approvalStoreDir: effectiveApprovalsDir,
+            nativeApprovalHandler,
+            impactSummary: String(toolArgs.impactSummary || ''),
+            auditLogPath: effectiveAuditPath
           });
         }
       } else {

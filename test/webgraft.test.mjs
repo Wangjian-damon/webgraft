@@ -248,11 +248,12 @@ test('End-to-end PoC: Triple-source extraction, CDP RBAC capture, pure-HTTP exec
     assert.equal(expiredRes.httpStatus, 200, 'Enterprise endpoint returns HTTP 200 with envelope code=401');
     assert.equal(expiredRes.anomaly?.kind, 'AUTH_EXPIRED');
 
-    // 9. Zero-UI Bridge 7-tool MCP protocol verification (connect_app, harvest_app, list_apps, match_intent, describe_capability, run_read, run_write)
+    // 9. Zero-UI Bridge 8-tool MCP protocol verification (connect_app, harvest_app, list_apps, match_intent, describe_capability, run_read, run_write, run_workflow)
     const mcp = createMcpHandler({ ir, session: adminCapture.session, portalName: 'acme-erp' });
     const toolsReply = await mcp.handleRequest({ id: 1, method: 'tools/list' });
-    assert.equal(toolsReply.result.tools.length, 7);
+    assert.equal(toolsReply.result.tools.length, 8);
     assert.ok(toolsReply.result.tools.some((t) => t.name === 'harvest_app'));
+    assert.ok(toolsReply.result.tools.some((t) => t.name === 'run_workflow'));
     const toolsChars = JSON.stringify(toolsReply.result.tools).length;
     assert.ok(toolsChars < 4800, `Expected lean MCP tool schema (<1200 tokens), got ${toolsChars} chars`);
 

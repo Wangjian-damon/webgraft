@@ -145,10 +145,12 @@ const RPC_DISPATCH_KEYS = ['method', 'action', 'cmd', 'op', 'operation', 'servic
 const RPC_ENDPOINT_PATH_RE =
   /(?:\.(?:do|action|ashx|asmx|jsp|php|cgi|aspx)$|\/(?:rpc|dispatcher|invoke|handler|common|action)(?:\/|$))/i;
 const RPC_ACTION_VALUE_RE = /^[a-zA-Z][a-zA-Z0-9_.:/-]{1,63}$/;
-const RPC_IGNORED_ACTION_VALS = new Set([
-  'get', 'post', 'put', 'delete', 'patch', 'head', 'options',
+// NEVER ignore `delete` (e.g. `?action=delete` or `?method=delete` is a destructive RPC action!).
+// Only ignore generic non-action filter/boolean tokens; ignore HTTP verb literals only on `method=` when non-destructive.
+const RPC_IGNORED_GENERIC_VALS = new Set([
   'true', 'false', 'null', 'undefined', 'all', 'none', 'default', 'ok', 'yes', 'no'
 ]);
+const RPC_HTTP_METHOD_NOISE_VALS = new Set(['get', 'post', 'put', 'patch', 'head', 'options']);
 
 function extractValidRpcActionFromMap(paramMap, location) {
   if (!paramMap || typeof paramMap !== 'object') return null;
@@ -158,7 +160,9 @@ function extractValidRpcActionFromMap(paramMap, location) {
       const raw = meta?.example;
       if (typeof raw !== 'string') continue;
       const val = raw.trim();
-      if (!val || !RPC_ACTION_VALUE_RE.test(val) || RPC_IGNORED_ACTION_VALS.has(val.toLowerCase())) continue;
+      const lowerVal = val.toLowerCase();
+      if (!val || !RPC_ACTION_VALUE_RE.test(val) || RPC_IGNORED_GENERIC_VALS.has(lowerVal)) continue;
+      if (key === 'method' && RPC_HTTP_METHOD_NOISE_VALS.has(lowerVal) && val === val.toUpperCase()) continue;
       return { in: location, name: actualKey, value: val, actionKey: `${actualKey}=${val}` };
     }
   }
@@ -1276,7 +1280,8 @@ export function mergeCapabilities(candidates, meta = {}) {
           method: matchedRuntime.method,
           pathTemplate: matchedRuntime.pathTemplate,
           symbolName: matchedRuntime.symbolName,
-          operationName: matchedRuntime.operationName || ''
+          operationName: matchedRuntime.operationName || '',
+          actionKey: matchedRuntime.actionKey || ''
         });
       }
       const safetyInfo = classifySafetyDetailed({
@@ -1284,6 +1289,7 @@ export function mergeCapabilities(candidates, meta = {}) {
         pathTemplate: matchedRuntime.pathTemplate,
         symbolName: matchedRuntime.symbolName || '',
         operationName: matchedRuntime.operationName || '',
+        actionKey: matchedRuntime.actionKey || '',
         graphqlType: matchedRuntime.graphqlType || '',
         evidence: matchedRuntime.evidence,
         span: matchedRuntime.span || uEntry.span
@@ -1700,6 +1706,13 @@ export function mergeCapabilities(candidates, meta = {}) {
     capabilities,
     unresolved,
     permissionGates,
+    ...(Array.isArray(meta.workflows) && meta.workflows.length > 0
+      ? {
+          workflows: [
+            ...new Map(meta.workflows.filter((w) => w && w.id).map((w) => [w.id, w])).values()
+          ]
+        }
+      : {}),
     ...(permissionAudit ? { permissionAudit } : {})
   };
 }
@@ -1714,6 +1727,7 @@ export function resolveUnresolvedWithRuntimeTraffic(ir, runtimeCandidates = [], 
     ...(ir?.target || {}),
     unresolved: ir?.unresolved || [],
     permissionGates: ir?.permissionGates || [],
+    workflows: ir?.workflows || undefined,
     hosts: ir?.runManifest?.hosts || undefined,
     chunkHashes: ir?.runManifest?.chunkHashes || undefined,
     resolvedPrefixes: {

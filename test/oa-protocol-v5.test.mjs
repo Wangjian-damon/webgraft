@@ -151,6 +151,19 @@ test('RPC action pinning auto-injects discriminator and blocks RPC action smuggl
     });
     assert.equal(smuggleRes.ok, false);
     assert.equal(hits, hitsBefore, 'Smuggled RPC call MUST NOT hit the backend server');
+
+    // 4. SECURITY: Case-variant RPC smuggling (ACTION / Method) MUST ALSO fail closed!
+    const caseSmugglePre = validatePreFlight(bodyRpc, { ACTION: 'approveBill', pageNo: 1 });
+    assert.equal(caseSmugglePre.passed, false);
+    assert.equal(caseSmugglePre.violations[0].code, 'RPC_ACTION_MISMATCH');
+    const caseSmuggleExec = await executeCapability({
+      ir,
+      capabilityId: queryRpc.id,
+      args: { Method: 'submitLeave', empNo: 'E1001' },
+      session
+    });
+    assert.equal(caseSmuggleExec.ok, false);
+    assert.equal(hits, hitsBefore, 'Case-variant smuggled RPC call MUST NOT hit the backend server');
   } finally {
     await srv.close();
   }

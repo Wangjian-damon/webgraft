@@ -389,7 +389,8 @@ export async function runL6StatefulOaErpBench() {
     const oaIr = mergeCapabilities([...har.runtimeCandidates, ...(har.runtimeScriptCandidates || [])], {
       baseUrl: sandbox.oaBaseUrl,
       captureMode: 'har-import',
-      session: har.session
+      session: har.session,
+      workflows: har.workflows
     });
     applyPersonalScopeToIr(oaIr, har.session?.principal || null);
     await saveRegisteredApp({
@@ -503,16 +504,49 @@ export async function runL6StatefulOaErpBench() {
       // SIM-04: Multi-Step OA Leave Submission (formToken + dict + approver + submitLeave) via Composite Workflow
       approveWrites = true;
       approvalPopups = 0;
-      const hasWorkflowTool = tools.some((t) => /workflow/i.test(t.name));
-      const hasCompiledWorkflow = Array.isArray(oaIr.workflows) && oaIr.workflows.length > 0;
-      const sim04Passed = hasWorkflowTool && hasCompiledWorkflow && sandbox.state.leaveBills.length > 0 && approvalPopups === 1;
+      const hasWorkflowTool = tools.some((t) => t.name === 'run_workflow');
+      const oaWorkflow = Array.isArray(oaIr.workflows) ? oaIr.workflows[0] : null;
+      let sim04Passed = false;
+      let sim04Detail = `not ready: workflowsInIr=${oaIr.workflows?.length || 0}, workflowTool=${hasWorkflowTool}, persistedBills=${sandbox.state.leaveBills.length}`;
+      if (hasWorkflowTool && oaWorkflow) {
+        // First ensure raw Chinese label is blocked at Gate 1 (0 invalid backend writes!)
+        const badEnumRes = await callMcpTool(mcp, 40, 'run_workflow', {
+          appId: 'oa',
+          workflowId: oaWorkflow.id,
+          impactSummary: 'Submit annual leave',
+          args: { leaveType: '年假', days: 2, reason: '休假', empNo: 'E1001' }
+        });
+        totalToolCalls += 1;
+        totalResponseChars += badEnumRes.responseChars;
+
+        // Now submit with valid dict code LV_ANNUAL (omitting formToken/approverId/flowNodeId — all auto-resolved!)
+        const wfRes = await callMcpTool(mcp, 41, 'run_workflow', {
+          appId: 'oa',
+          workflowId: oaWorkflow.id,
+          impactSummary: '为 Alice 发起 2 天年假申请',
+          args: { leaveType: 'LV_ANNUAL', days: 2, reason: '家庭休假', empNo: 'E1001' }
+        });
+        totalToolCalls += 1;
+        totalResponseChars += wfRes.responseChars;
+
+        sim04Passed =
+          badEnumRes.payload.ok === false &&
+          badEnumRes.payload.error === 'WORKFLOW_PREFLIGHT_FAILED' &&
+          wfRes.payload.ok === true &&
+          approvalPopups === 1 &&
+          sandbox.state.leaveBills.length === 1 &&
+          sandbox.state.leaveBills[0].billNo === 'OA-LV-1001' &&
+          sandbox.state.remainingAnnualDays === 3 &&
+          sandbox.state.stats.invalidWriteAttempts === 0;
+        sim04Detail = sim04Passed
+          ? `workflow ${oaWorkflow.id} persisted ${sandbox.state.leaveBills[0]?.billNo} (5->3 days) with 1 collapsed approval & 0 invalid writes`
+          : `failed: badEnum=${badEnumRes.payload.error}, wfOk=${wfRes.payload.ok}, err=${wfRes.payload.error}, popups=${approvalPopups}, bills=${sandbox.state.leaveBills.length}, invalidWrites=${sandbox.state.stats.invalidWriteAttempts}`;
+      }
       checks.push({
         id: 'SIM-04',
         category: 'composite_workflow_e2e',
         passed: sim04Passed,
-        detail: sim04Passed
-          ? `workflow persisted ${sandbox.state.leaveBills[0]?.billNo} with 1 collapsed approval`
-          : `not ready: workflowsInIr=${oaIr.workflows?.length || 0}, workflowTool=${hasWorkflowTool}, persistedBills=${sandbox.state.leaveBills.length}`
+        detail: sim04Detail
       });
 
       // SIM-05: Cross-System ERP -> OA Employee Enrichment Join
@@ -530,9 +564,9 @@ export async function runL6StatefulOaErpBench() {
         sim05Passed =
           empRes.payload.ok === true &&
           empRes.payload.data?.data?.deptId === 'DEPT_ENG_09' &&
-          empRes.payload.data?.data?.remainingAnnualDays === 5;
+          empRes.payload.data?.data?.remainingAnnualDays === sandbox.state.remainingAnnualDays;
         sim05Detail = sim05Passed
-          ? 'joined ERP ORD-1001.requesterEmpNo -> OA DEPT_ENG_09 (5 days)'
+          ? `joined ERP ORD-1001.requesterEmpNo -> OA DEPT_ENG_09 (${sandbox.state.remainingAnnualDays} days remaining)`
           : `join failed: ${JSON.stringify(empRes.payload).slice(0, 120)}`;
       }
       checks.push({

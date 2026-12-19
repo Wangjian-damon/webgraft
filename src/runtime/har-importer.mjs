@@ -10,6 +10,7 @@ import {
   summarizeSampleResponse
 } from '../cdp/lowcode.mjs';
 import { extractPrincipalFromPayload, mergePrincipals } from './capability-graph.mjs';
+import { compileWorkflowFromHar } from '../extract/workflow-compiler.mjs';
 
 const BLOCKED_TELEMETRY_HOSTS =
   /(^|\.)(google-analytics\.com|googletagmanager\.com|doubleclick\.net|sentry\.io|datadoghq\.com|segment\.io|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)$/i;
@@ -21,11 +22,28 @@ const STATIC_NON_SCRIPT_EXT_RE =
 const NON_API_MIME_RE = /^(?:text\/html|text\/css|image\/|font\/|audio\/|video\/)/i;
 const JS_MIME_RE = /(?:javascript|ecmascript)/i;
 const API_LIKE_PATH_RE = /\/(api|gateway|graphql|gql|trpc|rpc|rest|v\d+|[a-z0-9_-]+-proxy)(\/|$)|\.(?:do|action|ashx|asmx)(?:$|\/)/i;
-const HIDDEN_TOKEN_NAME_RE = /(?:token|csrf|xsrf|nonce|guard|verify|ticket|sign|requestverificationtoken)/i;
 const GENERIC_DICT_STOPWORDS = new Set([
   'api', 'v1', 'v2', 'prod', 'system', 'dict', 'dicts', 'data', 'type', 'types',
   'common', 'do', 'get', 'list', 'query', 'options', 'items', 'rows', 'records', 'weaver', 'oa'
 ]);
+
+function isHiddenTokenFieldName(name = '') {
+  const words = String(name || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (words.length === 0) return false;
+  const set = new Set(words);
+  const last = words[words.length - 1];
+  if (set.has('csrf') || set.has('xsrf') || set.has('nonce') || set.has('antiforgery')) return true;
+  if (last === 'token' || last === 'verificationtoken') return true;
+  if (last === 'guard' && (set.has('csrf') || set.has('xsrf') || set.has('form'))) return true;
+  if (last === 'ticket' && (set.has('sso') || set.has('cas') || set.has('auth') || set.has('login') || set.has('form'))) {
+    return true;
+  }
+  return false;
+}
 
 function tokenizeSemanticName(str = '') {
   return String(str || '')
@@ -42,10 +60,10 @@ function extractHtmlFormMetadata(htmlText = '') {
 
   // 1. Extract hidden input token field NAMES only (never raw secret values!)
   for (const m of htmlText.matchAll(/<input\b[^>]*type=["']?hidden["']?[^>]*>/gi)) {
-    const nameM = m[0].match(/\bname=["']([^"']+)["']/i);
+    const nameM = m[0].match(/\bname=(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i);
     if (!nameM) continue;
-    const fieldName = nameM[1].trim();
-    if (fieldName && HIDDEN_TOKEN_NAME_RE.test(fieldName)) {
+    const fieldName = (nameM[1] || nameM[2] || nameM[3] || '').trim();
+    if (fieldName && isHiddenTokenFieldName(fieldName)) {
       hiddenTokens.push(fieldName);
     }
   }
@@ -146,7 +164,9 @@ function groundObservedDictsOntoCandidates(candidates, observedDicts) {
           const valMatched = Boolean(ex && valSet.has(ex));
           let score = 0;
           if (dict.exactFieldName && dict.exactFieldName === paramLower) {
-            score = valMatched ? 100 : 80;
+            // Never ground an incompatible <select> enum when observed non-empty example is outside valSet!
+            if (valMatched) score = 100;
+            else if (!ex) score = 80;
           } else if (valMatched && paramTokens.length > 0) {
             const overlap = paramTokens.filter((t) => dict.hintTokens.has(t));
             if (overlap.length > 0) {
@@ -527,6 +547,20 @@ export function importHarObject(harJson, options = {}) {
 
   groundObservedDictsOntoCandidates(runtimeCandidates, observedDicts);
 
+  const compiledWorkflows = [];
+  if (options.compileWorkflow !== false) {
+    const wf = compileWorkflowFromHar(harJson, {
+      baseUrl: primaryOrigin,
+      apiBaseUrls: allowedApiOrigins,
+      allowCrossOrigin,
+      goal: options.workflowGoal || '',
+      workflowId: options.workflowId || ''
+    });
+    if (wf && wf.steps.length >= 2 && wf.totalDataFlowEdges >= 1) {
+      compiledWorkflows.push(wf);
+    }
+  }
+
   const hiddenFormTokenList = [...hiddenFormTokens];
   const extraApiOrigins = [...observedApiOrigins].filter((o) => o !== primaryOrigin);
   const session = {
@@ -552,6 +586,7 @@ export function importHarObject(harJson, options = {}) {
     runtimeScriptPrefixHints,
     runtimeScriptBaseUrls: [...runtimeScriptBaseUrls],
     hiddenFormTokens: hiddenFormTokenList,
+    workflows: compiledWorkflows,
     runtimeScriptCount,
     trafficCount: runtimeCandidates.length,
     totalHarEntries: entries.length,

@@ -261,7 +261,7 @@ export const WORKFLOW_DEV_CASES = [
         { toStep: 's3', target: 'body.totalAmount', fromStep: 's1', fromPath: 'data.totalAmount' }
       ],
       forbiddenSpuriousBindings: [],
-      expectedUserInputs: ['prId', 'note'],
+      expectedUserInputs: ['prCode', 'note'],
       expectedPlumbingParams: ['vendorId', 'paymentTerm', 'sourcePrCode'],
       expectedApproval: {
         requiresApproval: true,

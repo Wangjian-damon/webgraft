@@ -297,8 +297,8 @@ test('Bench v5 regression gate passes equal/improved scores and fails on regress
           hardVetoesPassed: true,
           devComposite: 1,
           heldoutComposite: 1,
-          frontierDevComposite: 0.99,
-          frontierLockboxComposite: 0.99,
+          frontierDevComposite: 1.05,
+          frontierLockboxComposite: 1.05,
           summary: {}
         }
       }),

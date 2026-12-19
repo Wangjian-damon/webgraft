@@ -392,6 +392,9 @@ export async function runConnectWorkflow({
     if (existingApp.ir.permissionGates?.length) {
       analyzed.meta.permissionGates = [...(analyzed.meta.permissionGates || []), ...existingApp.ir.permissionGates];
     }
+    if (existingApp.ir.workflows?.length) {
+      analyzed.meta.workflows = [...(analyzed.meta.workflows || []), ...existingApp.ir.workflows];
+    }
     if (existingApp.ir.target?.resolvedPrefixes) {
       analyzed.meta.resolvedPrefixes = {
         ...existingApp.ir.target.resolvedPrefixes,
@@ -700,10 +703,15 @@ export async function runHarvestWorkflow({
 
   mergeCapturedIntoAnalysis(analyzed, captured);
   const mergedSession = mergeSessions(existingApp?.session, captured.session);
+  const mergedWorkflows = [
+    ...(Array.isArray(existingApp?.ir?.workflows) ? existingApp.ir.workflows : []),
+    ...(Array.isArray(captured?.workflows) ? captured.workflows : [])
+  ];
   const ir = mergeCapabilities(analyzed.allCandidates, {
     ...analyzed.meta,
     baseUrl: new URL(targetUrl).origin,
-    session: mergedSession
+    session: mergedSession,
+    workflows: mergedWorkflows.length > 0 ? mergedWorkflows : undefined
   });
   if (mergedSession?.principal) {
     applyPersonalScopeToIr(ir, mergedSession.principal);

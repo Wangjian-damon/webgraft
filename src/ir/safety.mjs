@@ -76,7 +76,8 @@ export function splitIdentifierWords(str) {
     .filter(Boolean);
 }
 
-const RPC_GATEWAY_PATH_VERBS = new Set(['dispatch', 'invoke', 'execute', 'exec', 'run']);
+const RPC_GATEWAY_PATH_VERBS = new Set(['dispatch', 'invoke']);
+const RPC_EXPLICIT_ACTION_PREFIX_RE = /^(?:method|action|cmd|op|operation|act|func|command)=/i;
 
 /**
  * Detailed safety classification with verb semantics, HTTP-method conflict detection
@@ -93,15 +94,22 @@ export function classifySafetyDetailed({
   span = undefined
 }) {
   const m = String(method || 'GET').toUpperCase();
-  const actionVal = actionKey
-    ? String(actionKey).includes('=')
-      ? String(actionKey).split('=').slice(1).join('=')
-      : String(actionKey)
+  const rawActionKey = String(actionKey || '').trim();
+  const actionVal = rawActionKey
+    ? rawActionKey.includes('=')
+      ? rawActionKey.split('=').slice(1).join('=')
+      : rawActionKey
     : '';
   const rawPathWords = splitIdentifierWords(pathTemplate);
-  // On explicit single-URL RPC gateways (e.g. /api/invoke?method=getDict or /api/v1/dispatch + cmd=queryLedger),
-  // ignore generic dispatcher path verbs so the RPC action's own semantics govern READ_POST vs WRITE (fail-closed if unknown).
-  const pathWords = actionVal ? rawPathWords.filter((w) => !RPC_GATEWAY_PATH_VERBS.has(w)) : rawPathWords;
+  // Only ignore generic RPC gateway dispatcher words (`dispatch`, `invoke`) when an explicit RPC
+  // action discriminator (method=/action=/cmd=/op=/...) is present — NEVER strip `execute`/`run`
+  // or strip on `service=` params so mutating job runners stay fail-closed!
+  const isExplicitRpcGatewayAction = Boolean(
+    actionVal && (!rawActionKey.includes('=') || RPC_EXPLICIT_ACTION_PREFIX_RE.test(rawActionKey))
+  );
+  const pathWords = isExplicitRpcGatewayAction
+    ? rawPathWords.filter((w) => !RPC_GATEWAY_PATH_VERBS.has(w))
+    : rawPathWords;
   const symbolWords = splitIdentifierWords(`${symbolName} ${operationName} ${actionVal}`);
   // Include adjacent bigrams per stream (e.g. id_card -> idcard, verify_code -> verifycode, api_key -> apikey, pay_pwd -> paypwd)
   const withBigrams = (arr) => {

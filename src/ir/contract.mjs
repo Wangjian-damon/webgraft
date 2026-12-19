@@ -199,6 +199,56 @@ export function validateIrContract(ir, options = {}) {
     }
   }
 
+  // 4b. Optional composite workflows validation & secret-isolation check
+  if (ir.workflows !== undefined) {
+    if (!Array.isArray(ir.workflows)) {
+      fail('workflows must be an array when present');
+    } else {
+      const seenWfIds = new Set();
+      for (let i = 0; i < ir.workflows.length; i++) {
+        const wf = ir.workflows[i];
+        const wPrefix = `workflows[${i}] (${wf?.id || 'unknown'})`;
+        if (!wf || typeof wf !== 'object' || typeof wf.id !== 'string' || !wf.id) {
+          fail(`${wPrefix}: missing workflow id`);
+          continue;
+        }
+        if (seenWfIds.has(wf.id)) fail(`${wPrefix}: duplicate workflow id "${wf.id}"`);
+        seenWfIds.add(wf.id);
+        if (!Array.isArray(wf.steps) || wf.steps.length === 0) {
+          fail(`${wPrefix}: steps must be a non-empty array`);
+        } else {
+          let hasMutating = false;
+          for (let sIdx = 0; sIdx < wf.steps.length; sIdx++) {
+            const st = wf.steps[sIdx];
+            const sPrefix = `${wPrefix}.steps[${sIdx}]`;
+            if (!st || typeof st !== 'object') {
+              fail(`${sPrefix}: must be an object`);
+              continue;
+            }
+            if (!VALID_METHODS.has(st.method)) fail(`${sPrefix}: invalid method ${JSON.stringify(st.method)}`);
+            if (typeof st.path !== 'string' || !st.path.startsWith('/') || st.path.startsWith('//')) {
+              fail(`${sPrefix}: path must start with single "/"`);
+            }
+            if (!VALID_SAFETY.has(st.safety)) fail(`${sPrefix}: invalid safety ${JSON.stringify(st.safety)}`);
+            if (st.safety === 'WRITE' || st.safety === 'DANGEROUS_WRITE') hasMutating = true;
+            if (st.staticDefaults && typeof st.staticDefaults === 'object') {
+              for (const [dk, dv] of Object.entries(st.staticDefaults)) {
+                const leafKey = dk.split('.').pop() || dk;
+                findUnredactedSecretInExample(leafKey, dv, `${sPrefix}.staticDefaults.${dk}`, fail);
+              }
+            }
+          }
+          if (hasMutating && wf.approvalCollapse?.requiresApproval !== true) {
+            fail(`${wPrefix}: workflow with mutating steps must set approvalCollapse.requiresApproval=true`);
+          }
+        }
+        if (RAW_JWT_RE.test(JSON.stringify(wf))) {
+          fail(`${wPrefix}: secret leak detected (raw JWT inside workflow IR)`);
+        }
+      }
+    }
+  }
+
   // 5. unresolved array
   const unres = Array.isArray(ir.unresolved) ? ir.unresolved : null;
   if (!unres) {
