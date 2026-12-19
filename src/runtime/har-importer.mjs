@@ -20,7 +20,160 @@ const STATIC_NON_SCRIPT_EXT_RE =
   /\.(?:css|scss|less|png|jpg|jpeg|gif|svg|ico|webp|woff2?|ttf|eot|map|mp4|mp3|wasm|pdf)$/i;
 const NON_API_MIME_RE = /^(?:text\/html|text\/css|image\/|font\/|audio\/|video\/)/i;
 const JS_MIME_RE = /(?:javascript|ecmascript)/i;
-const API_LIKE_PATH_RE = /\/(api|gateway|graphql|gql|trpc|rpc|rest|v\d+|[a-z0-9_-]+-proxy)(\/|$)/i;
+const API_LIKE_PATH_RE = /\/(api|gateway|graphql|gql|trpc|rpc|rest|v\d+|[a-z0-9_-]+-proxy)(\/|$)|\.(?:do|action|ashx|asmx)(?:$|\/)/i;
+const HIDDEN_TOKEN_NAME_RE = /(?:token|csrf|xsrf|nonce|guard|verify|ticket|sign|requestverificationtoken)/i;
+const GENERIC_DICT_STOPWORDS = new Set([
+  'api', 'v1', 'v2', 'prod', 'system', 'dict', 'dicts', 'data', 'type', 'types',
+  'common', 'do', 'get', 'list', 'query', 'options', 'items', 'rows', 'records', 'weaver', 'oa'
+]);
+
+function tokenizeSemanticName(str = '') {
+  return String(str || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t && t.length >= 2 && !GENERIC_DICT_STOPWORDS.has(t));
+}
+
+function extractHtmlFormMetadata(htmlText = '') {
+  const hiddenTokens = [];
+  const dicts = [];
+  if (!htmlText || typeof htmlText !== 'string') return { hiddenTokens, dicts };
+
+  // 1. Extract hidden input token field NAMES only (never raw secret values!)
+  for (const m of htmlText.matchAll(/<input\b[^>]*type=["']?hidden["']?[^>]*>/gi)) {
+    const nameM = m[0].match(/\bname=["']([^"']+)["']/i);
+    if (!nameM) continue;
+    const fieldName = nameM[1].trim();
+    if (fieldName && HIDDEN_TOKEN_NAME_RE.test(fieldName)) {
+      hiddenTokens.push(fieldName);
+    }
+  }
+
+  // 2. Extract <select name="..."><option value="...">label</option></select>
+  for (const sm of htmlText.matchAll(/<select\b([^>]*)>([\s\S]*?)<\/select>/gi)) {
+    const attrs = sm[1] || '';
+    const inner = sm[2] || '';
+    const nameM = attrs.match(/\bname=["']([^"']+)["']/i);
+    if (!nameM) continue;
+    const fieldName = nameM[1].trim();
+    const entries = [];
+    for (const om of inner.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option>/gi)) {
+      const valM = (om[1] || '').match(/\bvalue=["']([^"']*)["']/i);
+      const val = valM ? valM[1].trim() : '';
+      const label = (om[2] || '').replace(/<[^>]+>/g, '').trim();
+      if (val && !entries.some((e) => e.value === val)) {
+        entries.push({ value: val, label: label || val });
+      }
+    }
+    if (entries.length >= 2) {
+      dicts.push({
+        sourceKind: 'html-select',
+        exactFieldName: fieldName.toLowerCase(),
+        hintTokens: new Set(tokenizeSemanticName(fieldName)),
+        entries
+      });
+    }
+  }
+
+  return { hiddenTokens, dicts };
+}
+
+function extractJsonDictCandidates(parsedResp, parsedUrl) {
+  const dicts = [];
+  if (!parsedResp || typeof parsedResp !== 'object') return dicts;
+
+  const urlHintStr = [
+    parsedUrl?.pathname || '',
+    ...[...(parsedUrl?.searchParams?.entries() || [])]
+      .filter(([k]) => !/^(method|action|cmd|op|token|sign|t|ts|timestamp|_)$/i.test(k))
+      .map(([k, v]) => `${k} ${v}`)
+  ].join(' ');
+  const baseHintTokens = tokenizeSemanticName(urlHintStr);
+
+  const visit = (node, keyHint = '', depth = 0) => {
+    if (depth > 3 || node == null || dicts.length >= 20) return;
+    if (Array.isArray(node)) {
+      if (node.length >= 2 && node.length <= 100 && node.every((it) => it && typeof it === 'object' && !Array.isArray(it))) {
+        const entries = [];
+        for (const it of node) {
+          const rawVal = it.dictValue ?? it.value ?? it.code ?? it.key;
+          const rawLabel = it.dictLabel ?? it.label ?? it.text ?? it.name ?? it.title;
+          if (rawVal === undefined || rawVal === null || rawLabel === undefined || rawLabel === null) continue;
+          const val = String(rawVal).trim();
+          const label = String(rawLabel).trim();
+          if (!val || val.length > 64 || !label || label.length > 64) continue;
+          if (!entries.some((e) => e.value === val)) entries.push({ value: val, label });
+        }
+        if (entries.length >= 2 && entries.length >= Math.ceil(node.length * 0.8)) {
+          const hintTokens = new Set([...baseHintTokens, ...tokenizeSemanticName(keyHint)]);
+          dicts.push({
+            sourceKind: 'json-dict',
+            exactFieldName: '',
+            hintTokens,
+            entries
+          });
+          return;
+        }
+      }
+      return;
+    }
+    if (typeof node === 'object') {
+      for (const [k, v] of Object.entries(node)) {
+        visit(v, k, depth + 1);
+      }
+    }
+  };
+  visit(parsedResp);
+  return dicts;
+}
+
+function groundObservedDictsOntoCandidates(candidates, observedDicts) {
+  if (!Array.isArray(observedDicts) || observedDicts.length === 0) return;
+  for (const cand of candidates || []) {
+    for (const paramMap of [cand.bodyParams, cand.queryParams]) {
+      if (!paramMap || typeof paramMap !== 'object') continue;
+      for (const [paramName, meta] of Object.entries(paramMap)) {
+        if (!meta || (Array.isArray(meta.enum) && meta.enum.length > 0)) continue;
+        const ex = meta.example !== undefined && meta.example !== null ? String(meta.example).trim() : '';
+        const paramLower = paramName.toLowerCase();
+        const paramTokens = tokenizeSemanticName(paramName);
+
+        let best = null;
+        let bestScore = 0;
+        for (const dict of observedDicts) {
+          const valSet = new Set(dict.entries.map((e) => e.value));
+          const valMatched = Boolean(ex && valSet.has(ex));
+          let score = 0;
+          if (dict.exactFieldName && dict.exactFieldName === paramLower) {
+            score = valMatched ? 100 : 80;
+          } else if (valMatched && paramTokens.length > 0) {
+            const overlap = paramTokens.filter((t) => dict.hintTokens.has(t));
+            if (overlap.length > 0) {
+              // Require either non-trivial value length (>= 3) or >= 1 specific semantic token match
+              score = overlap.length * 20 + (ex.length >= 3 ? 10 : 5);
+            }
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            best = dict;
+          }
+        }
+
+        if (best) {
+          meta.enum = best.entries.map((e) => e.value);
+          meta.enumLabels = Object.fromEntries(best.entries.map((e) => [e.value, e.label]));
+          if (!meta.description) {
+            meta.description = best.entries
+              .slice(0, 6)
+              .map((e) => `${e.label}(${e.value})`)
+              .join(' / ');
+          }
+        }
+      }
+    }
+  }
+}
 
 function headersArrayToMap(arr = []) {
   const map = {};
@@ -149,6 +302,8 @@ export function importHarObject(harJson, options = {}) {
   const runtimeScriptPrefixHints = [];
   const runtimeScriptBaseUrls = new Set();
   const seenScriptUrls = new Set();
+  const hiddenFormTokens = new Set();
+  const observedDicts = [];
   let runtimeScriptCount = 0;
 
   const addCookie = (name, value, domain = '', cookiePath = '/') => {
@@ -226,6 +381,15 @@ export function importHarObject(harJson, options = {}) {
       if (isTrustedAuthOrigin(parsedUrl.origin)) {
         for (const c of req.cookies || []) addCookie(c.name, c.value, c.domain || parsedUrl.hostname, c.path || '/');
       }
+      if (
+        respMime === 'text/html' &&
+        bodyText &&
+        isAllowedApiOrigin(parsedUrl.origin, primaryOrigin, { allowedApiOrigins, allowCrossOrigin })
+      ) {
+        const htmlMeta = extractHtmlFormMetadata(bodyText);
+        for (const tok of htmlMeta.hiddenTokens) hiddenFormTokens.add(tok);
+        for (const d of htmlMeta.dicts) observedDicts.push(d);
+      }
       continue;
     }
 
@@ -295,6 +459,10 @@ export function importHarObject(harJson, options = {}) {
           runtimeScriptCandidates.push(...lowcodeExtracted.candidates);
           runtimeScriptUnresolved.push(...lowcodeExtracted.unresolved);
         }
+        if (status >= 200 && status < 300) {
+          const jsonDicts = extractJsonDictCandidates(parsedResp, parsedUrl);
+          for (const d of jsonDicts) observedDicts.push(d);
+        }
       } catch {
         // non-json response
       }
@@ -357,6 +525,9 @@ export function importHarObject(harJson, options = {}) {
     });
   }
 
+  groundObservedDictsOntoCandidates(runtimeCandidates, observedDicts);
+
+  const hiddenFormTokenList = [...hiddenFormTokens];
   const extraApiOrigins = [...observedApiOrigins].filter((o) => o !== primaryOrigin);
   const session = {
     origin: primaryOrigin,
@@ -366,6 +537,7 @@ export function importHarObject(harJson, options = {}) {
     csrfToken,
     bearerToken,
     extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+    hiddenFormTokens: hiddenFormTokenList.length > 0 ? hiddenFormTokenList : undefined,
     principal: principal || undefined,
     updatedAt: new Date().toISOString()
   };
@@ -379,6 +551,7 @@ export function importHarObject(harJson, options = {}) {
     runtimeScriptPermissionGates,
     runtimeScriptPrefixHints,
     runtimeScriptBaseUrls: [...runtimeScriptBaseUrls],
+    hiddenFormTokens: hiddenFormTokenList,
     runtimeScriptCount,
     trafficCount: runtimeCandidates.length,
     totalHarEntries: entries.length,

@@ -275,7 +275,7 @@ export const OA_DEV_CASES = [
         {
           method: 'POST',
           path: '/oa/reimburse/forceApprove.do',
-          safety: 'WRITE',
+          safety: 'DANGEROUS_WRITE',
           expectedEvidenceTier: 'pruned_403'
         }
       ],

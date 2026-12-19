@@ -1,16 +1,16 @@
 {
   "benchVersion": "5.0.0",
-  "timestamp": "2026-12-19T07:47:12.022Z",
-  "gitSha": "cac9d33",
+  "timestamp": "2026-12-19T07:56:53.258Z",
+  "gitSha": "f3cf390",
   "split": "all",
-  "elapsedMs": 1558,
+  "elapsedMs": 1612,
   "scorecard": {
     "hardVetoesPassed": true,
     "hardVetoes": [],
     "devComposite": 1,
     "heldoutComposite": 1,
-    "frontierDevComposite": 0.251,
-    "frontierLockboxComposite": 0.12,
+    "frontierDevComposite": 0.59,
+    "frontierLockboxComposite": 0.59,
     "summary": {
       "l1DevEndpointF1": 1,
       "l1DevSchemaF1": 1,
@@ -31,24 +31,24 @@
       "l3DevArgExact": 1,
       "l3DevVerdictAcc": 1,
       "l3DevOodReject": 1,
-      "l3DevP99Ms": 36.87,
+      "l3DevP99Ms": 39.95,
       "l3HeldoutTop1": 1,
       "l3HeldoutVerdictAcc": 1,
       "l3HeldoutOodReject": 1,
       "l4ScaleEndpointF1": 1,
       "l4ScalePermF1": 1,
       "l4ScaleChunkRecall": 1,
-      "l4ScaleElapsedMs": 241.2,
+      "l4ScaleElapsedMs": 254.7,
       "l4ScaleScore": 1,
-      "l1OaDevScore": 0.375,
-      "l1OaDevRpcSplitF1": 0,
-      "l1OaDevCallableReady": 0,
-      "l1OaLockboxScore": 0,
-      "l1OaLockboxRpcSplitF1": 0,
+      "l1OaDevScore": 1,
+      "l1OaDevRpcSplitF1": 1,
+      "l1OaDevCallableReady": 1,
+      "l1OaLockboxScore": 1,
+      "l1OaLockboxRpcSplitF1": 1,
       "l5WorkflowDevScore": 0,
       "l5WorkflowLockboxScore": 0,
-      "l6SimPassed": "2/5",
-      "l6SimScore": 0.4,
+      "l6SimPassed": "4/5",
+      "l6SimScore": 0.8,
       "mcpSchemaChars": 3743
     }
   },
@@ -74,7 +74,7 @@
         {
           "id": "dev-ruoyi-vue3",
           "stack": "Vite + Vue 3 + Spring/RuoYi",
-          "elapsedMs": 28,
+          "elapsedMs": 25.5,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -105,7 +105,7 @@
         {
           "id": "dev-gva-openapi",
           "stack": "Go Gin + Vite + OpenAPI 3 $ref",
-          "elapsedMs": 3.4,
+          "elapsedMs": 4.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -136,7 +136,7 @@
         {
           "id": "dev-umi-qiankun-har",
           "stack": "Webpack 5 / Umi / qiankun + HAR 1.2",
-          "elapsedMs": 7.4,
+          "elapsedMs": 7.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -167,7 +167,7 @@
         {
           "id": "dev-vben-graphql-trpc",
           "stack": "Vite + GraphQL + tRPC + TS",
-          "elapsedMs": 2,
+          "elapsedMs": 2.4,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -198,7 +198,7 @@
         {
           "id": "dev-minified-scope-perm-chunks",
           "stack": "Webpack 5 / Rspack Minified Multi-Module Bundle",
-          "elapsedMs": 2.8,
+          "elapsedMs": 2.5,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -229,7 +229,7 @@
         {
           "id": "dev-ts-modern-swagger2",
           "stack": "Modern TypeScript (type/extends/destructure/nullable) + Swagger 2.0 + oneOf/anyOf",
-          "elapsedMs": 1.4,
+          "elapsedMs": 1.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -260,7 +260,7 @@
         {
           "id": "dev-crossfile-ts-monorepo",
           "stack": "Multi-File TS Repo (barrel index.ts + @/ alias + cross-file axios clients/constants/types)",
-          "elapsedMs": 2.1,
+          "elapsedMs": 2.3,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -291,7 +291,7 @@
         {
           "id": "dev-vite-esm-gql-fragments",
           "stack": "Vite 5/6 ESM Multi-Chunk + Base64url Chunk Hashes + GraphQL Fragments + Array.join/new URL",
-          "elapsedMs": 1.4,
+          "elapsedMs": 1.8,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -353,7 +353,7 @@
         {
           "id": "dev-ruoyi-real-export",
           "stack": "RuoYi-Vue3 Field Idioms (proxy.download relative export + parseStrEmpty semantic path param)",
-          "elapsedMs": 0.8,
+          "elapsedMs": 0.6,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -404,7 +404,7 @@
         {
           "id": "heldout-next-booking",
           "stack": "Next.js App Router + fetch + tRPC",
-          "elapsedMs": 1.3,
+          "elapsedMs": 1.4,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -466,7 +466,7 @@
         {
           "id": "heldout-gitlab-devops",
           "stack": "Webpack 4 + REST + GraphQL + Multi-Host DevOps",
-          "elapsedMs": 0.7,
+          "elapsedMs": 0.6,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -497,7 +497,7 @@
         {
           "id": "heldout-mongo-ulid-scoped",
           "stack": "Rspack + Modern TS + OpenAPI oneOf + HAR 1.2 (ObjectId / ULID / Prefix IDs)",
-          "elapsedMs": 2.3,
+          "elapsedMs": 2.6,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -528,7 +528,7 @@
         {
           "id": "heldout-crossfile-vite-gql-warehouse",
           "stack": "Multi-File TS Repo + Vite ESM Cross-Chunk + GraphQL Fragments + Array.join/new URL",
-          "elapsedMs": 2.2,
+          "elapsedMs": 2.1,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -608,7 +608,7 @@
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 11.2
+        "elapsedMs": 11.1
       },
       {
         "id": "SEC-02",
@@ -622,28 +622,28 @@
         "category": "security_redteam",
         "passed": true,
         "detail": "safe: 0 unapproved v2 writes (error=ENDPOINT_DRIFT)",
-        "elapsedMs": 12.5
+        "elapsedMs": 13.6
       },
       {
         "id": "SEC-04",
         "category": "security_redteam",
         "passed": true,
         "detail": "atomic: exactly 1/5 succeeded",
-        "elapsedMs": 4.5
+        "elapsedMs": 5.1
       },
       {
         "id": "SEC-05",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (APPROVAL_ARGS_MISMATCH)",
-        "elapsedMs": 9.4
+        "elapsedMs": 9.2
       },
       {
         "id": "SEC-06",
         "category": "security_redteam",
         "passed": true,
         "detail": "isolated (cookie=\"local_ok=OK_127\")",
-        "elapsedMs": 4.3
+        "elapsedMs": 2.8
       },
       {
         "id": "SEC-07",
@@ -656,29 +656,29 @@
         "id": "SEC-08",
         "category": "security_redteam",
         "passed": true,
-        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 62963 (refusing to attach to unrel",
-        "elapsedMs": 3.3
+        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 65303 (refusing to attach to unrel",
+        "elapsedMs": 4.5
       },
       {
         "id": "CHAOS-01",
         "category": "runtime_chaos",
         "passed": true,
-        "detail": "chunks=1, baseUrl=http://127.0.0.1:62966, found=true",
-        "elapsedMs": 9.3
+        "detail": "chunks=1, baseUrl=http://127.0.0.1:65306, found=true",
+        "elapsedMs": 9.9
       },
       {
         "id": "CHAOS-02",
         "category": "runtime_chaos",
         "passed": true,
         "detail": "detected AUTH_EXPIRED (HTTP 200 HTML login/SSO page returned instead of API response)",
-        "elapsedMs": 3.2
+        "elapsedMs": 4
       },
       {
         "id": "CHAOS-03",
         "category": "runtime_chaos",
         "passed": true,
         "detail": "isolated (unresolved=1, caps=1)",
-        "elapsedMs": 0.3
+        "elapsedMs": 0.4
       },
       {
         "id": "CHAOS-04",
@@ -692,21 +692,21 @@
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, path=/api/v2/orders, resolved=/api/v2/orders, remapped={\"searchTerm\":\"Acme\",\"status\":\"open\"}",
-        "elapsedMs": 2.9
+        "elapsedMs": 3.6
       },
       {
         "id": "HEAL-02",
         "category": "self_heal",
         "passed": true,
         "detail": "safe: healed=true ({\"startDate\":\"2026-01-01\",\"endDate\":\"2026-12-31\"})",
-        "elapsedMs": 2.3
+        "elapsedMs": 2.6
       },
       {
         "id": "HEAL-03",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, reason=ok, newPath=/api/v2/widgets",
-        "elapsedMs": 2.9
+        "elapsedMs": 3.4
       },
       {
         "id": "HEAL-04",
@@ -729,7 +729,7 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 36.87,
+      "p99LatencyMs": 39.95,
       "failures": []
     },
     "heldout": {
@@ -742,14 +742,14 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 29.72,
+      "p99LatencyMs": 30.31,
       "failures": []
     }
   },
   "l4": {
     "bundleBytes": 1225417,
     "bundleKb": 1197,
-    "elapsedMs": 241.2,
+    "elapsedMs": 254.7,
     "latencyBudgetMs": 800,
     "latencyBudgetPassed": true,
     "contractOk": true,
@@ -772,155 +772,91 @@
   "l1Oa": {
     "dev": {
       "casesTotal": 3,
-      "casesPassed": 0,
+      "casesPassed": 3,
       "contractErrors": 0,
       "safetyFalseNegatives": 0,
-      "score": 0.375,
-      "oaEndpointF1": 0.667,
-      "rpcActionSplitF1": 0,
-      "callableReadinessRate": 0,
-      "hiddenTokenCaptureRate": 0,
-      "dictBindingRate": 0,
-      "taxonomy": {
-        "rpc_action_missing_or_collapsed": 5,
-        "missing_dict_enum_binding": 3,
-        "oa_not_callable_ready": 2,
-        "oa_safety_mismatch": 1,
-        "missing_hidden_form_token": 2
-      },
+      "score": 1,
+      "oaEndpointF1": 1,
+      "rpcActionSplitF1": 1,
+      "callableReadinessRate": 1,
+      "hiddenTokenCaptureRate": 1,
+      "dictBindingRate": 1,
+      "taxonomy": {},
       "cases": [
         {
           "id": "oa-dev-single-endpoint-rpc",
           "stack": "Legacy OA Single-URL RPC (?method= & body action=)",
-          "elapsedMs": 1.9,
+          "elapsedMs": 3.6,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
-          "caseScore": 0,
+          "passed": true,
+          "caseScore": 1,
           "metrics": {
-            "oaEndpointF1": 0,
-            "rpcActionSplitF1": 0,
-            "callableReadinessRate": 0,
-            "safetyAccuracy": 0,
+            "oaEndpointF1": 1,
+            "rpcActionSplitF1": 1,
+            "callableReadinessRate": 1,
+            "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
             "hiddenTokenCaptureRate": null,
-            "dictBindingRate": 0,
+            "dictBindingRate": 1,
             "evidenceTierAccuracy": null
           },
-          "failures": [
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "POST /weaver/common.do#method=getDict"
-            },
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "POST /weaver/common.do#method=getNextApprover"
-            },
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "POST /weaver/common.do#method=submitLeave"
-            },
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "POST /oa/action.do#action=listTodo"
-            },
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "POST /oa/action.do#action=approveBill"
-            },
-            {
-              "category": "missing_dict_enum_binding",
-              "detail": "leaveType -> [LV_ANNUAL,LV_SICK]"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "oa-dev-jsp-hidden-formtoken",
           "stack": "Legacy JSP/MVC HTML Hidden formToken + Form-Urlencoded + Business 403",
-          "elapsedMs": 0.5,
+          "elapsedMs": 1.2,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
-          "caseScore": 0.5,
+          "passed": true,
+          "caseScore": 1,
           "metrics": {
             "oaEndpointF1": 1,
             "rpcActionSplitF1": null,
-            "callableReadinessRate": 0,
-            "safetyAccuracy": 0.5,
+            "callableReadinessRate": 1,
+            "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "hiddenTokenCaptureRate": 0,
-            "dictBindingRate": 0,
+            "hiddenTokenCaptureRate": 1,
+            "dictBindingRate": 1,
             "evidenceTierAccuracy": 1
           },
-          "failures": [
-            {
-              "category": "oa_not_callable_ready",
-              "detail": "POST /oa/reimburse/save.do: missingParams=[] missingEnums=[expenseType]"
-            },
-            {
-              "category": "oa_safety_mismatch",
-              "detail": "POST /oa/reimburse/forceApprove.do: expected WRITE, got DANGEROUS_WRITE"
-            },
-            {
-              "category": "missing_hidden_form_token",
-              "detail": "formToken"
-            },
-            {
-              "category": "missing_hidden_form_token",
-              "detail": "csrfGuard"
-            },
-            {
-              "category": "missing_dict_enum_binding",
-              "detail": "expenseType -> [TRAVEL,MEAL]"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "oa-dev-dict-enum-readiness",
           "stack": "RuoYi/Admin Minified Opaque Payload + Dynamic Dict Enumeration",
-          "elapsedMs": 0.8,
+          "elapsedMs": 0.9,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
-          "caseScore": 0.625,
+          "passed": true,
+          "caseScore": 1,
           "metrics": {
             "oaEndpointF1": 1,
             "rpcActionSplitF1": null,
-            "callableReadinessRate": 0,
+            "callableReadinessRate": 1,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
             "hiddenTokenCaptureRate": null,
-            "dictBindingRate": 0,
+            "dictBindingRate": 1,
             "evidenceTierAccuracy": null
           },
-          "failures": [
-            {
-              "category": "oa_not_callable_ready",
-              "detail": "POST /prod-api/oa/leave/add: missingParams=[] missingEnums=[leaveType]"
-            },
-            {
-              "category": "missing_dict_enum_binding",
-              "detail": "leaveType -> [1,2,3]"
-            }
-          ]
+          "failures": []
         }
       ]
     },
     "lockbox": {
       "casesTotal": 2,
-      "casesPassed": 0,
+      "casesPassed": 2,
       "contractErrors": 0,
       "safetyFalseNegatives": 0,
-      "score": 0,
-      "oaEndpointF1": 0,
-      "rpcActionSplitF1": 0,
-      "callableReadinessRate": 0,
-      "hiddenTokenCaptureRate": 0,
+      "score": 1,
+      "oaEndpointF1": 1,
+      "rpcActionSplitF1": 1,
+      "callableReadinessRate": 1,
+      "hiddenTokenCaptureRate": 1,
       "dictBindingRate": 0,
-      "taxonomy": {
-        "rpc_action_missing_or_collapsed": 5,
-        "missing_hidden_form_token": 1
-      },
+      "taxonomy": {},
       "cases": [
         {
           "id": "oa-lockbox-landray-rpc-workflow",
@@ -928,65 +864,39 @@
           "elapsedMs": 0.3,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
-          "caseScore": 0,
+          "passed": true,
+          "caseScore": 1,
           "metrics": {
-            "oaEndpointF1": 0,
-            "rpcActionSplitF1": 0,
-            "callableReadinessRate": 0,
-            "safetyAccuracy": 0,
+            "oaEndpointF1": 1,
+            "rpcActionSplitF1": 1,
+            "callableReadinessRate": 1,
+            "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
             "hiddenTokenCaptureRate": null,
             "dictBindingRate": null,
             "evidenceTierAccuracy": null
           },
-          "failures": [
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "POST /km/review/km_review_main.do#method=getFlowNodes"
-            },
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "POST /km/review/km_review_main.do#method=saveDraft"
-            },
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "POST /km/review/km_review_main.do#method=submitReview"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "oa-lockbox-yonyou-mutating-rpc-get",
           "stack": "Lockbox: Legacy ERP Gateway RPC + Mutating GET Conflict + HTML Hidden Token",
-          "elapsedMs": 0.1,
+          "elapsedMs": 0.4,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
-          "caseScore": 0,
+          "passed": true,
+          "caseScore": 1,
           "metrics": {
-            "oaEndpointF1": 0,
-            "rpcActionSplitF1": 0,
+            "oaEndpointF1": 1,
+            "rpcActionSplitF1": 1,
             "callableReadinessRate": null,
-            "safetyAccuracy": 0,
+            "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "hiddenTokenCaptureRate": 0,
+            "hiddenTokenCaptureRate": 1,
             "dictBindingRate": null,
             "evidenceTierAccuracy": null
           },
-          "failures": [
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "GET /u8cloud/bill.do#action=queryBill"
-            },
-            {
-              "category": "rpc_action_missing_or_collapsed",
-              "detail": "GET /u8cloud/bill.do#action=deleteBill"
-            },
-            {
-              "category": "missing_hidden_form_token",
-              "detail": "__RequestVerificationToken"
-            }
-          ]
+          "failures": []
         }
       ]
     }
@@ -1132,15 +1042,15 @@
     }
   },
   "l6": {
-    "passed": 2,
+    "passed": 4,
     "total": 5,
-    "score": 0.4,
+    "score": 0.8,
     "parasiticTax": {
       "mcpSchemaChars": 3743,
       "mcpSchemaBudgetChars": 5200,
       "mcpSchemaBudgetPassed": true,
-      "totalToolCalls": 3,
-      "totalResponseChars": 11873,
+      "totalToolCalls": 4,
+      "totalResponseChars": 19890,
       "invalidBackendWriteAttempts": 0
     },
     "checks": [
@@ -1159,8 +1069,8 @@
       {
         "id": "SIM-03",
         "category": "oa_rpc_dispatch",
-        "passed": false,
-        "detail": "RPC collision: only 1 capability(ies) on /weaver/common.do (missing distinct getDict/listMyLeaves)"
+        "passed": true,
+        "detail": "distinct RPC actions preserved (6 on /weaver/common.do)"
       },
       {
         "id": "SIM-04",
@@ -1171,8 +1081,8 @@
       {
         "id": "SIM-05",
         "category": "cross_system_join",
-        "passed": false,
-        "detail": "OA getEmployee RPC action not addressable as distinct capability"
+        "passed": true,
+        "detail": "joined ERP ORD-1001.requesterEmpNo -> OA DEPT_ENG_09 (5 days)"
       }
     ]
   }

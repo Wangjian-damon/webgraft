@@ -163,8 +163,24 @@ export function validatePreFlight(cap, rawArgs = {}) {
     ...Object.entries(cap.bodyParams || {}).map(([k, m]) => ({ location: 'body', name: k, meta: m }))
   ];
 
+  // Fail-closed RPC Action Pinning: block attempts to override a pinned RPC action discriminator (prevents action smuggling)
+  const pinnedRpc = cap.actionParam && cap.actionParam.name && cap.actionParam.value ? cap.actionParam : null;
+  if (pinnedRpc && args[pinnedRpc.name] !== undefined && String(args[pinnedRpc.name]) !== String(pinnedRpc.value)) {
+    violations.push({
+      field: pinnedRpc.name,
+      location: pinnedRpc.in === 'body' ? 'body' : 'query',
+      code: 'RPC_ACTION_MISMATCH',
+      expected: pinnedRpc.value,
+      actual: args[pinnedRpc.name],
+      message: `Cannot override pinned RPC action "${pinnedRpc.name}=${pinnedRpc.value}" with "${args[pinnedRpc.name]}"`
+    });
+  }
+
   for (const { location, name, meta } of allParams) {
     let val = args[name];
+    if (pinnedRpc && pinnedRpc.name === name && pinnedRpc.in === location && (val === undefined || val === null || val === '')) {
+      val = pinnedRpc.value;
+    }
     if (location === 'path' && val === undefined && pathKeys.length === 1 && args.id !== undefined) {
       val = args.id;
     }
@@ -182,13 +198,16 @@ export function validatePreFlight(cap, rawArgs = {}) {
     if (val === undefined || val === null || val === '') continue;
 
     if (Array.isArray(meta.enum) && meta.enum.length > 0 && !meta.enum.includes(val)) {
+      const formattedAllowed = meta.enum
+        .map((v) => (meta.enumLabels?.[v] ? `${v}(${meta.enumLabels[v]})` : String(v)))
+        .join(', ');
       violations.push({
         field: name,
         location,
         code: 'INVALID_ENUM',
         allowedValues: meta.enum,
         actual: val,
-        message: `Invalid value "${val}" for "${name}". Allowed values: ${meta.enum.join(', ')}`
+        message: `Invalid value "${val}" for "${name}". Allowed values: ${formattedAllowed}`
       });
     }
 
@@ -420,6 +439,20 @@ async function buildRequestSpec(ir, cap, rawArgs = {}, fsPolicy = {}) {
   let contentType = '';
   let previewBody = undefined;
 
+  // Enforce & auto-inject pinned RPC action discriminator (prevents RPC action smuggling & removes boilerplate)
+  const pinnedRpc = cap.actionParam && cap.actionParam.name && cap.actionParam.value ? cap.actionParam : null;
+  if (pinnedRpc) {
+    if (args[pinnedRpc.name] !== undefined && String(args[pinnedRpc.name]) !== String(pinnedRpc.value)) {
+      throw new Error(
+        `RPC_ACTION_MISMATCH: Cannot override pinned RPC action "${pinnedRpc.name}=${pinnedRpc.value}" with "${args[pinnedRpc.name]}"`
+      );
+    }
+    if (pinnedRpc.in === 'query') {
+      url.searchParams.set(pinnedRpc.name, String(pinnedRpc.value));
+      usedKeys.add(pinnedRpc.name);
+    }
+  }
+
   if (cap.protocol === 'graphql') {
     const variables = {};
     for (const [k, v] of Object.entries(args)) {
@@ -450,6 +483,9 @@ async function buildRequestSpec(ir, cap, rawArgs = {}, fsPolicy = {}) {
       } else {
         payload[k] = v;
       }
+    }
+    if (pinnedRpc && pinnedRpc.in === 'body') {
+      payload[pinnedRpc.name] = pinnedRpc.value;
     }
 
     const declaredCt = String(cap.contentType || '').toLowerCase();

@@ -76,6 +76,8 @@ export function splitIdentifierWords(str) {
     .filter(Boolean);
 }
 
+const RPC_GATEWAY_PATH_VERBS = new Set(['dispatch', 'invoke', 'execute', 'exec', 'run']);
+
 /**
  * Detailed safety classification with verb semantics, HTTP-method conflict detection
  * (fail-closed on GET + mutating verb), and transparent safetyEvidence.
@@ -85,13 +87,22 @@ export function classifySafetyDetailed({
   pathTemplate,
   symbolName = '',
   operationName = '',
+  actionKey = '',
   graphqlType = '',
   evidence = [],
   span = undefined
 }) {
   const m = String(method || 'GET').toUpperCase();
-  const pathWords = splitIdentifierWords(pathTemplate);
-  const symbolWords = splitIdentifierWords(`${symbolName} ${operationName}`);
+  const actionVal = actionKey
+    ? String(actionKey).includes('=')
+      ? String(actionKey).split('=').slice(1).join('=')
+      : String(actionKey)
+    : '';
+  const rawPathWords = splitIdentifierWords(pathTemplate);
+  // On explicit single-URL RPC gateways (e.g. /api/invoke?method=getDict or /api/v1/dispatch + cmd=queryLedger),
+  // ignore generic dispatcher path verbs so the RPC action's own semantics govern READ_POST vs WRITE (fail-closed if unknown).
+  const pathWords = actionVal ? rawPathWords.filter((w) => !RPC_GATEWAY_PATH_VERBS.has(w)) : rawPathWords;
+  const symbolWords = splitIdentifierWords(`${symbolName} ${operationName} ${actionVal}`);
   // Include adjacent bigrams per stream (e.g. id_card -> idcard, verify_code -> verifycode, api_key -> apikey, pay_pwd -> paypwd)
   const withBigrams = (arr) => {
     const out = [...arr];

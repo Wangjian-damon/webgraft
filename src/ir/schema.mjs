@@ -141,12 +141,53 @@ function isDynamicIdSegment(seg) {
   return false;
 }
 
+const RPC_DISPATCH_KEYS = ['method', 'action', 'cmd', 'op', 'operation', 'service', 'func', 'command', 'act'];
+const RPC_ENDPOINT_PATH_RE =
+  /(?:\.(?:do|action|ashx|asmx|jsp|php|cgi|aspx)$|\/(?:rpc|dispatcher|invoke|handler|common|action)(?:\/|$))/i;
+const RPC_ACTION_VALUE_RE = /^[a-zA-Z][a-zA-Z0-9_.:/-]{1,63}$/;
+const RPC_IGNORED_ACTION_VALS = new Set([
+  'get', 'post', 'put', 'delete', 'patch', 'head', 'options',
+  'true', 'false', 'null', 'undefined', 'all', 'none', 'default', 'ok', 'yes', 'no'
+]);
+
+function extractValidRpcActionFromMap(paramMap, location) {
+  if (!paramMap || typeof paramMap !== 'object') return null;
+  for (const key of RPC_DISPATCH_KEYS) {
+    for (const [actualKey, meta] of Object.entries(paramMap)) {
+      if (actualKey.toLowerCase() !== key) continue;
+      const raw = meta?.example;
+      if (typeof raw !== 'string') continue;
+      const val = raw.trim();
+      if (!val || !RPC_ACTION_VALUE_RE.test(val) || RPC_IGNORED_ACTION_VALS.has(val.toLowerCase())) continue;
+      return { in: location, name: actualKey, value: val, actionKey: `${actualKey}=${val}` };
+    }
+  }
+  return null;
+}
+
+export function detectRpcActionParam({ pathTemplate = '', queryParams = {}, bodyParams = {}, explicitActionParam = null, forceRpc = false } = {}) {
+  if (explicitActionParam && explicitActionParam.name && explicitActionParam.value) {
+    return {
+      in: explicitActionParam.in === 'body' ? 'body' : 'query',
+      name: String(explicitActionParam.name),
+      value: String(explicitActionParam.value),
+      actionKey: `${explicitActionParam.name}=${explicitActionParam.value}`
+    };
+  }
+  if (!forceRpc && !RPC_ENDPOINT_PATH_RE.test(String(pathTemplate || ''))) return null;
+  return (
+    extractValidRpcActionFromMap(queryParams, 'query') ||
+    extractValidRpcActionFromMap(bodyParams, 'body') ||
+    null
+  );
+}
+
 /**
  * Canonical structural signature ignoring concrete param names (:id vs :param0)
  * and real-world entity IDs (UUID, MongoDB ObjectId, ULID, numeric, enterprise prefixes)
  * so bundle AST, source repo, and runtime traffic merge onto the same capability.
  */
-export function canonicalEndpointKey(method, pathTemplate, operationName = '', host = '') {
+export function canonicalEndpointKey(method, pathTemplate, operationName = '', host = '', actionKey = '') {
   const raw = String(pathTemplate || '');
   const genericPath = raw
     .split('/')
@@ -158,22 +199,29 @@ export function canonicalEndpointKey(method, pathTemplate, operationName = '', h
       return seg;
     })
     .join('/');
-  const op = operationName ? `#${operationName}` : '';
+  const op = operationName ? `#${operationName}` : actionKey ? `#${actionKey}` : '';
   const hostPrefix = host ? `${String(host).toLowerCase()}|` : '';
   return `${hostPrefix}${String(method || 'GET').toUpperCase()} ${genericPath}${op}`;
 }
 
-export function generateCapabilityId({ method, pathTemplate, symbolName = '', operationName = '' }) {
+export function generateCapabilityId({ method, pathTemplate, symbolName = '', operationName = '', actionKey = '' }) {
   if (operationName) {
     return `graphql.${operationName}`;
   }
-  const cleanSymbol = symbolName
-    .replace(/[^a-zA-Z0-9_]/g, '')
-    .replace(/^(api|req|fetch|call)_?/i, '');
   const segs = pathTemplate
     .split('/')
     .filter((s) => s && !/^api$/i.test(s) && !/^v\d+$/i.test(s) && !s.startsWith(':'));
   const resource = segs[0] || 'root';
+  if (actionKey) {
+    const rawAct = actionKey.includes('=') ? actionKey.split('=').slice(1).join('=') : actionKey;
+    const cleanAct = rawAct.replace(/[^a-zA-Z0-9_]/g, '_').replace(/^_+|_+$/g, '');
+    if (cleanAct) {
+      return `${resource}.${cleanAct}`.replace(/[^a-zA-Z0-9_.-]/g, '_');
+    }
+  }
+  const cleanSymbol = symbolName
+    .replace(/[^a-zA-Z0-9_]/g, '')
+    .replace(/^(api|req|fetch|call)_?/i, '');
   if (cleanSymbol && cleanSymbol.length >= 3 && !/^[a-z]{1,2}$/.test(cleanSymbol)) {
     return `${resource}.${cleanSymbol}`;
   }
@@ -201,6 +249,7 @@ function mergeParamMaps(target = {}, incoming = {}) {
       required: Boolean(prev.required || meta.required),
       description: meta.description || prev.description || '',
       enum: meta.enum || prev.enum || undefined,
+      enumLabels: meta.enumLabels || prev.enumLabels || undefined,
       example: rawEx !== undefined ? sanitizeExampleValue(key, rawEx) : undefined
     };
   }
@@ -396,7 +445,12 @@ export function computeSchemaCompleteness(cap) {
  */
 export function buildAuthHints({ session = null, staticAuthHints = null, explicitAuthHints = null, reason = '' } = {}) {
   const detectedHeaders = [...new Set(staticAuthHints?.detectedHeaders || [])];
-  const detectedTokenKeys = [...new Set(staticAuthHints?.detectedTokenKeys || [])];
+  const detectedTokenKeys = [
+    ...new Set([
+      ...(staticAuthHints?.detectedTokenKeys || []),
+      ...(Array.isArray(session?.hiddenFormTokens) ? session.hiddenFormTokens : [])
+    ])
+  ];
   const usesCredentials = Boolean(staticAuthHints?.usesCredentials);
   const detectedStaticSchemes = [
     ...(usesCredentials ? ['cookie'] : []),
@@ -431,7 +485,8 @@ export function buildAuthHints({ session = null, staticAuthHints = null, explici
       ],
       hasBearerToken: Boolean(session.bearerToken),
       hasCsrfToken: Boolean(session.csrfToken),
-      detectedStaticSchemes
+      detectedStaticSchemes,
+      detectedTokenKeys: detectedTokenKeys.length > 0 ? detectedTokenKeys : undefined
     };
   }
 
@@ -814,6 +869,39 @@ export function mergeCapabilities(candidates, meta = {}) {
     pushUnresolved(u);
   }
 
+  // Pre-pass: detect non-.do paths where the same (host, method, path) carries >=2 distinct RPC action values
+  let defaultOriginPre = '';
+  if (meta.baseUrl) {
+    try {
+      defaultOriginPre = new URL(meta.baseUrl).origin;
+    } catch {
+      defaultOriginPre = '';
+    }
+  }
+  const rpcActionBuckets = new Map();
+  for (const cand of candidates || []) {
+    if (cand.unresolvedPrefix || cand.operationName) continue;
+    const m = normalizeMethod(cand.method);
+    if (!m) continue;
+    const n = normalizeUrlTemplate(cand.pathTemplate || cand.url || '', cand.baseUrl || '');
+    if (!n) continue;
+    const qp = mergeParamMaps(n.inlineQueryParams, cand.queryParams || {});
+    const bp = cand.bodyParams || {};
+    const hit = extractValidRpcActionFromMap(qp, 'query') || extractValidRpcActionFromMap(bp, 'body');
+    if (!hit) continue;
+    const cOrigin = n.origin || (typeof cand.origin === 'string' && /^https?:\/\//i.test(cand.origin) ? cand.origin : '');
+    let kHost = '';
+    if (cOrigin && defaultOriginPre && cOrigin !== defaultOriginPre) {
+      try { kHost = new URL(cOrigin).host; } catch {}
+    }
+    const baseSig = canonicalEndpointKey(m, n.pathTemplate, '', kHost);
+    if (!rpcActionBuckets.has(baseSig)) rpcActionBuckets.set(baseSig, new Set());
+    rpcActionBuckets.get(baseSig).add(hit.actionKey);
+  }
+  const multiActionRpcBaseKeys = new Set(
+    [...rpcActionBuckets.entries()].filter(([, set]) => set.size >= 2).map(([k]) => k)
+  );
+
   for (const cand of candidates || []) {
     if (cand.unresolvedPrefix) {
       pushUnresolved(cand);
@@ -875,7 +963,27 @@ export function mergeCapabilities(candidates, meta = {}) {
         keyHost = '';
       }
     }
-    const key = canonicalEndpointKey(method, norm.pathTemplate, operationName, keyHost);
+    const queryParams = mergeParamMaps(norm.inlineQueryParams, cand.queryParams || {});
+    const pathParams = {};
+    for (const p of norm.pathParams) {
+      pathParams[p] = { type: 'string', required: true, ...(cand.pathParams?.[p] || {}) };
+    }
+
+    const baseKeyNoAction = canonicalEndpointKey(method, norm.pathTemplate, '', keyHost);
+    const rpcActionInfo = !operationName
+      ? detectRpcActionParam({
+          pathTemplate: norm.pathTemplate,
+          queryParams,
+          bodyParams: cand.bodyParams || {},
+          explicitActionParam: cand.actionParam || null,
+          forceRpc: multiActionRpcBaseKeys.has(baseKeyNoAction)
+        })
+      : null;
+    const actionKey = rpcActionInfo?.actionKey || cand.actionKey || '';
+    const actionParam = rpcActionInfo
+      ? { in: rpcActionInfo.in, name: rpcActionInfo.name, value: rpcActionInfo.value }
+      : cand.actionParam || undefined;
+    const key = canonicalEndpointKey(method, norm.pathTemplate, operationName, keyHost, actionKey);
     const existing = byKey.get(key);
 
     const chooseBetterPath = (a, b) => {
@@ -886,12 +994,6 @@ export function mergeCapabilities(candidates, meta = {}) {
       };
       return score(b) > score(a) ? b : a;
     };
-
-    const queryParams = mergeParamMaps(norm.inlineQueryParams, cand.queryParams || {});
-    const pathParams = {};
-    for (const p of norm.pathParams) {
-      pathParams[p] = { type: 'string', required: true, ...(cand.pathParams?.[p] || {}) };
-    }
 
     const incomingSchemaSources = new Set(cand.schemaSources || []);
     if (
@@ -912,6 +1014,7 @@ export function mergeCapabilities(candidates, meta = {}) {
         pathTemplate: norm.pathTemplate,
         symbolName,
         operationName,
+        actionKey,
         graphqlType: cand.graphqlType || '',
         evidence: [...evidence],
         span: cand.span
@@ -939,7 +1042,8 @@ export function mergeCapabilities(candidates, meta = {}) {
           method,
           pathTemplate: norm.pathTemplate,
           symbolName,
-          operationName
+          operationName,
+          actionKey
         }),
         canonicalKey: key,
         method,
@@ -949,8 +1053,10 @@ export function mergeCapabilities(candidates, meta = {}) {
         responseContentType: normalizeContentType(cand.responseContentType) || (typeof cand.responseContentType === 'string' && cand.responseContentType ? cand.responseContentType.split(';')[0].trim().toLowerCase() : undefined),
         signingHeaders: Array.isArray(cand.signingHeaders) && cand.signingHeaders.length > 0 ? [...new Set(cand.signingHeaders)] : undefined,
         requiresBrowserContext: Boolean(cand.requiresBrowserContext) || undefined,
-        protocol: operationName ? 'graphql' : 'http',
+        protocol: operationName ? 'graphql' : actionKey ? 'rpc' : 'http',
         operationName: operationName || undefined,
+        actionKey: actionKey || undefined,
+        actionParam,
         graphqlType: cand.graphqlType || undefined,
         graphqlQuery: cand.graphqlQuery || undefined,
         safety: safetyInfo.safety,
@@ -1046,8 +1152,16 @@ export function mergeCapabilities(candidates, meta = {}) {
           method: existing.method,
           pathTemplate: existing.pathTemplate,
           symbolName: existing.symbolName,
-          operationName: existing.operationName || ''
+          operationName: existing.operationName || '',
+          actionKey: existing.actionKey || ''
         });
+      }
+      if (actionKey && !existing.actionKey) {
+        existing.actionKey = actionKey;
+        existing.protocol = existing.operationName ? 'graphql' : 'rpc';
+      }
+      if (actionParam && !existing.actionParam) {
+        existing.actionParam = actionParam;
       }
       if (cand.sampleResponse && (!existing.sampleResponse || (!existing.sampleResponse.dataKeys && cand.sampleResponse.dataKeys))) {
         existing.sampleResponse = cand.sampleResponse;
@@ -1074,6 +1188,7 @@ export function mergeCapabilities(candidates, meta = {}) {
         pathTemplate: existing.pathTemplate,
         symbolName: existing.symbolName || '',
         operationName: existing.operationName || '',
+        actionKey: existing.actionKey || '',
         graphqlType: existing.graphqlType || '',
         evidence: existing.evidence,
         span: existing.span || cand.span || undefined
@@ -1468,6 +1583,7 @@ export function mergeCapabilities(candidates, meta = {}) {
         pathTemplate: cap.pathTemplate,
         symbolName: cap.symbolName || '',
         operationName: cap.operationName || '',
+        actionKey: cap.actionKey || '',
         graphqlType: cap.graphqlType || '',
         evidence: cap.evidence || []
       });
