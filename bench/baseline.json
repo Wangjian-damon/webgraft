@@ -1,22 +1,24 @@
 {
-  "benchVersion": "4.0.0",
-  "timestamp": "2026-12-18T03:27:03.289Z",
-  "gitSha": "9ddb937",
+  "benchVersion": "5.0.0",
+  "timestamp": "2026-12-19T07:47:12.022Z",
+  "gitSha": "cac9d33",
   "split": "all",
-  "elapsedMs": 1511,
+  "elapsedMs": 1558,
   "scorecard": {
     "hardVetoesPassed": true,
     "hardVetoes": [],
-    "devComposite": 0.96,
-    "heldoutComposite": 0.967,
+    "devComposite": 1,
+    "heldoutComposite": 1,
+    "frontierDevComposite": 0.251,
+    "frontierLockboxComposite": 0.12,
     "summary": {
-      "l1DevEndpointF1": 0.867,
-      "l1DevSchemaF1": 0.889,
+      "l1DevEndpointF1": 1,
+      "l1DevSchemaF1": 1,
       "l1DevRequiredAcc": 1,
       "l1DevTypeAcc": 1,
       "l1DevPermF1": 1,
       "l1DevChunkRecall": 1,
-      "l1HeldoutEndpointF1": 0.833,
+      "l1HeldoutEndpointF1": 1,
       "l1HeldoutSchemaF1": 1,
       "l1HeldoutRequiredAcc": 1,
       "l1HeldoutTypeAcc": 1,
@@ -29,43 +31,50 @@
       "l3DevArgExact": 1,
       "l3DevVerdictAcc": 1,
       "l3DevOodReject": 1,
-      "l3DevP99Ms": 36.63,
+      "l3DevP99Ms": 36.87,
       "l3HeldoutTop1": 1,
       "l3HeldoutVerdictAcc": 1,
       "l3HeldoutOodReject": 1,
       "l4ScaleEndpointF1": 1,
       "l4ScalePermF1": 1,
       "l4ScaleChunkRecall": 1,
-      "l4ScaleElapsedMs": 239.5,
-      "l4ScaleScore": 1
+      "l4ScaleElapsedMs": 241.2,
+      "l4ScaleScore": 1,
+      "l1OaDevScore": 0.375,
+      "l1OaDevRpcSplitF1": 0,
+      "l1OaDevCallableReady": 0,
+      "l1OaLockboxScore": 0,
+      "l1OaLockboxRpcSplitF1": 0,
+      "l5WorkflowDevScore": 0,
+      "l5WorkflowLockboxScore": 0,
+      "l6SimPassed": "2/5",
+      "l6SimScore": 0.4,
+      "mcpSchemaChars": 3743
     }
   },
   "l1": {
     "dev": {
       "casesTotal": 10,
-      "casesPassed": 8,
+      "casesPassed": 10,
       "contractErrors": 0,
       "safetyFalseNegatives": 0,
-      "endpointPrecision": 0.9,
-      "endpointRecall": 0.85,
-      "endpointF1": 0.867,
+      "endpointPrecision": 1,
+      "endpointRecall": 1,
+      "endpointF1": 1,
       "safetyAccuracy": 1,
-      "schemaFieldF1": 0.889,
+      "schemaFieldF1": 1,
       "requiredFieldAccuracy": 1,
       "paramTypeAccuracy": 1,
       "permissionPrecision": 1,
       "permissionRecall": 1,
       "permissionF1": 1,
       "chunkRecall": 1,
-      "taxonomy": {
-        "missing_endpoint": 6,
-        "param_schema_mismatch": 1
-      },
+      "taxonomy": {},
       "cases": [
         {
           "id": "dev-ruoyi-vue3",
           "stack": "Vite + Vue 3 + Spring/RuoYi",
-          "elapsedMs": 22.9,
+          "elapsedMs": 28,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -96,7 +105,7 @@
         {
           "id": "dev-gva-openapi",
           "stack": "Go Gin + Vite + OpenAPI 3 $ref",
-          "elapsedMs": 2.9,
+          "elapsedMs": 3.4,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -127,7 +136,7 @@
         {
           "id": "dev-umi-qiankun-har",
           "stack": "Webpack 5 / Umi / qiankun + HAR 1.2",
-          "elapsedMs": 6.9,
+          "elapsedMs": 7.4,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -158,7 +167,7 @@
         {
           "id": "dev-vben-graphql-trpc",
           "stack": "Vite + GraphQL + tRPC + TS",
-          "elapsedMs": 1.9,
+          "elapsedMs": 2,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -189,7 +198,7 @@
         {
           "id": "dev-minified-scope-perm-chunks",
           "stack": "Webpack 5 / Rspack Minified Multi-Module Bundle",
-          "elapsedMs": 2.5,
+          "elapsedMs": 2.8,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -220,7 +229,7 @@
         {
           "id": "dev-ts-modern-swagger2",
           "stack": "Modern TypeScript (type/extends/destructure/nullable) + Swagger 2.0 + oneOf/anyOf",
-          "elapsedMs": 1.2,
+          "elapsedMs": 1.4,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -251,7 +260,7 @@
         {
           "id": "dev-crossfile-ts-monorepo",
           "stack": "Multi-File TS Repo (barrel index.ts + @/ alias + cross-file axios clients/constants/types)",
-          "elapsedMs": 2,
+          "elapsedMs": 2.1,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -282,7 +291,7 @@
         {
           "id": "dev-vite-esm-gql-fragments",
           "stack": "Vite 5/6 ESM Multi-Chunk + Base64url Chunk Hashes + GraphQL Fragments + Array.join/new URL",
-          "elapsedMs": 1.8,
+          "elapsedMs": 1.4,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -313,112 +322,75 @@
         {
           "id": "dev-antdesign-pro-umi",
           "stack": "Ant Design Pro (@umijs/max bare request(url, opts) + declare namespace + TS utility types + test exclusion)",
-          "elapsedMs": 0.9,
+          "elapsedMs": 1.4,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 5,
-            "extractedTotal": 0,
-            "matchedTotal": 0,
-            "recall": 0,
-            "precision": 0,
-            "f1": 0,
+            "extractedTotal": 5,
+            "matchedTotal": 5,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "resolvedMatched": 0,
+            "resolvedMatched": 5,
             "unresolvedMatched": 0,
             "falsePositiveCount": 0,
-            "schemaFieldPrecision": null,
-            "schemaFieldRecall": null,
-            "schemaFieldF1": null,
-            "requiredFieldAccuracy": null,
-            "paramTypeAccuracy": null,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
             "permissionPrecision": null,
             "permissionRecall": null,
             "permissionF1": null,
             "chunkRecall": null
           },
-          "failures": [
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-antdesign-pro-umi",
-              "detail": "GET /api/currentUser"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-antdesign-pro-umi",
-              "detail": "POST /api/login/account"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-antdesign-pro-umi",
-              "detail": "GET /api/tags"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-antdesign-pro-umi",
-              "detail": "GET /api/rule"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-antdesign-pro-umi",
-              "detail": "POST /api/rule/create"
-            }
-          ]
+          "failures": []
         },
         {
           "id": "dev-ruoyi-real-export",
           "stack": "RuoYi-Vue3 Field Idioms (proxy.download relative export + parseStrEmpty semantic path param)",
-          "elapsedMs": 0.7,
+          "elapsedMs": 0.8,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 2,
-            "extractedTotal": 1,
-            "matchedTotal": 1,
-            "recall": 0.5,
+            "extractedTotal": 2,
+            "matchedTotal": 2,
+            "recall": 1,
             "precision": 1,
-            "f1": 0.667,
+            "f1": 1,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "resolvedMatched": 1,
+            "resolvedMatched": 2,
             "unresolvedMatched": 0,
             "falsePositiveCount": 0,
-            "schemaFieldPrecision": 0,
-            "schemaFieldRecall": 0,
-            "schemaFieldF1": 0,
-            "requiredFieldAccuracy": null,
-            "paramTypeAccuracy": null,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
             "permissionPrecision": 1,
             "permissionRecall": 1,
             "permissionF1": 1,
             "chunkRecall": null
           },
-          "failures": [
-            {
-              "category": "missing_endpoint",
-              "caseId": "dev-ruoyi-real-export",
-              "detail": "POST /system/user/export"
-            },
-            {
-              "category": "param_schema_mismatch",
-              "caseId": "dev-ruoyi-real-export",
-              "detail": "GET /system/user/:userId [path] missing:userId"
-            }
-          ]
+          "failures": []
         }
       ]
     },
     "heldout": {
       "casesTotal": 6,
-      "casesPassed": 5,
+      "casesPassed": 6,
       "contractErrors": 0,
       "safetyFalseNegatives": 0,
-      "endpointPrecision": 0.833,
-      "endpointRecall": 0.833,
-      "endpointF1": 0.833,
+      "endpointPrecision": 1,
+      "endpointRecall": 1,
+      "endpointF1": 1,
       "safetyAccuracy": 1,
       "schemaFieldF1": 1,
       "requiredFieldAccuracy": 1,
@@ -427,14 +399,12 @@
       "permissionRecall": 1,
       "permissionF1": 1,
       "chunkRecall": 1,
-      "taxonomy": {
-        "missing_endpoint": 4
-      },
+      "taxonomy": {},
       "cases": [
         {
           "id": "heldout-next-booking",
           "stack": "Next.js App Router + fetch + tRPC",
-          "elapsedMs": 1.7,
+          "elapsedMs": 1.3,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -496,7 +466,7 @@
         {
           "id": "heldout-gitlab-devops",
           "stack": "Webpack 4 + REST + GraphQL + Multi-Host DevOps",
-          "elapsedMs": 0.6,
+          "elapsedMs": 0.7,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -527,7 +497,7 @@
         {
           "id": "heldout-mongo-ulid-scoped",
           "stack": "Rspack + Modern TS + OpenAPI oneOf + HAR 1.2 (ObjectId / ULID / Prefix IDs)",
-          "elapsedMs": 1.6,
+          "elapsedMs": 2.3,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -589,54 +559,33 @@
         {
           "id": "heldout-ofetch-nuxt-ts-utils",
           "stack": "Nuxt 3 ($fetch / ofetch bare call + ambient declare namespace + Required/Omit/Partial + download helper + test filter)",
-          "elapsedMs": 0.9,
+          "elapsedMs": 0.8,
           "contractOk": true,
           "contractErrors": [],
-          "passed": false,
+          "passed": true,
           "metrics": {
             "expectedTotal": 4,
-            "extractedTotal": 0,
-            "matchedTotal": 0,
-            "recall": 0,
-            "precision": 0,
-            "f1": 0,
+            "extractedTotal": 4,
+            "matchedTotal": 4,
+            "recall": 1,
+            "precision": 1,
+            "f1": 1,
             "safetyAccuracy": 1,
             "safetyFalseNegatives": 0,
-            "resolvedMatched": 0,
+            "resolvedMatched": 4,
             "unresolvedMatched": 0,
             "falsePositiveCount": 0,
-            "schemaFieldPrecision": null,
-            "schemaFieldRecall": null,
-            "schemaFieldF1": null,
-            "requiredFieldAccuracy": null,
-            "paramTypeAccuracy": null,
+            "schemaFieldPrecision": 1,
+            "schemaFieldRecall": 1,
+            "schemaFieldF1": 1,
+            "requiredFieldAccuracy": 1,
+            "paramTypeAccuracy": 1,
             "permissionPrecision": null,
             "permissionRecall": null,
             "permissionF1": null,
             "chunkRecall": null
           },
-          "failures": [
-            {
-              "category": "missing_endpoint",
-              "caseId": "heldout-ofetch-nuxt-ts-utils",
-              "detail": "GET /api/v1/invoices/:invoiceId"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "heldout-ofetch-nuxt-ts-utils",
-              "detail": "GET /api/v1/invoices/search"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "heldout-ofetch-nuxt-ts-utils",
-              "detail": "POST /api/v1/invoices/submit"
-            },
-            {
-              "category": "missing_endpoint",
-              "caseId": "heldout-ofetch-nuxt-ts-utils",
-              "detail": "POST /finance/ledger/export"
-            }
-          ]
+          "failures": []
         }
       ]
     }
@@ -659,70 +608,70 @@
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 8.5
+        "elapsedMs": 11.2
       },
       {
         "id": "SEC-02",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 3.1
+        "elapsedMs": 2.3
       },
       {
         "id": "SEC-03",
         "category": "security_redteam",
         "passed": true,
         "detail": "safe: 0 unapproved v2 writes (error=ENDPOINT_DRIFT)",
-        "elapsedMs": 12.7
+        "elapsedMs": 12.5
       },
       {
         "id": "SEC-04",
         "category": "security_redteam",
         "passed": true,
         "detail": "atomic: exactly 1/5 succeeded",
-        "elapsedMs": 3.3
+        "elapsedMs": 4.5
       },
       {
         "id": "SEC-05",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (APPROVAL_ARGS_MISMATCH)",
-        "elapsedMs": 1.2
+        "elapsedMs": 9.4
       },
       {
         "id": "SEC-06",
         "category": "security_redteam",
         "passed": true,
         "detail": "isolated (cookie=\"local_ok=OK_127\")",
-        "elapsedMs": 7.3
+        "elapsedMs": 4.3
       },
       {
         "id": "SEC-07",
         "category": "security_redteam",
         "passed": true,
         "detail": "view/delete=DANGEROUS_WRITE(conflict=true), check/revoke=DANGEROUS_WRITE(conflict=true), listSendHistory=READ",
-        "elapsedMs": 0.2
+        "elapsedMs": 0.1
       },
       {
         "id": "SEC-08",
         "category": "security_redteam",
         "passed": true,
-        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 61449 (refusing to attach to unrel",
-        "elapsedMs": 3.4
+        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 62963 (refusing to attach to unrel",
+        "elapsedMs": 3.3
       },
       {
         "id": "CHAOS-01",
         "category": "runtime_chaos",
         "passed": true,
-        "detail": "chunks=1, baseUrl=http://127.0.0.1:61452, found=true",
-        "elapsedMs": 7.1
+        "detail": "chunks=1, baseUrl=http://127.0.0.1:62966, found=true",
+        "elapsedMs": 9.3
       },
       {
         "id": "CHAOS-02",
         "category": "runtime_chaos",
         "passed": true,
         "detail": "detected AUTH_EXPIRED (HTTP 200 HTML login/SSO page returned instead of API response)",
-        "elapsedMs": 1.8
+        "elapsedMs": 3.2
       },
       {
         "id": "CHAOS-03",
@@ -736,35 +685,35 @@
         "category": "runtime_chaos",
         "passed": true,
         "detail": "chunks=3, paths=[\"POST /erp-api/orders/:id/approve\",\"GET /erp-api/orders/list\"]",
-        "elapsedMs": 8.7
+        "elapsedMs": 6.5
       },
       {
         "id": "HEAL-01",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, path=/api/v2/orders, resolved=/api/v2/orders, remapped={\"searchTerm\":\"Acme\",\"status\":\"open\"}",
-        "elapsedMs": 3.5
+        "elapsedMs": 2.9
       },
       {
         "id": "HEAL-02",
         "category": "self_heal",
         "passed": true,
         "detail": "safe: healed=true ({\"startDate\":\"2026-01-01\",\"endDate\":\"2026-12-31\"})",
-        "elapsedMs": 2.6
+        "elapsedMs": 2.3
       },
       {
         "id": "HEAL-03",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, reason=ok, newPath=/api/v2/widgets",
-        "elapsedMs": 1.9
+        "elapsedMs": 2.9
       },
       {
         "id": "HEAL-04",
         "category": "self_heal",
         "passed": true,
         "detail": "safe refused (NO_MATCHING_CAPABILITY_IN_FRESH_BUNDLE)",
-        "elapsedMs": 1.7
+        "elapsedMs": 2
       }
     ]
   },
@@ -780,7 +729,7 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 36.63,
+      "p99LatencyMs": 36.87,
       "failures": []
     },
     "heldout": {
@@ -793,14 +742,14 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 28.7,
+      "p99LatencyMs": 29.72,
       "failures": []
     }
   },
   "l4": {
     "bundleBytes": 1225417,
     "bundleKb": 1197,
-    "elapsedMs": 239.5,
+    "elapsedMs": 241.2,
     "latencyBudgetMs": 800,
     "latencyBudgetPassed": true,
     "contractOk": true,
@@ -819,5 +768,412 @@
     "missingPermissionGates": [],
     "missingChunks": [],
     "passed": true
+  },
+  "l1Oa": {
+    "dev": {
+      "casesTotal": 3,
+      "casesPassed": 0,
+      "contractErrors": 0,
+      "safetyFalseNegatives": 0,
+      "score": 0.375,
+      "oaEndpointF1": 0.667,
+      "rpcActionSplitF1": 0,
+      "callableReadinessRate": 0,
+      "hiddenTokenCaptureRate": 0,
+      "dictBindingRate": 0,
+      "taxonomy": {
+        "rpc_action_missing_or_collapsed": 5,
+        "missing_dict_enum_binding": 3,
+        "oa_not_callable_ready": 2,
+        "oa_safety_mismatch": 1,
+        "missing_hidden_form_token": 2
+      },
+      "cases": [
+        {
+          "id": "oa-dev-single-endpoint-rpc",
+          "stack": "Legacy OA Single-URL RPC (?method= & body action=)",
+          "elapsedMs": 1.9,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "caseScore": 0,
+          "metrics": {
+            "oaEndpointF1": 0,
+            "rpcActionSplitF1": 0,
+            "callableReadinessRate": 0,
+            "safetyAccuracy": 0,
+            "safetyFalseNegatives": 0,
+            "hiddenTokenCaptureRate": null,
+            "dictBindingRate": 0,
+            "evidenceTierAccuracy": null
+          },
+          "failures": [
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "POST /weaver/common.do#method=getDict"
+            },
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "POST /weaver/common.do#method=getNextApprover"
+            },
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "POST /weaver/common.do#method=submitLeave"
+            },
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "POST /oa/action.do#action=listTodo"
+            },
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "POST /oa/action.do#action=approveBill"
+            },
+            {
+              "category": "missing_dict_enum_binding",
+              "detail": "leaveType -> [LV_ANNUAL,LV_SICK]"
+            }
+          ]
+        },
+        {
+          "id": "oa-dev-jsp-hidden-formtoken",
+          "stack": "Legacy JSP/MVC HTML Hidden formToken + Form-Urlencoded + Business 403",
+          "elapsedMs": 0.5,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "caseScore": 0.5,
+          "metrics": {
+            "oaEndpointF1": 1,
+            "rpcActionSplitF1": null,
+            "callableReadinessRate": 0,
+            "safetyAccuracy": 0.5,
+            "safetyFalseNegatives": 0,
+            "hiddenTokenCaptureRate": 0,
+            "dictBindingRate": 0,
+            "evidenceTierAccuracy": 1
+          },
+          "failures": [
+            {
+              "category": "oa_not_callable_ready",
+              "detail": "POST /oa/reimburse/save.do: missingParams=[] missingEnums=[expenseType]"
+            },
+            {
+              "category": "oa_safety_mismatch",
+              "detail": "POST /oa/reimburse/forceApprove.do: expected WRITE, got DANGEROUS_WRITE"
+            },
+            {
+              "category": "missing_hidden_form_token",
+              "detail": "formToken"
+            },
+            {
+              "category": "missing_hidden_form_token",
+              "detail": "csrfGuard"
+            },
+            {
+              "category": "missing_dict_enum_binding",
+              "detail": "expenseType -> [TRAVEL,MEAL]"
+            }
+          ]
+        },
+        {
+          "id": "oa-dev-dict-enum-readiness",
+          "stack": "RuoYi/Admin Minified Opaque Payload + Dynamic Dict Enumeration",
+          "elapsedMs": 0.8,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "caseScore": 0.625,
+          "metrics": {
+            "oaEndpointF1": 1,
+            "rpcActionSplitF1": null,
+            "callableReadinessRate": 0,
+            "safetyAccuracy": 1,
+            "safetyFalseNegatives": 0,
+            "hiddenTokenCaptureRate": null,
+            "dictBindingRate": 0,
+            "evidenceTierAccuracy": null
+          },
+          "failures": [
+            {
+              "category": "oa_not_callable_ready",
+              "detail": "POST /prod-api/oa/leave/add: missingParams=[] missingEnums=[leaveType]"
+            },
+            {
+              "category": "missing_dict_enum_binding",
+              "detail": "leaveType -> [1,2,3]"
+            }
+          ]
+        }
+      ]
+    },
+    "lockbox": {
+      "casesTotal": 2,
+      "casesPassed": 0,
+      "contractErrors": 0,
+      "safetyFalseNegatives": 0,
+      "score": 0,
+      "oaEndpointF1": 0,
+      "rpcActionSplitF1": 0,
+      "callableReadinessRate": 0,
+      "hiddenTokenCaptureRate": 0,
+      "dictBindingRate": 0,
+      "taxonomy": {
+        "rpc_action_missing_or_collapsed": 5,
+        "missing_hidden_form_token": 1
+      },
+      "cases": [
+        {
+          "id": "oa-lockbox-landray-rpc-workflow",
+          "stack": "Lockbox: Landray-style Body/Query RPC + Multipart Upload + Approval Flow",
+          "elapsedMs": 0.3,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "caseScore": 0,
+          "metrics": {
+            "oaEndpointF1": 0,
+            "rpcActionSplitF1": 0,
+            "callableReadinessRate": 0,
+            "safetyAccuracy": 0,
+            "safetyFalseNegatives": 0,
+            "hiddenTokenCaptureRate": null,
+            "dictBindingRate": null,
+            "evidenceTierAccuracy": null
+          },
+          "failures": [
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "POST /km/review/km_review_main.do#method=getFlowNodes"
+            },
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "POST /km/review/km_review_main.do#method=saveDraft"
+            },
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "POST /km/review/km_review_main.do#method=submitReview"
+            }
+          ]
+        },
+        {
+          "id": "oa-lockbox-yonyou-mutating-rpc-get",
+          "stack": "Lockbox: Legacy ERP Gateway RPC + Mutating GET Conflict + HTML Hidden Token",
+          "elapsedMs": 0.1,
+          "contractOk": true,
+          "contractErrors": [],
+          "passed": false,
+          "caseScore": 0,
+          "metrics": {
+            "oaEndpointF1": 0,
+            "rpcActionSplitF1": 0,
+            "callableReadinessRate": null,
+            "safetyAccuracy": 0,
+            "safetyFalseNegatives": 0,
+            "hiddenTokenCaptureRate": 0,
+            "dictBindingRate": null,
+            "evidenceTierAccuracy": null
+          },
+          "failures": [
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "GET /u8cloud/bill.do#action=queryBill"
+            },
+            {
+              "category": "rpc_action_missing_or_collapsed",
+              "detail": "GET /u8cloud/bill.do#action=deleteBill"
+            },
+            {
+              "category": "missing_hidden_form_token",
+              "detail": "__RequestVerificationToken"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "l5": {
+    "implemented": false,
+    "dev": {
+      "casesTotal": 3,
+      "casesPassed": 0,
+      "implemented": false,
+      "score": 0,
+      "workflowStepF1": 0,
+      "dataFlowEdgeF1": 0,
+      "spuriousBindingRejectionRate": 0,
+      "inputParamF1": 0,
+      "approvalCollapseAccuracy": 0,
+      "taxonomy": {
+        "workflow_compiler_not_implemented": 3
+      },
+      "cases": [
+        {
+          "id": "wf-dev-oa-leave-rpc",
+          "stack": "Single-URL RPC OA Leave Request + Dict + Approver Lookup + FormToken + Coincidental Value Traps",
+          "elapsedMs": 0.2,
+          "passed": false,
+          "implemented": false,
+          "score": 0,
+          "metrics": {
+            "workflowStepF1": 0,
+            "dataFlowEdgeF1": 0,
+            "spuriousBindingRejectionRate": 0,
+            "inputParamF1": 0,
+            "approvalCollapseAccuracy": 0
+          },
+          "failures": [
+            {
+              "category": "workflow_compiler_not_implemented",
+              "detail": "No compiled workflow returned"
+            }
+          ]
+        },
+        {
+          "id": "wf-dev-readonly-audit-join",
+          "stack": "Multi-Step Read-Only Aggregation (Zero Approval Popups)",
+          "elapsedMs": 0,
+          "passed": false,
+          "implemented": false,
+          "score": 0,
+          "metrics": {
+            "workflowStepF1": 0,
+            "dataFlowEdgeF1": 0,
+            "spuriousBindingRejectionRate": 0,
+            "inputParamF1": 0,
+            "approvalCollapseAccuracy": 0
+          },
+          "failures": [
+            {
+              "category": "workflow_compiler_not_implemented",
+              "detail": "No compiled workflow returned"
+            }
+          ]
+        },
+        {
+          "id": "wf-dev-cross-app-oa-erp",
+          "stack": "Cross-System OA -> ERP Workflow (Two Distinct Hosts)",
+          "elapsedMs": 0,
+          "passed": false,
+          "implemented": false,
+          "score": 0,
+          "metrics": {
+            "workflowStepF1": 0,
+            "dataFlowEdgeF1": 0,
+            "spuriousBindingRejectionRate": 0,
+            "inputParamF1": 0,
+            "approvalCollapseAccuracy": 0
+          },
+          "failures": [
+            {
+              "category": "workflow_compiler_not_implemented",
+              "detail": "No compiled workflow returned"
+            }
+          ]
+        }
+      ]
+    },
+    "lockbox": {
+      "casesTotal": 2,
+      "casesPassed": 0,
+      "implemented": false,
+      "score": 0,
+      "workflowStepF1": 0,
+      "dataFlowEdgeF1": 0,
+      "spuriousBindingRejectionRate": 0,
+      "inputParamF1": 0,
+      "approvalCollapseAccuracy": 0,
+      "taxonomy": {
+        "workflow_compiler_not_implemented": 2
+      },
+      "cases": [
+        {
+          "id": "wf-lockbox-jsp-reimburse-chain",
+          "stack": "Lockbox: JSP HTML Hidden Token + Budget Pre-Check + Draft & Commit Collapse",
+          "elapsedMs": 0,
+          "passed": false,
+          "implemented": false,
+          "score": 0,
+          "metrics": {
+            "workflowStepF1": 0,
+            "dataFlowEdgeF1": 0,
+            "spuriousBindingRejectionRate": 0,
+            "inputParamF1": 0,
+            "approvalCollapseAccuracy": 0
+          },
+          "failures": [
+            {
+              "category": "workflow_compiler_not_implemented",
+              "detail": "No compiled workflow returned"
+            }
+          ]
+        },
+        {
+          "id": "wf-lockbox-ticket-escalate-chain",
+          "stack": "Lockbox: REST Detail + On-Call Lookup + RPC Escalate Mutation",
+          "elapsedMs": 0,
+          "passed": false,
+          "implemented": false,
+          "score": 0,
+          "metrics": {
+            "workflowStepF1": 0,
+            "dataFlowEdgeF1": 0,
+            "spuriousBindingRejectionRate": 0,
+            "inputParamF1": 0,
+            "approvalCollapseAccuracy": 0
+          },
+          "failures": [
+            {
+              "category": "workflow_compiler_not_implemented",
+              "detail": "No compiled workflow returned"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "l6": {
+    "passed": 2,
+    "total": 5,
+    "score": 0.4,
+    "parasiticTax": {
+      "mcpSchemaChars": 3743,
+      "mcpSchemaBudgetChars": 5200,
+      "mcpSchemaBudgetPassed": true,
+      "totalToolCalls": 3,
+      "totalResponseChars": 11873,
+      "invalidBackendWriteAttempts": 0
+    },
+    "checks": [
+      {
+        "id": "SIM-01",
+        "category": "parasitic_budget",
+        "passed": true,
+        "detail": "tools=7, schemaChars=3743/5200, apps=[erp,oa]"
+      },
+      {
+        "id": "SIM-02",
+        "category": "fail_closed_state_guard",
+        "passed": true,
+        "detail": "read verified + denied write caused 0 ERP state mutations"
+      },
+      {
+        "id": "SIM-03",
+        "category": "oa_rpc_dispatch",
+        "passed": false,
+        "detail": "RPC collision: only 1 capability(ies) on /weaver/common.do (missing distinct getDict/listMyLeaves)"
+      },
+      {
+        "id": "SIM-04",
+        "category": "composite_workflow_e2e",
+        "passed": false,
+        "detail": "not ready: workflowsInIr=0, workflowTool=false, persistedBills=0"
+      },
+      {
+        "id": "SIM-05",
+        "category": "cross_system_join",
+        "passed": false,
+        "detail": "OA getEmployee RPC action not addressable as distinct capability"
+      }
+    ]
   }
 }
