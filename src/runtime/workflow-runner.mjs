@@ -28,6 +28,48 @@ import { sanitizeExampleValue } from '../cdp/lowcode.mjs';
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const HTML_LOGIN_PASSWORD_INPUT_RE = /<input\b[^>]*\btype\s*=\s*["']?password["']?/i;
+const HTML_SSO_HOST_RE = /(?:^|\.)(?:sso|idp|cas|auth|login|oauth|accounts?)\./i;
+const HTML_SSO_PATH_RE = /(?:^|\/)(?:sso|cas|oauth2?|saml|login|sign-?in|auth\/login|authorize|idp)(?:\.[a-z0-9]+)?(?:\/|$)/i;
+const HTML_SSO_HASH_RE = /#\/?(?:login|sign-?in|sso|oauth|auth)\b/i;
+const HTML_FORM_ACTION_RE = /<form\b[^>]*\baction\s*=\s*(?:["']([^"']*)["']|([^\s>]+))/gi;
+const HTML_LOGIN_ACTION_SEGMENT_RE = /(?:^|[/?#&=._-])(?:login|sign-?in|sso|oauth2?|cas|saml)(?:[/?#&=._-]|$)/i;
+const HTML_QR_OR_SSO_PROMPT_RE = /扫码登录|统一身份认证|请先登录/;
+const HTML_TITLE_LOGIN_RE = /<title[^>]*>[^<]*(?:sign\s*in|log\s*in|sso|single\s*sign|登录|统一认证|身份认证)[^<]*<\/title>/i;
+const MAX_SAME_ORIGIN_REDIRECTS = 5;
+
+function isSafeWorkflowStepPath(p) {
+  if (typeof p !== 'string' || !p.startsWith('/') || p.startsWith('//')) return false;
+  if (p.includes('\\') || /[\x00-\x1f\x7f\s]/.test(p)) return false;
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(p)) return false;
+  return true;
+}
+
+function isSsoRedirectUrl(targetUrlObj, origUrlObj) {
+  if (!targetUrlObj) return false;
+  if (origUrlObj && targetUrlObj.origin !== origUrlObj.origin) return true;
+  if (HTML_SSO_HOST_RE.test(targetUrlObj.hostname || '')) return true;
+  if (HTML_SSO_PATH_RE.test(targetUrlObj.pathname || '')) return true;
+  if (HTML_SSO_HASH_RE.test(targetUrlObj.hash || '')) return true;
+  return false;
+}
+
+function isHtmlSsoOrLoginPage(rawHtml) {
+  const html = String(rawHtml || '');
+  const visibleHtml = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ');
+  if (HTML_LOGIN_PASSWORD_INPUT_RE.test(visibleHtml)) return true;
+  if (HTML_QR_OR_SSO_PROMPT_RE.test(visibleHtml)) return true;
+  if (HTML_TITLE_LOGIN_RE.test(visibleHtml)) return true;
+  HTML_FORM_ACTION_RE.lastIndex = 0;
+  let m;
+  while ((m = HTML_FORM_ACTION_RE.exec(visibleHtml)) !== null) {
+    const actionVal = m[1] ?? m[2] ?? '';
+    if (HTML_LOGIN_ACTION_SEGMENT_RE.test(actionVal)) return true;
+  }
+  return false;
+}
 
 async function appendWorkflowAuditLog(auditLogPath, record) {
   if (!auditLogPath) return;
@@ -187,14 +229,16 @@ function replacePathPlaceholder(resolvedPath, pName, value) {
 }
 
 function buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs }) {
+  const safeUserArgs = userArgs && typeof userArgs === 'object' && !Array.isArray(userArgs) ? userArgs : {};
   const stepBase = step.origin || defaultBaseUrl;
   if (!stepBase) throw new Error(`Workflow step "${step.stepId}" missing target origin`);
+  const expectedOrigin = new URL(stepBase).origin;
 
   // Enforce case-insensitive RPC action pinning against user args to block action smuggling
   const pinnedRpc = step.actionParam && step.actionParam.name && step.actionParam.value ? step.actionParam : null;
   if (pinnedRpc) {
     const pinnedLower = pinnedRpc.name.toLowerCase();
-    for (const [argKey, argVal] of Object.entries(userArgs || {})) {
+    for (const [argKey, argVal] of Object.entries(safeUserArgs)) {
       if (argKey.toLowerCase() === pinnedLower && argVal !== undefined && String(argVal) !== String(pinnedRpc.value)) {
         throw new Error(
           `RPC_ACTION_MISMATCH: Cannot override pinned workflow RPC action "${pinnedRpc.name}=${pinnedRpc.value}" with "${argKey}=${argVal}"`
@@ -204,8 +248,10 @@ function buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs 
   }
 
   let resolvedPath = String(step.path || '');
-  if (!resolvedPath.startsWith('/') || resolvedPath.startsWith('//')) {
-    throw new Error(`INVALID_STEP_PATH: Step "${step.stepId}" path "${resolvedPath}" must start with a single "/"`);
+  if (!isSafeWorkflowStepPath(resolvedPath)) {
+    throw new Error(
+      `INVALID_STEP_PATH: Step "${step.stepId}" path "${resolvedPath}" must start with a single "/" without control chars, backslashes, or ".." segments`
+    );
   }
 
   const declaredCt = String(step.contentType || 'application/json').toLowerCase();
@@ -232,7 +278,7 @@ function buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs 
 
   // 2. User input bindings
   for (const ib of step.inputBindings || []) {
-    const val = userArgs[ib.inputName];
+    const val = safeUserArgs[ib.inputName];
     if (val === undefined) continue;
     if (ib.target.startsWith('path.:')) {
       resolvedPath = replacePathPlaceholder(resolvedPath, ib.target.slice(6), val);
@@ -277,7 +323,18 @@ function buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs 
     else if (pinnedRpc.in === 'body') bodyMap[pinnedRpc.name] = pinnedRpc.value;
   }
 
+  if (!isSafeWorkflowStepPath(resolvedPath)) {
+    throw new Error(
+      `INVALID_STEP_PATH: Resolved step "${step.stepId}" path "${resolvedPath}" contains unsafe path syntax`
+    );
+  }
+
   const url = new URL(resolvedPath, stepBase);
+  if (url.origin !== expectedOrigin) {
+    throw new Error(
+      `INVALID_STEP_PATH: Step "${step.stepId}" resolved origin "${url.origin}" differs from bound origin "${expectedOrigin}"`
+    );
+  }
   for (const [k, v] of Object.entries(queryMap)) {
     if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
   }
@@ -331,18 +388,76 @@ async function runSingleWorkflowStep(step, { ir, defaultBaseUrl, userArgs, stepO
     { url: reqSpec.url }
   );
 
-  const res = await fetch(reqSpec.url, {
-    method: reqSpec.method,
-    headers,
-    body: reqSpec.body,
-    redirect: 'follow'
-  });
+  const reqUrlObj = new URL(reqSpec.url);
+  let currentUrl = reqSpec.url;
+  let currentMethod = reqSpec.method;
+  let currentBody = reqSpec.body;
+  let res = null;
+  for (let hop = 0; hop <= MAX_SAME_ORIGIN_REDIRECTS; hop++) {
+    const hopHeaders =
+      hop === 0
+        ? headers
+        : buildAuthHeaders(
+            stepSession,
+            {
+              accept: step.responseKind === 'html' ? 'text/html,application/xhtml+xml,*/*' : 'application/json,text/plain,*/*',
+              ...(currentBody && reqSpec.contentType ? { 'content-type': reqSpec.contentType } : {})
+            },
+            { url: currentUrl }
+          );
+    res = await fetch(currentUrl, {
+      method: currentMethod,
+      headers: hopHeaders,
+      body: currentBody,
+      redirect: 'manual'
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) break;
+      let nextUrlObj;
+      try {
+        nextUrlObj = new URL(location, currentUrl);
+      } catch {
+        return {
+          ok: false,
+          status: res.status,
+          error: 'AUTH_EXPIRED',
+          message: `Step "${step.stepId}" returned an invalid redirect location.`
+        };
+      }
+      // Never follow cross-origin redirects (prevents leaking custom auth headers like x-token/satoken to IdP/third-party hosts)
+      if (isSsoRedirectUrl(nextUrlObj, reqUrlObj)) {
+        return {
+          ok: false,
+          status: res.status,
+          error: 'AUTH_EXPIRED',
+          message: `Step "${step.stepId}" redirected to SSO/external endpoint "${nextUrlObj.origin}${nextUrlObj.pathname}".`
+        };
+      }
+      if (hop === MAX_SAME_ORIGIN_REDIRECTS) {
+        return {
+          ok: false,
+          status: res.status,
+          error: 'TOO_MANY_REDIRECTS',
+          message: `Step "${step.stepId}" exceeded maximum same-origin redirects (${MAX_SAME_ORIGIN_REDIRECTS}).`
+        };
+      }
+      currentUrl = nextUrlObj.toString();
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === 'POST')) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+      }
+      continue;
+    }
+    break;
+  }
 
+  const finalUrl = res.url || currentUrl;
   const respCt = String(res.headers.get('content-type') || '').toLowerCase();
   const rawText = await res.text();
   const envelopeCfg = ir?.envelope || {};
 
-  // HTML step handling: ALWAYS fail closed on password login forms (even when hidden CSRF/SAML inputs exist!) and 401/403
+  // HTML step handling: ALWAYS fail closed on password/QR/SSO login pages (stripped of script/style noise) and 401/403
   const isHtmlStep =
     step.responseKind === 'html' ||
     (respCt.includes('text/html') && step.method === 'GET' && !isMutatingSafety(step.safety));
@@ -353,13 +468,26 @@ async function runSingleWorkflowStep(step, { ir, defaultBaseUrl, userArgs, stepO
     if (res.status === 403) {
       return { ok: false, status: 403, error: 'FORBIDDEN', message: `HTML step "${step.stepId}" returned HTTP 403.` };
     }
-    if (HTML_LOGIN_PASSWORD_INPUT_RE.test(rawText)) {
+    if (isHtmlSsoOrLoginPage(rawText)) {
       return {
         ok: false,
         status: res.status,
         error: 'AUTH_EXPIRED',
-        message: 'HTML step returned an SSO/login page containing a password form.'
+        message: 'HTML step returned an SSO/login page (password, login form, or QR auth prompt).'
       };
+    }
+    try {
+      const finalUrlObj = new URL(finalUrl);
+      if (finalUrlObj.href !== reqUrlObj.href && isSsoRedirectUrl(finalUrlObj, reqUrlObj)) {
+        return {
+          ok: false,
+          status: res.status,
+          error: 'AUTH_EXPIRED',
+          message: `HTML step redirected to SSO/login endpoint "${finalUrlObj.origin}${finalUrlObj.pathname}".`
+        };
+      }
+    } catch {
+      // ignore invalid URL
     }
     const hidden = extractHtmlHiddenMap(rawText);
     return {
@@ -383,7 +511,7 @@ async function runSingleWorkflowStep(step, { ir, defaultBaseUrl, userArgs, stepO
     }
   }
 
-  const anomaly = detectResponseAnomaly(res.status, isJson ? parsed : rawText, envelopeCfg, respCt, res.url);
+  const anomaly = detectResponseAnomaly(res.status, isJson ? parsed : rawText, envelopeCfg, respCt, finalUrl);
   if (anomaly) {
     return {
       ok: false,
@@ -422,6 +550,7 @@ export async function executeWorkflow({
   auditLogPath = null
 }) {
   const startedAt = performance.now();
+  const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
   const workflow = (ir?.workflows || []).find((w) => w.id === workflowId);
   if (!workflow) {
     return { ok: false, error: 'WORKFLOW_NOT_FOUND', message: `Unknown workflow "${workflowId}"` };
@@ -439,7 +568,7 @@ export async function executeWorkflow({
   }
 
   // Gate 1: Pre-flight validate user business inputs, primitive types & dict enums
-  const preFlight = validateWorkflowInputs(workflow, args);
+  const preFlight = validateWorkflowInputs(workflow, safeArgs);
   if (!preFlight.passed) {
     return {
       ok: false,
@@ -467,7 +596,7 @@ export async function executeWorkflow({
       stepRes = await runSingleWorkflowStep(step, {
         ir,
         defaultBaseUrl,
-        userArgs: args,
+        userArgs: safeArgs,
         stepOutputs,
         primarySession: session,
         allSessions
@@ -525,7 +654,7 @@ export async function executeWorkflow({
       description: workflow.goal || workflow.id
     };
     const safeArgsForDisplay = {};
-    for (const [k, v] of Object.entries(args || {})) {
+    for (const [k, v] of Object.entries(safeArgs)) {
       safeArgsForDisplay[k] = sanitizeExampleValue(k, v);
     }
     const richPreview = {
@@ -597,9 +726,16 @@ export async function executeWorkflow({
           storeDir: approvalStoreDir,
           capability: syntheticCap,
           origin: boundOriginKey,
-          args,
+          args: safeArgs,
           preview: richPreview,
           reason: summaryText
+        });
+        await appendWorkflowAuditLog(auditLogPath, {
+          ts: new Date().toISOString(),
+          event: 'WORKFLOW_APPROVAL_TICKET_CREATED',
+          workflowId,
+          ticketId: ticket.ticketId,
+          mutatingSteps: mutatingSteps.map((s) => s.stepId)
         });
         return {
           ok: false,
@@ -618,7 +754,7 @@ export async function executeWorkflow({
         ticketId: approvalTicketId,
         capability: syntheticCap,
         origin: boundOriginKey,
-        args
+        args: safeArgs
       });
       if (!verified.ok) {
         await appendWorkflowAuditLog(auditLogPath, {
@@ -673,7 +809,7 @@ export async function executeWorkflow({
       stepRes = await runSingleWorkflowStep(step, {
         ir,
         defaultBaseUrl,
-        userArgs: args,
+        userArgs: safeArgs,
         stepOutputs,
         primarySession: session,
         allSessions

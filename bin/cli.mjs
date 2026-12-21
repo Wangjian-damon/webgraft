@@ -7,6 +7,7 @@ import { isMutatingSafety, mergeCapabilities, validateIrContract } from '../src/
 import { captureSessionViaCdp } from '../src/cdp/browser.mjs';
 import { loadSession, mergeSessions, saveSession, redactSession } from '../src/runtime/session-store.mjs';
 import { executeCapability, verifyReadCapabilities } from '../src/runtime/executor.mjs';
+import { executeWorkflow } from '../src/runtime/workflow-runner.mjs';
 import { decideApprovalTicket, listApprovalTickets } from '../src/runtime/approval.mjs';
 import { startApprovalConsoleServer } from '../src/runtime/approval-server.mjs';
 import { matchUserIntent } from '../src/runtime/intent-router.mjs';
@@ -116,6 +117,31 @@ function askYesNo(promptText) {
   });
 }
 
+function stringFlag(val) {
+  return typeof val === 'string' ? val : '';
+}
+
+function parseJsonObjectFlag(raw, flagName = '--args') {
+  if (raw === undefined || raw === false || raw === '') return {};
+  if (typeof raw !== 'string') {
+    throw new Error(`${flagName} requires a JSON object string (e.g. --args '{"k":"v"}')`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`${flagName} contains invalid JSON: ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${flagName} must be a non-null JSON object`);
+  }
+  return parsed;
+}
+
+function resolveAuditLogPath(flags, homeDir) {
+  return path.resolve(flags.app || flags.home ? path.join(homeDir, 'audit.jsonl') : '.webgraft/audit.jsonl');
+}
+
 function resolveIrAndSessionPaths(flags, homeDir) {
   if (flags.app) {
     const appId = slugifyAppId(String(flags.app));
@@ -140,7 +166,10 @@ Usage:
   webgraft apps [--home ~/.webgraft]
   webgraft connect [<url-or-dist-dir>] [--site profile.json] [--name portal] [--home ~/.webgraft] [--fresh] [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file>] [--headed | --attach [9222]] [--page-level] [--wait-ms 12000] [--prefix k=v] [--check-permissions <file>] [--diff <prev.json>] [--verify | --no-verify]
   webgraft harvest <appId-or-url> [--name portal] [--home ~/.webgraft] [--attach [9222] | --headed] [--page-level] [--navigate <url>] [--wait-ms 20000] [--prefix k=v] [--extra-url <url>] [--check-permissions <file>] [--diff <prev.json>] [--verify]
-  webgraft import har <file.har> [--app <appId> | --name <appId>] [--home ~/.webgraft] [--base-url <url>] [--prefix k=v] [--out capabilities.json] [--check-permissions <file>] [--diff <prev.json>] [--verify]
+  webgraft record <appId-or-url> [--name portal] [--home ~/.webgraft] [--attach [9222] | --headed] [--page-level] [--navigate <url>] [--wait-ms 25000] --goal "<business goal>" [--workflow-id <id>] [--allow-cross-origin]
+  webgraft import har <file.har> [--app <appId> | --name <appId>] [--home ~/.webgraft] [--base-url <url>] [--goal "<business goal>"] [--workflow-id <id>] [--prefix k=v] [--out capabilities.json] [--check-permissions <file>] [--diff <prev.json>] [--verify]
+  webgraft workflows [--app <appId> | --ir capabilities.json]
+  webgraft run-workflow <workflowId> [--app <appId> | --ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--os-dialog | --ticket <id>] [--reason "..."]
   webgraft compile [<url-or-dist-dir>] [--site profile.json] [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file>] [--headed | --attach [9222]] [--prefix k=v] [--check-permissions <file>] [--diff <prev.json>] [--verify] [--out capabilities.json] [--json]
   webgraft ask "<natural language goal>" [--app <appId> | --ir capabilities.json] [--execute] [--session .webgraft/session.json] [--json]
   webgraft verify [--app <appId> | --ir capabilities.json] [--session .webgraft/session.json] [--limit 25]
@@ -283,14 +312,17 @@ async function main() {
       diffFromPath: flags.diff ? String(flags.diff) : '',
       allowCrossOrigin: Boolean(flags['allow-cross-origin']),
       verify: Boolean(flags.verify),
-      outPath: flags.out ? String(flags.out) : '',
-      playbookPath: flags.playbook ? String(flags.playbook) : ''
+      workflowGoal: stringFlag(flags.goal),
+      workflowId: stringFlag(flags['workflow-id']),
+      outPath: stringFlag(flags.out),
+      playbookPath: stringFlag(flags.playbook)
     });
     const {
       ir,
       saved,
       session,
       captured,
+      compiledWorkflows,
       harFile,
       delta,
       verifyReport,
@@ -316,8 +348,18 @@ async function main() {
             trafficCount: captured.trafficCount,
             runtimeScriptCount: captured.runtimeScriptCount,
             runtimeScriptEndpoints: (captured.runtimeScriptCandidates || []).length,
-            permissionGatesExtracted: (captured.runtimeScriptPermissionGates || []).length
+            permissionGatesExtracted: (captured.runtimeScriptPermissionGates || []).length,
+            workflowsCompiled: (compiledWorkflows || []).length
           },
+          workflows: compiledWorkflows?.length
+            ? compiledWorkflows.map((w) => ({
+                id: w.id,
+                goal: w.goal,
+                stepsCount: w.steps?.length || 0,
+                inputs: (w.inputs || []).map((i) => (typeof i === 'string' ? i : i?.name)).filter(Boolean),
+                requiresApproval: Boolean(w.approvalCollapse?.requiresApproval)
+              }))
+            : undefined,
           runManifest: ir.runManifest,
           stats: ir.stats,
           permissionAudit: ir.permissionAudit || undefined,
@@ -334,6 +376,120 @@ async function main() {
         2
       )
     );
+    return;
+  }
+
+  if (cmd === 'record') {
+    const targetOrAppId = positional[0];
+    if (!targetOrAppId) {
+      throw new Error('Usage: webgraft record <appId-or-url> [--attach [9222] | --headed] [--wait-ms 25000] --goal "<business goal>"');
+    }
+    const isDirectUrl = /^https?:\/\//i.test(targetOrAppId);
+    const seenLive = new Set();
+    const res = await runHarvestWorkflow({
+      homeDir,
+      appId: isDirectUrl ? (flags.name ? String(flags.name) : '') : targetOrAppId,
+      url: isDirectUrl ? targetOrAppId : '',
+      name: flags.name ? String(flags.name) : '',
+      mode: flags.headed ? 'headed' : 'attach',
+      attachPort: resolveAttachPort(flags.attach, 9222),
+      forcePageLevel: Boolean(flags['page-level']),
+      navigateUrl: flags.navigate ? String(flags.navigate) : '',
+      interactiveWait: Boolean(flags.headed) && !flags['wait-ms'],
+      waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : 25000,
+      allowCrossOrigin: Boolean(flags['allow-cross-origin']),
+      recordWorkflow: true,
+      workflowGoal: stringFlag(flags.goal),
+      workflowId: stringFlag(flags['workflow-id']),
+      verify: Boolean(flags.verify),
+      onTrafficEvent: (ev) => {
+        if (ev.kind === 'api') {
+          const sig = `${ev.method} ${ev.pathname}`;
+          if (!seenLive.has(sig)) {
+            seenLive.add(sig);
+            process.stderr.write(`[webgraft record] ${ev.status} ${ev.method} ${ev.pathname}\n`);
+          }
+        }
+      }
+    });
+    const { ir, saved, session, captured, compiledWorkflows, elapsedMs } = res;
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          schemaVersion: ir.schemaVersion,
+          appId: saved.meta.appId,
+          elapsedMs,
+          trafficCaptured: captured.trafficCount,
+          compiledWorkflows: (compiledWorkflows || []).map((w) => ({
+            id: w.id,
+            goal: w.goal,
+            stepsCount: w.steps?.length || 0,
+            totalDataFlowEdges: w.totalDataFlowEdges || 0,
+            inputs: w.inputs,
+            approvalCollapse: w.approvalCollapse
+          })),
+          totalWorkflowsInApp: (ir.workflows || []).length,
+          session: redactSession(session)
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === 'workflows') {
+    const { irPath } = resolveIrAndSessionPaths(flags, homeDir);
+    const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
+    const wfs = Array.isArray(ir.workflows) ? ir.workflows : [];
+    console.log(
+      JSON.stringify(
+        {
+          total: wfs.length,
+          workflows: wfs.map((w) => ({
+            id: w.id,
+            goal: w.goal || '',
+            stepsCount: w.steps?.length || 0,
+            totalDataFlowEdges: w.totalDataFlowEdges || 0,
+            inputs: w.inputs || [],
+            approvalCollapse: w.approvalCollapse || null
+          }))
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === 'run-workflow') {
+    const workflowId = positional[0];
+    if (!workflowId) throw new Error('run-workflow requires <workflowId>');
+    const { irPath, sessionPath } = resolveIrAndSessionPaths(flags, homeDir);
+    const ir = JSON.parse(await fs.readFile(irPath, 'utf8'));
+    const session = await loadSession(sessionPath);
+    const allApps = await listRegisteredApps({ homeDir }).catch(() => []);
+    const allSessions = allApps.map((a) => a.session).filter(Boolean);
+    if (session && !allSessions.includes(session)) allSessions.unshift(session);
+    const args = parseJsonObjectFlag(flags.args, '--args');
+    const ticketId = stringFlag(flags.ticket);
+    const useOsDialog = Boolean(flags['os-dialog'] || flags['native-approval']);
+    const result = await executeWorkflow({
+      ir,
+      appName: stringFlag(flags.app) || stringFlag(flags.name) || 'portal',
+      workflowId,
+      args,
+      session,
+      allSessions,
+      approvalMode: useOsDialog ? 'os-dialog' : 'ticket',
+      approvalTicketId: ticketId,
+      impactSummary: stringFlag(flags.reason),
+      approvalStoreDir,
+      auditLogPath: resolveAuditLogPath(flags, homeDir)
+    });
+    console.log(JSON.stringify(result, null, 2));
+    process.exitCode = result.ok ? 0 : 1;
     return;
   }
 
@@ -546,6 +702,28 @@ async function main() {
     }
 
     const session = await loadSession(sessionPath);
+    if (rec.kind === 'workflow') {
+      const allApps = await listRegisteredApps({ homeDir }).catch(() => []);
+      const allSessions = allApps.map((a) => a.session).filter(Boolean);
+      if (session && !allSessions.includes(session)) allSessions.unshift(session);
+      const useOsDialog = Boolean(flags['os-dialog'] || flags['native-approval']);
+      const wfExec = await executeWorkflow({
+        ir,
+        appName: stringFlag(flags.app) || stringFlag(flags.name) || 'portal',
+        workflowId: rec.workflowId || rec.capabilityId,
+        args: rec.suggestedArgs,
+        session,
+        allSessions,
+        approvalMode: useOsDialog ? 'os-dialog' : 'ticket',
+        approvalTicketId: stringFlag(flags.ticket),
+        impactSummary: `Natural language request: ${query}`,
+        approvalStoreDir,
+        auditLogPath: resolveAuditLogPath(flags, homeDir)
+      });
+      console.log(JSON.stringify({ match: rec, execution: wfExec }, null, 2));
+      process.exitCode = wfExec.ok ? 0 : 1;
+      return;
+    }
     if (isMutatingSafety(rec.safety)) {
       // Create a ticket first so every sensitive action has a human-visible preview + approval record
       const gate = await executeCapability({

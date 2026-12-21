@@ -11,6 +11,7 @@ import { analyzeLiveUrl, analyzeLocalDirectory, analyzeSiteProfile } from '../ex
 import { findOpenApiInRepo, loadOpenApiSource } from '../extract/openapi-loader.mjs';
 import { mergeCapabilities } from '../ir/schema.mjs';
 import { captureSessionViaCdp } from '../cdp/browser.mjs';
+import { compileWorkflowFromHar } from '../extract/workflow-compiler.mjs';
 import { importHarFile } from '../runtime/har-importer.mjs';
 import { verifyReadCapabilities } from '../runtime/executor.mjs';
 import { loadSession, mergeSessions } from '../runtime/session-store.mjs';
@@ -392,9 +393,6 @@ export async function runConnectWorkflow({
     if (existingApp.ir.permissionGates?.length) {
       analyzed.meta.permissionGates = [...(analyzed.meta.permissionGates || []), ...existingApp.ir.permissionGates];
     }
-    if (existingApp.ir.workflows?.length) {
-      analyzed.meta.workflows = [...(analyzed.meta.workflows || []), ...existingApp.ir.workflows];
-    }
     if (existingApp.ir.target?.resolvedPrefixes) {
       analyzed.meta.resolvedPrefixes = {
         ...existingApp.ir.target.resolvedPrefixes,
@@ -410,6 +408,9 @@ export async function runConnectWorkflow({
     ) {
       analyzed.meta.chunkHashes = { ...existingApp.ir.runManifest.chunkHashes };
     }
+  }
+  if (existingApp?.ir?.workflows?.length) {
+    analyzed.meta.workflows = [...(analyzed.meta.workflows || []), ...existingApp.ir.workflows];
   }
 
   let session = existingApp?.session || (mergeExisting === false ? null : await loadSession(paths.sessionPath));
@@ -539,6 +540,9 @@ export async function runHarvestWorkflow({
   maxChunks = 100,
   outPath = '',
   playbookPath = '',
+  recordWorkflow = false,
+  workflowGoal = '',
+  workflowId = '',
   onTrafficEvent = null,
   cdpCaptureHook = null
 } = {}) {
@@ -564,7 +568,9 @@ export async function runHarvestWorkflow({
     captured = await importHarFile(absHarPath, {
       baseUrl: baseUrl ? String(baseUrl) : url ? String(url) : existingApp?.meta?.baseUrl || undefined,
       apiBaseUrls: existingApp?.ir?.target?.apiBaseUrls || [],
-      allowCrossOrigin: Boolean(allowCrossOrigin)
+      allowCrossOrigin: Boolean(allowCrossOrigin),
+      workflowGoal: workflowGoal ? String(workflowGoal) : '',
+      workflowId: workflowId ? String(workflowId) : ''
     });
     if (!appId) {
       appId = slugifyAppId(
@@ -583,9 +589,17 @@ export async function runHarvestWorkflow({
       captured?.origin ||
       ''
   ).trim();
-  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+  let parsedTargetOrigin = '';
+  if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+    try {
+      parsedTargetOrigin = new URL(targetUrl).origin;
+    } catch {
+      parsedTargetOrigin = '';
+    }
+  }
+  if (!parsedTargetOrigin) {
     throw taggedError(
-      `App "${rawTarget || harPath}" not found or has no HTTP baseUrl. Call connect first or pass url/baseUrl.`,
+      `App "${rawTarget || harPath}" not found or has no valid HTTP baseUrl. Call connect first or pass url/baseUrl.`,
       'APP_NOT_FOUND'
     );
   }
@@ -691,6 +705,7 @@ export async function runHarvestWorkflow({
       interactiveWait: Boolean(interactiveWait),
       waitMs: waitMs ? Number(waitMs) : interactiveWait ? undefined : 10000,
       allowCrossOrigin: Boolean(allowCrossOrigin),
+      recordWorkflow: Boolean(recordWorkflow),
       apiBaseUrls: analyzed.meta.apiBaseUrls,
       tokenKeys: [...staticTokenKeys].filter(Boolean),
       staticAuthHeaders: [...staticAuthHeaders].filter(Boolean),
@@ -703,13 +718,26 @@ export async function runHarvestWorkflow({
 
   mergeCapturedIntoAnalysis(analyzed, captured);
   const mergedSession = mergeSessions(existingApp?.session, captured.session);
+  const newlyCompiledWorkflows = Array.isArray(captured?.workflows) ? [...captured.workflows] : [];
+  if (!useHar && recordWorkflow && captured?.recordedHar) {
+    const wf = compileWorkflowFromHar(captured.recordedHar, {
+      baseUrl: parsedTargetOrigin,
+      apiBaseUrls: analyzed.meta.apiBaseUrls || [],
+      allowCrossOrigin: Boolean(allowCrossOrigin),
+      goal: workflowGoal ? String(workflowGoal) : '',
+      workflowId: workflowId ? String(workflowId) : ''
+    });
+    if (wf && wf.steps.length >= 1) {
+      newlyCompiledWorkflows.push(wf);
+    }
+  }
   const mergedWorkflows = [
     ...(Array.isArray(existingApp?.ir?.workflows) ? existingApp.ir.workflows : []),
-    ...(Array.isArray(captured?.workflows) ? captured.workflows : [])
+    ...newlyCompiledWorkflows
   ];
   const ir = mergeCapabilities(analyzed.allCandidates, {
     ...analyzed.meta,
-    baseUrl: new URL(targetUrl).origin,
+    baseUrl: parsedTargetOrigin,
     session: mergedSession,
     workflows: mergedWorkflows.length > 0 ? mergedWorkflows : undefined
   });
@@ -763,6 +791,7 @@ export async function runHarvestWorkflow({
     ir,
     session: mergedSession,
     captured,
+    compiledWorkflows: newlyCompiledWorkflows,
     useHar,
     harFile: absHarPath || undefined,
     delta,

@@ -1228,12 +1228,19 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         return;
       }
 
-      const isPossibleUntypedApi =
-        (!params.type || params.type === 'Other') &&
+      const isRecordedDocument =
+        Boolean(options.recordWorkflow) &&
+        params.type === 'Document' &&
         !STATIC_NON_SCRIPT_EXT_RE.test(parsedPath) &&
-        !/\.pdf$/i.test(parsedPath) &&
-        !SCRIPT_URL_EXT_RE.test(parsedPath) &&
-        API_LIKE_PATH_RE.test(parsedPath);
+        !SCRIPT_URL_EXT_RE.test(parsedPath);
+
+      const isPossibleUntypedApi =
+        isRecordedDocument ||
+        ((!params.type || params.type === 'Other') &&
+          !STATIC_NON_SCRIPT_EXT_RE.test(parsedPath) &&
+          !/\.pdf$/i.test(parsedPath) &&
+          !SCRIPT_URL_EXT_RE.test(parsedPath) &&
+          API_LIKE_PATH_RE.test(parsedPath));
       if (!isExplicitApiType && !isPossibleUntypedApi) return;
 
       // Deduplicate identical requestId observed across overlapping sessions
@@ -1249,6 +1256,8 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         headers: req.headers || {},
         postData: req.postData || '',
         untypedCandidate: !isExplicitApiType,
+        isRecordedDocument,
+        isRecordedHtmlOnly: false,
         skipBody: false,
         isNonApiResponse: false,
         needsBodyFallback: false,
@@ -1288,11 +1297,17 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
           return;
         }
 
-        // Exclude HTML sub-app shells (e.g. qiankun GET /space-proxy/) and static non-API assets from API traffic
-        if (NON_API_MIME_RE.test(respCt)) {
+        // Exclude HTML sub-app shells (e.g. qiankun GET /space-proxy/) and static non-API assets from API traffic,
+        // except when recording a composite workflow where legacy JSP/HTML pages carry hidden form tokens.
+        const isRecordableHtml = Boolean(options.recordWorkflow) && /^text\/html$/i.test(respCt);
+        if (NON_API_MIME_RE.test(respCt) && !isRecordableHtml) {
           rec.skipBody = true;
           rec.isNonApiResponse = true;
           return;
+        }
+        if (isRecordableHtml) {
+          // Keep HTML responses (whether Document or Fetch/XHR shells) strictly out of atomic runtimeCandidates
+          rec.isRecordedHtmlOnly = true;
         }
 
         if (onTrafficEvent) {
@@ -1326,7 +1341,8 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         if (rec.skipBody || rec.isNonApiResponse || options.captureBodies === false) return;
         const estBytes = Math.max(rec.contentLength || 0, encodedLen);
         if (estBytes > MAX_CDP_BODY_BYTES) return;
-        if (rec.mimeType && !TEXT_API_MIME_RE.test(rec.mimeType)) return;
+        const isRecordableHtml = Boolean(options.recordWorkflow) && Boolean(rec.mimeType && /^text\/html$/i.test(rec.mimeType));
+        if (rec.mimeType && !TEXT_API_MIME_RE.test(rec.mimeType) && !isRecordableHtml) return;
         try {
           const u = new URL(rec.url);
           if (!isAllowedApiOrigin(u.origin, origin, { allowedApiOrigins, allowCrossOrigin: Boolean(options.allowCrossOrigin) })) {
@@ -1496,11 +1512,29 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     }
 
     const traffic = [...requests.values()].filter((item) => {
-      if (item.isNonApiResponse) return false;
+      if (item.isNonApiResponse || item.isRecordedHtmlOnly) return false;
       if (!item.untypedCandidate) return true;
       const respCt = getHeaderCaseInsensitive(item.responseHeaders, 'content-type') || item.mimeType || '';
       return /json/i.test(String(respCt));
     });
+    const recordedTraffic = options.recordWorkflow
+      ? [...requests.values()].filter((item) => {
+          if (item.isNonApiResponse) return false;
+          if (!item.status || item.status < 200 || item.status >= 300) return false;
+          try {
+            const u = new URL(item.url);
+            if (!isAllowedApiOrigin(u.origin, origin, { allowedApiOrigins, allowCrossOrigin: Boolean(options.allowCrossOrigin) })) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+          if (item.isRecordedHtmlOnly) return true;
+          if (!item.untypedCandidate) return true;
+          const respCt = getHeaderCaseInsensitive(item.responseHeaders, 'content-type') || item.mimeType || '';
+          return /json|text\/html/i.test(String(respCt));
+        })
+      : [];
 
     const observedApiOrigins = new Set([origin, ...allowedApiOrigins]);
     for (const item of traffic) {
@@ -1535,8 +1569,8 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     const runtimeScriptPrefixHints = [];
     const runtimeScriptBaseUrls = new Set();
 
-    // Bounded idempotent GET body fallback if CDP Network.getResponseBody timed out on critical endpoints (e.g. /api/v1/home, page-schema)
-    const fallbackBodyItems = traffic
+    // Bounded idempotent GET body fallback if CDP Network.getResponseBody timed out on critical endpoints (e.g. /api/v1/home, page-schema, recorded form.jsp)
+    const fallbackBodyItems = (options.recordWorkflow ? recordedTraffic : traffic)
       .filter((item) => item.needsBodyFallback && !item.responseBody && item.method === 'GET')
       .slice(0, 5);
     for (const item of fallbackBodyItems) {
@@ -1864,6 +1898,37 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       updatedAt: new Date().toISOString()
     };
 
+    const recordedHar = options.recordWorkflow
+      ? {
+          log: {
+            version: '1.2',
+            entries: recordedTraffic.map((item) => {
+              const reqCt = getHeaderCaseInsensitive(item.headers, 'content-type') || '';
+              const respCt = getHeaderCaseInsensitive(item.responseHeaders, 'content-type') || item.mimeType || '';
+              // Never retain raw cookies/authorization/CSRF tokens from sibling tabs in recordedHar; compiler only needs content-type
+              const reqHeadersArr = reqCt ? [{ name: 'content-type', value: reqCt }] : [];
+              const respHeadersArr = respCt ? [{ name: 'content-type', value: respCt }] : [];
+              return {
+                request: {
+                  method: String(item.method || 'GET').toUpperCase(),
+                  url: String(item.url || ''),
+                  headers: reqHeadersArr,
+                  ...(item.postData ? { postData: { mimeType: reqCt, text: String(item.postData) } } : {})
+                },
+                response: {
+                  status: Number(item.status || 0),
+                  headers: respHeadersArr,
+                  content: {
+                    mimeType: respCt,
+                    text: String(item.responseBody || '')
+                  }
+                }
+              };
+            })
+          }
+        }
+      : undefined;
+
     return {
       session,
       runtimeCandidates,
@@ -1875,6 +1940,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       runtimeScriptCount,
       runtimeScriptStats: scriptStats,
       trafficCount: traffic.length,
+      recordedHar,
       browserLevel: Boolean(browser.browserLevel),
       reconnected: didFallbackReconnect || undefined
     };

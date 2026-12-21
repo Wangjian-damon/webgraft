@@ -179,7 +179,13 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
         appName: app.meta.name,
         ...cand,
         score: cand.score + (appMentioned ? 22 : 0),
-        recommendedTool: blockedForExec ? null : cand.requiresHumanApproval ? 'run_write' : 'run_read'
+        recommendedTool: blockedForExec
+          ? null
+          : cand.kind === 'workflow'
+            ? 'run_workflow'
+            : cand.requiresHumanApproval
+              ? 'run_write'
+              : 'run_read'
       });
     }
   }
@@ -214,12 +220,18 @@ export async function matchIntentAcrossApps({ homeDir, query, appId = '', limit 
           ? `未验证，不可直接执行：「${best.businessTitle}」仅来自未登录冷扫描（evidenceTier=discovered），尚未确认当前账号权限边界。请先调用 connect_app(login="headed" | "attach") 或 harvest_app(mode="har") 完成登录验权，切勿直接调用 run_read / run_write。`
           : best.access === 'AUTH_REQUIRED' || best.feasibility?.verdict === 'BLOCKED_AUTH'
             ? `需要先登录：请先调用 connect_app(login="auto") 建立或刷新 ${best.appName} 登录态，再推进「${best.businessTitle}」。`
-            : best.resolutionPlan
-              ? `任务可完成：按 feasibility.logicalSteps 先自动调用 ${best.resolutionPlan.lookupCapabilityId} 查出目标记录，再推进「${best.businessTitle}」。`
-              : best.requiresHumanApproval
-                ? `任务可完成：用一句话说明逻辑上将如何办理「${best.businessTitle}」，并调用 run_write（传入人话 impactSummary）经用户确认后执行并核验结果。`
-                : best.missingRequired.length > 0
-                  ? `任务可完成，仅需向用户澄清缺失信息：${best.missingRequired.join('、')}。`
-                  : `任务可直接完成：立即调用 run_read（appId="${best.appId}", capabilityId="${best.capabilityId}"）并只交付业务结论。`
+            : best.kind === 'workflow'
+              ? best.missingRequired.length > 0
+                ? `已匹配组合业务流「${best.businessTitle}」（${best.stepsCount} 步），先向用户确认缺失入参（${best.missingRequired.join('、')}），再直接调用 run_workflow(appId="${best.appId}", workflowId="${best.workflowId}")。`
+                : best.requiresHumanApproval
+                  ? `已匹配组合业务流「${best.businessTitle}」（${best.stepsCount} 步，前置读取与令牌自动解析，合并 1 次人工确认）：用一句话说明方案并调用 run_workflow(appId="${best.appId}", workflowId="${best.workflowId}", impactSummary=...)。`
+                  : `已匹配只读组合业务流「${best.businessTitle}」（${best.stepsCount} 步）：立即调用 run_workflow(appId="${best.appId}", workflowId="${best.workflowId}") 一次性自动汇总并交付结论。`
+              : best.resolutionPlan
+                ? `任务可完成：按 feasibility.logicalSteps 先自动调用 ${best.resolutionPlan.lookupCapabilityId} 查出目标记录，再推进「${best.businessTitle}」。`
+                : best.requiresHumanApproval
+                  ? `任务可完成：用一句话说明逻辑上将如何办理「${best.businessTitle}」，并调用 run_write（传入人话 impactSummary）经用户确认后执行并核验结果。`
+                  : best.missingRequired.length > 0
+                    ? `任务可完成，仅需向用户澄清缺失信息：${best.missingRequired.join('、')}。`
+                    : `任务可直接完成：立即调用 run_read（appId="${best.appId}", capabilityId="${best.capabilityId}"）并只交付业务结论。`
   };
 }

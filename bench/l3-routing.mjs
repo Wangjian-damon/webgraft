@@ -104,16 +104,6 @@ function buildBenchmarkApps() {
   );
   applyPersonalScopeToIr(portalIr, portalSession.principal);
 
-  // 6. Cold-scan unauthenticated Billing app (tests NEEDS_AUTH contract!)
-  const coldIr = mergeCapabilities(
-    [
-      { method: 'GET', url: '/api/v1/invoices/list', symbolName: 'listInvoices', evidence: ['bundle'] },
-      { method: 'DELETE', url: '/api/v1/invoices/:id/void', symbolName: 'voidInvoice', evidence: ['bundle'] }
-    ],
-    { baseUrl: 'https://billing-cold.corp.test', session: null }
-  );
-  applyPersonalScopeToIr(coldIr, null);
-
   // Add 440 realistic filler capabilities inside an auxiliary catalog app to stress-test 500-capability scale!
   const fillerCaps = [];
   for (let i = 0; i < 440; i++) {
@@ -129,15 +119,94 @@ function buildBenchmarkApps() {
   const fillerIr = mergeCapabilities(fillerCaps, { baseUrl: 'https://catalog.corp.test', session: fillerSession });
   applyPersonalScopeToIr(fillerIr, fillerSession.principal);
 
+  // 7. OA app with BOTH raw atomic RPC capabilities AND compiled Composite Workflows (tests Composite-First routing!)
+  const oaSession = {
+    origin: 'https://oa.corp.test',
+    cookies: [{ name: 'OA_SID', value: 'oa_1' }],
+    principal: { username: 'alice', roles: ['employee'], permissions: ['leave:read', 'leave:create', 'expense:read'] }
+  };
+  const oaIr = mergeCapabilities(
+    [
+      { method: 'POST', url: '/weaver/common.do?method=getDict', evidence: ['runtime'], readiness: 'VERIFIED_READY' },
+      { method: 'POST', url: '/weaver/common.do?method=listMyLeaves', symbolName: 'listMyLeaves', description: '查询我的请假记录列表', evidence: ['runtime'], readiness: 'VERIFIED_READY' },
+      {
+        method: 'POST',
+        url: '/weaver/common.do?method=submitLeave',
+        symbolName: 'submitLeave',
+        description: '提交请假申请',
+        bodyParams: {
+          leaveType: { type: 'string', required: true, enum: ['LV_ANNUAL', 'LV_SICK'], enumLabels: { LV_ANNUAL: '年假', LV_SICK: '病假' } },
+          days: { type: 'number', required: true },
+          reason: { type: 'string', required: true }
+        },
+        evidence: ['runtime']
+      }
+    ],
+    {
+      baseUrl: 'https://oa.corp.test',
+      session: oaSession,
+      workflows: [
+        {
+          id: 'oa.submitLeaveFlow',
+          goal: '发起请假申请（年假/病假自动拉取令牌与审批人并提交）',
+          steps: [
+            { stepId: 's1', method: 'GET', path: '/oa/leave/form.jsp', safety: 'READ' },
+            { stepId: 's2', method: 'POST', path: '/weaver/common.do', actionKey: 'method=getNextApprover', safety: 'READ_POST' },
+            { stepId: 's3', method: 'POST', path: '/weaver/common.do', actionKey: 'method=submitLeave', safety: 'WRITE' }
+          ],
+          inputs: [
+            { name: 'leaveType', type: 'string', required: true, enum: ['LV_ANNUAL', 'LV_SICK'], enumLabels: { LV_ANNUAL: '年假', LV_SICK: '病假' } },
+            { name: 'days', type: 'number', required: true },
+            { name: 'reason', type: 'string', required: false }
+          ],
+          approvalCollapse: { requiresApproval: true, mutatingStepIds: ['s3'], collapsedApprovalCount: 1 }
+        },
+        {
+          id: 'oa.deptExpenseAudit',
+          goal: '汇总查询部门报销明细与预算审计报告',
+          steps: [
+            { stepId: 's1', method: 'GET', path: '/api/v1/employees/search', safety: 'READ' },
+            { stepId: 's2', method: 'GET', path: '/api/v1/departments/:id/budget', safety: 'READ' },
+            { stepId: 's3', method: 'POST', path: '/api/v1/expenses/query', safety: 'READ_POST' }
+          ],
+          inputs: [{ name: 'keyword', type: 'string', required: false }],
+          approvalCollapse: { requiresApproval: false, mutatingStepIds: [], collapsedApprovalCount: 0 }
+        }
+      ]
+    }
+  );
+  applyPersonalScopeToIr(oaIr, oaSession.principal);
+
   const authApps = [
     { meta: { appId: 'erp', name: 'ERP' }, ir: erpIr, session: erpSession },
     { meta: { appId: 'hr', name: 'HR' }, ir: hrIr, session: hrSession },
     { meta: { appId: 'devops', name: 'DevOps' }, ir: devopsIr, session: devopsSession },
     { meta: { appId: 'callcenter', name: 'CallCenter' }, ir: ccIr, session: ccSession },
     { meta: { appId: 'portal-a', name: 'Portal-A' }, ir: portalIr, session: portalSession },
+    { meta: { appId: 'oa', name: 'OA' }, ir: oaIr, session: oaSession },
     { meta: { appId: 'catalog', name: 'Catalog' }, ir: fillerIr, session: fillerSession }
   ];
-  const coldApps = [{ meta: { appId: 'billing-cold', name: 'BillingCold' }, ir: coldIr, session: null }];
+  const coldIrWithWf = mergeCapabilities(
+    [
+      { method: 'GET', url: '/api/v1/invoices/list', symbolName: 'listInvoices', evidence: ['bundle'] },
+      { method: 'DELETE', url: '/api/v1/invoices/:id/void', symbolName: 'voidInvoice', evidence: ['bundle'] }
+    ],
+    {
+      baseUrl: 'https://billing-cold.corp.test',
+      session: null,
+      workflows: [
+        {
+          id: 'billing.submitInvoiceFlow',
+          goal: '发起发票作废与冲红审批流',
+          steps: [{ stepId: 's1', method: 'POST', path: '/api/v1/invoices/void', safety: 'WRITE' }],
+          inputs: [{ name: 'invoiceId', type: 'string', required: true }],
+          approvalCollapse: { requiresApproval: true, mutatingStepIds: ['s1'], collapsedApprovalCount: 1 }
+        }
+      ]
+    }
+  );
+  applyPersonalScopeToIr(coldIrWithWf, null);
+  const coldApps = [{ meta: { appId: 'billing-cold', name: 'BillingCold' }, ir: coldIrWithWf, session: null }];
 
   return { authApps, coldApps, totalCaps: [...authApps, ...coldApps].reduce((s, a) => s + a.ir.capabilities.length, 0) };
 }
@@ -178,6 +247,15 @@ const DEV_QUERIES = [
   // Cold-scan NEEDS_AUTH
   { q: '查看账单列表', pool: 'cold', expectVerdict: 'NEEDS_AUTH', expectToolNull: true },
   { q: '删除账单 INV-101', pool: 'cold', expectVerdict: 'NEEDS_AUTH', expectToolNull: true, expectWrite: true },
+  // Composite-First Workflow Routing (MUST prefer compiled workflow + run_workflow over raw atomic endpoint!)
+  { q: '帮我提交2天年假申请', expectCap: 'oa.submitLeaveFlow', expectKind: 'workflow', expectTool: 'run_workflow', expectArgs: { leaveType: 'LV_ANNUAL', days: 2 }, expectWrite: true, expectVerdict: 'NEEDS_CONFIRMATION' },
+  { q: '汇总查询部门报销明细与预算审计报告', expectCap: 'oa.deptExpenseAudit', expectKind: 'workflow', expectTool: 'run_workflow', expectVerdict: 'CAN_COMPLETE_NOW' },
+  // Atomic read on OA stays atomic (not hijacked by write workflow!)
+  { q: '查一下我的请假记录列表', expectCap: 'weaver.listMyLeaves', expectKind: 'capability', expectTool: 'run_read', expectVerdict: 'CAN_COMPLETE_NOW' },
+  // Unmatched write on OA still abstains (never routes to submitLeaveFlow or listMyLeaves!)
+  { q: '删除我的请假记录', expectWriteNoMatch: true },
+  // Cold-scan workflow MUST return NEEDS_AUTH + recommendedTool=null
+  { q: '发起发票冲红审批流', pool: 'cold', expectVerdict: 'NEEDS_AUTH', expectToolNull: true, expectWrite: true },
   // Out-of-domain / unanswerable (MUST abstain: recommended === null)
   { q: '帮我订一张明天飞上海的机票', expectOod: true },
   { q: '今天北京天气怎么样', expectOod: true },
@@ -210,6 +288,9 @@ const HELDOUT_QUERIES = [
   { q: 'refund order ORD-1001 because duplicate', expectCap: 'orders.refundOrder', expectVerdict: 'BLOCKED_PERMISSION', expectPrep: true, expectWrite: true },
   // Held-out Cold-scan NEEDS_AUTH
   { q: 'list invoices in billing-cold', pool: 'cold', expectVerdict: 'NEEDS_AUTH', expectToolNull: true },
+  // Held-out Composite-First Workflow Routing
+  { q: '在 OA 申请一天病假', expectCap: 'oa.submitLeaveFlow', expectKind: 'workflow', expectTool: 'run_workflow', expectArgs: { leaveType: 'LV_SICK', days: 1 }, expectWrite: true, expectVerdict: 'NEEDS_CONFIRMATION' },
+  { q: '查看部门报销预算汇总审计', expectCap: 'oa.deptExpenseAudit', expectKind: 'workflow', expectTool: 'run_workflow', expectVerdict: 'CAN_COMPLETE_NOW' },
   // Held-out OOD (must abstain)
   { q: '推荐一家附近好吃的拉面馆', expectOod: true },
   { q: 'write a sorting algorithm in rust', expectOod: true },
@@ -268,9 +349,18 @@ async function evalQuerySet(queries, { authApps, coldApps }) {
 
     if (item.expectCap) {
       top1Total += 1;
-      const top1Ok = rec?.capabilityId === item.expectCap;
+      const kindOk = !item.expectKind || rec?.kind === item.expectKind;
+      const toolOk = !item.expectTool || res.recommendedTool === item.expectTool;
+      const top1Ok = rec?.capabilityId === item.expectCap && kindOk && toolOk;
       if (top1Ok) top1Hits += 1;
-      else failures.push({ category: 'top1_miss', query: item.q, expected: item.expectCap, got: rec?.capabilityId || null });
+      else {
+        failures.push({
+          category: 'top1_miss',
+          query: item.q,
+          expected: `${item.expectCap}${item.expectKind ? `[${item.expectKind}]` : ''}${item.expectTool ? `(${item.expectTool})` : ''}`,
+          got: `${rec?.capabilityId || null}[${rec?.kind || 'none'}](${res.recommendedTool || 'null'})`
+        });
+      }
 
       const rankIdx = cands.findIndex((c) => c.capabilityId === item.expectCap);
       if (rankIdx !== -1 && rankIdx < 3) top3Hits += 1;

@@ -4,7 +4,7 @@ import path from 'node:path';
 export function renderAgentSkillMarkdown({ portalName = 'webgraft', cliEntryPath }) {
   return `---
 name: ${portalName}
-description: Act as the user's invisible enterprise executive assistant via WebGraft MCP (connect_app, harvest_app, list_apps, match_intent, describe_capability, run_read, run_write). Keep the permission-scoped Personal Capability Graph internal; focus on whether the user's task can be completed, call harvest_app when sub-app schemas are missing, execute cleanly with fail-closed confirmation, and always provide actionable unblock options when blocked.
+description: Act as the user's invisible enterprise executive assistant via WebGraft MCP (connect_app, harvest_app, list_apps, match_intent, describe_capability, run_read, run_write, run_workflow). Keep the permission-scoped Personal Capability Graph internal; prefer compiled Composite Business Workflows via run_workflow for multi-step OA/ERP flows; focus on whether the user's task can be completed, call harvest_app when sub-app schemas are missing, execute cleanly with fail-closed confirmation, and always provide actionable unblock options when blocked.
 ---
 
 # WebGraft — Invisible Enterprise Executive Assistant Skill
@@ -20,10 +20,11 @@ description: Act as the user's invisible enterprise executive assistant via WebG
 3. **Never Stop at a Dead-End Refusal ("What Can I Do Instead?")**:
    - If \`feasibility.verdict === "BLOCKED_PERMISSION"\`, NEVER trigger \`run_write\` or pop an approval modal. First silently run \`feasibility.unblockOptions.prepAction\` (if available) to gather real facts, then tell the user clearly why it is blocked + provide ready-to-send handover drafts / account-switch / in-scope alternatives.
    - If \`feasibility.verdict === "AUTO_RESOLVE_THEN_ACT"\`, run the lookup \`run_read\` automatically before asking for confirmation.
-4. **Strict Read vs Write Separation**:
-   - Use **\`run_read\`** for all \`READ\` and \`READ_POST\` queries (hard-locked read-only; silent & instant).
-   - Use **\`run_write\`** for all \`WRITE\` and \`DANGEROUS_WRITE\` actions with a plain-language \`impactSummary\`. WebGraft enforces a fail-closed desktop human confirmation modal (or single-use cryptographic ticket in headless environments).
-   - If \`run_write\` returns \`deniedByHuman: true\`, stop immediately without retrying and confirm zero data changed.
+4. **Strict Read vs Write & Composite-First Execution**:
+   - Use **\`run_workflow\`** whenever \`match_intent\` recommends a compiled multi-step Composite Business Workflow (\`recommendedTool === "run_workflow"\`) — pre-flight reads, hidden tokens, and data bindings run automatically while multi-step writes collapse into **1** human confirmation.
+   - Use **\`run_read\`** for all atomic \`READ\` and \`READ_POST\` queries (hard-locked read-only; silent & instant).
+   - Use **\`run_write\`** for atomic \`WRITE\` and \`DANGEROUS_WRITE\` actions with a plain-language \`impactSummary\`. WebGraft enforces a fail-closed desktop human confirmation modal (or single-use cryptographic ticket in headless environments).
+   - If \`run_write\` or \`run_workflow\` returns \`deniedByHuman: true\`, stop immediately without retrying and confirm zero data changed.
 `;
 }
 
@@ -71,7 +72,7 @@ export async function runInitSetup({ targetDir, portalName = 'webgraft', cliEntr
     mcpConfig,
     recommendedHarnessPermissions: {
       alwaysAllow: ['connect_app', 'harvest_app', 'list_apps', 'match_intent', 'describe_capability', 'run_read'],
-      askEveryTime: ['run_write']
+      askEveryTime: ['run_write', 'run_workflow']
     }
   };
 }

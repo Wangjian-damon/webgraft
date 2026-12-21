@@ -226,8 +226,15 @@ export function validateIrContract(ir, options = {}) {
               continue;
             }
             if (!VALID_METHODS.has(st.method)) fail(`${sPrefix}: invalid method ${JSON.stringify(st.method)}`);
-            if (typeof st.path !== 'string' || !st.path.startsWith('/') || st.path.startsWith('//')) {
-              fail(`${sPrefix}: path must start with single "/"`);
+            if (
+              typeof st.path !== 'string' ||
+              !st.path.startsWith('/') ||
+              st.path.startsWith('//') ||
+              st.path.includes('\\') ||
+              /[\x00-\x1f\x7f\s]/.test(st.path) ||
+              /(?:^|\/)\.\.(?:\/|$)/.test(st.path)
+            ) {
+              fail(`${sPrefix}: path must start with single "/" without control chars, backslashes, or ".." segments`);
             }
             if (!VALID_SAFETY.has(st.safety)) fail(`${sPrefix}: invalid safety ${JSON.stringify(st.safety)}`);
             if (st.safety === 'WRITE' || st.safety === 'DANGEROUS_WRITE') hasMutating = true;

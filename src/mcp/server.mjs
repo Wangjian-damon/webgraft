@@ -330,6 +330,7 @@ export function createMcpHandler({
       ir: mergedIr,
       session: mergedSession,
       captured,
+      compiledWorkflows,
       delta,
       verifyReport,
       verifySkipped,
@@ -355,8 +356,18 @@ export function createMcpHandler({
         runtimeScriptCount: captured.runtimeScriptCount,
         runtimeScriptEndpoints: (captured.runtimeScriptCandidates || []).length,
         runtimeScriptStats: captured.runtimeScriptStats || undefined,
-        permissionGatesExtracted: (captured.runtimeScriptPermissionGates || []).length
+        permissionGatesExtracted: (captured.runtimeScriptPermissionGates || []).length,
+        workflowsCompiled: (compiledWorkflows || []).length
       },
+      workflows: compiledWorkflows?.length
+        ? compiledWorkflows.map((w) => ({
+            id: w.id,
+            goal: w.goal || w.id,
+            stepsCount: w.steps?.length || 0,
+            inputs: (w.inputs || []).map((i) => (typeof i === 'string' ? i : i?.name)).filter(Boolean),
+            requiresApproval: Boolean(w.approvalCollapse?.requiresApproval)
+          }))
+        : undefined,
       stats: mergedIr.stats,
       permissionAudit: mergedIr.permissionAudit || undefined,
       readiness: verifyReport?.readinessSummary || undefined,
@@ -440,7 +451,7 @@ export function createMcpHandler({
           prompts: [
             {
               name: 'operate_portal',
-              description: 'Translate a plain-language user goal into verified WebGraft run_read / run_write actions with zero extra UI.',
+              description: 'Translate a plain-language user goal into verified WebGraft run_workflow / run_read / run_write actions with zero extra UI.',
               arguments: [{ name: 'goal', description: 'User request in plain language', required: true }]
             }
           ]
@@ -466,7 +477,7 @@ export function createMcpHandler({
                   text:
                     `User goal: "${goal}"\n` +
                     `Intent match across connected apps:\n${JSON.stringify(match, null, 2)}\n\n` +
-                    `Rules: Never write or deliver .mjs/.js scripts for portal tasks. Use run_read for READ/READ_POST queries. Use run_write with a clear impactSummary for WRITE/DANGEROUS_WRITE actions (WebGraft enforces fail-closed human approval). Always report outcomeReceipt (what was done, before->after verified effect, and whereToSee URL) directly to the user.`
+                    `Rules: Never write or deliver .mjs/.js scripts for portal tasks. Prefer run_workflow when match_intent recommends a composite workflow (recommendedTool="run_workflow"). Use run_read for READ/READ_POST queries. Use run_write with a clear impactSummary for atomic WRITE/DANGEROUS_WRITE actions (WebGraft enforces fail-closed human approval). Always report outcomeReceipt (what was done, before->after verified effect, and whereToSee URL) directly to the user.`
                 }
               }
             ]
@@ -513,7 +524,7 @@ export function createMcpHandler({
                     id: w.id,
                     goal: w.goal || w.id,
                     requiresApproval: Boolean(w.approvalCollapse?.requiresApproval),
-                    inputs: (w.inputs || []).map((i) => i.name)
+                    inputs: (w.inputs || []).map((i) => (typeof i === 'string' ? i : i?.name)).filter(Boolean)
                   }))
                 : undefined,
             hasSession: Boolean(a.session?.cookies?.length || a.session?.bearerToken),

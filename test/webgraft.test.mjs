@@ -417,9 +417,10 @@ test('Static noise filtering (.md / /_head / /_next) and init SKILL.md + MCP con
     assert.equal(res.ok, true);
     assert.equal(res.gitignoreUpdated, true);
     const skillText = await fs.readFile(res.skillPath, 'utf8');
-    assert.match(skillText, /Strict Read vs Write Separation/);
+    assert.match(skillText, /Strict Read vs Write/);
+    assert.match(skillText, /run_workflow/);
     assert.match(res.claudeCodeCmd, /claude mcp add webgraft/);
-    assert.deepEqual(res.recommendedHarnessPermissions.askEveryTime, ['run_write']);
+    assert.deepEqual(res.recommendedHarnessPermissions.askEveryTime, ['run_write', 'run_workflow']);
     const gi = await fs.readFile(path.join(tmpDir, '.gitignore'), 'utf8');
     assert.match(gi, /\.webgraft\//);
   } finally {

@@ -556,7 +556,8 @@ export function importHarObject(harJson, options = {}) {
       goal: options.workflowGoal || '',
       workflowId: options.workflowId || ''
     });
-    if (wf && wf.steps.length >= 2 && wf.totalDataFlowEdges >= 1) {
+    const explicitWorkflowRequested = Boolean(options.workflowGoal || options.workflowId);
+    if (wf && ((explicitWorkflowRequested && wf.steps.length >= 1) || (wf.steps.length >= 2 && wf.totalDataFlowEdges >= 1))) {
       compiledWorkflows.push(wf);
     }
   }

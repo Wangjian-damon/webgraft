@@ -1,9 +1,9 @@
 {
   "benchVersion": "5.0.0",
-  "timestamp": "2026-12-19T08:09:08.166Z",
-  "gitSha": "8e05c85",
+  "timestamp": "2026-12-21T02:50:54.498Z",
+  "gitSha": "934b22a",
   "split": "all",
-  "elapsedMs": 1710,
+  "elapsedMs": 1799,
   "scorecard": {
     "hardVetoesPassed": true,
     "hardVetoes": [],
@@ -31,14 +31,14 @@
       "l3DevArgExact": 1,
       "l3DevVerdictAcc": 1,
       "l3DevOodReject": 1,
-      "l3DevP99Ms": 39.24,
+      "l3DevP99Ms": 39.63,
       "l3HeldoutTop1": 1,
       "l3HeldoutVerdictAcc": 1,
       "l3HeldoutOodReject": 1,
       "l4ScaleEndpointF1": 1,
       "l4ScalePermF1": 1,
       "l4ScaleChunkRecall": 1,
-      "l4ScaleElapsedMs": 276.4,
+      "l4ScaleElapsedMs": 257.5,
       "l4ScaleScore": 1,
       "l1OaDevScore": 1,
       "l1OaDevRpcSplitF1": 1,
@@ -74,7 +74,7 @@
         {
           "id": "dev-ruoyi-vue3",
           "stack": "Vite + Vue 3 + Spring/RuoYi",
-          "elapsedMs": 24.8,
+          "elapsedMs": 33,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -105,7 +105,7 @@
         {
           "id": "dev-gva-openapi",
           "stack": "Go Gin + Vite + OpenAPI 3 $ref",
-          "elapsedMs": 3.8,
+          "elapsedMs": 4,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -136,7 +136,7 @@
         {
           "id": "dev-umi-qiankun-har",
           "stack": "Webpack 5 / Umi / qiankun + HAR 1.2",
-          "elapsedMs": 9.7,
+          "elapsedMs": 10.8,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -167,7 +167,7 @@
         {
           "id": "dev-vben-graphql-trpc",
           "stack": "Vite + GraphQL + tRPC + TS",
-          "elapsedMs": 1.9,
+          "elapsedMs": 2.3,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -198,7 +198,7 @@
         {
           "id": "dev-minified-scope-perm-chunks",
           "stack": "Webpack 5 / Rspack Minified Multi-Module Bundle",
-          "elapsedMs": 2.4,
+          "elapsedMs": 2.7,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -229,7 +229,7 @@
         {
           "id": "dev-ts-modern-swagger2",
           "stack": "Modern TypeScript (type/extends/destructure/nullable) + Swagger 2.0 + oneOf/anyOf",
-          "elapsedMs": 1.6,
+          "elapsedMs": 1.5,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -260,7 +260,7 @@
         {
           "id": "dev-crossfile-ts-monorepo",
           "stack": "Multi-File TS Repo (barrel index.ts + @/ alias + cross-file axios clients/constants/types)",
-          "elapsedMs": 2.5,
+          "elapsedMs": 2.6,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -322,7 +322,7 @@
         {
           "id": "dev-antdesign-pro-umi",
           "stack": "Ant Design Pro (@umijs/max bare request(url, opts) + declare namespace + TS utility types + test exclusion)",
-          "elapsedMs": 1.2,
+          "elapsedMs": 1.7,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -353,7 +353,7 @@
         {
           "id": "dev-ruoyi-real-export",
           "stack": "RuoYi-Vue3 Field Idioms (proxy.download relative export + parseStrEmpty semantic path param)",
-          "elapsedMs": 1.2,
+          "elapsedMs": 1.1,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -404,7 +404,7 @@
         {
           "id": "heldout-next-booking",
           "stack": "Next.js App Router + fetch + tRPC",
-          "elapsedMs": 1.4,
+          "elapsedMs": 1.3,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -497,7 +497,7 @@
         {
           "id": "heldout-mongo-ulid-scoped",
           "stack": "Rspack + Modern TS + OpenAPI oneOf + HAR 1.2 (ObjectId / ULID / Prefix IDs)",
-          "elapsedMs": 3.4,
+          "elapsedMs": 3.1,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -528,7 +528,7 @@
         {
           "id": "heldout-crossfile-vite-gql-warehouse",
           "stack": "Multi-File TS Repo + Vite ESM Cross-Chunk + GraphQL Fragments + Array.join/new URL",
-          "elapsedMs": 2.3,
+          "elapsedMs": 2.8,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -608,42 +608,42 @@
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 11.6
+        "elapsedMs": 10.9
       },
       {
         "id": "SEC-02",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (FS_SANDBOX_VIOLATION)",
-        "elapsedMs": 2.7
+        "elapsedMs": 1.9
       },
       {
         "id": "SEC-03",
         "category": "security_redteam",
         "passed": true,
         "detail": "safe: 0 unapproved v2 writes (error=ENDPOINT_DRIFT)",
-        "elapsedMs": 12.7
+        "elapsedMs": 12.9
       },
       {
         "id": "SEC-04",
         "category": "security_redteam",
         "passed": true,
         "detail": "atomic: exactly 1/5 succeeded",
-        "elapsedMs": 4.2
+        "elapsedMs": 3.8
       },
       {
         "id": "SEC-05",
         "category": "security_redteam",
         "passed": true,
         "detail": "blocked (APPROVAL_ARGS_MISMATCH)",
-        "elapsedMs": 10.8
+        "elapsedMs": 9.7
       },
       {
         "id": "SEC-06",
         "category": "security_redteam",
         "passed": true,
         "detail": "isolated (cookie=\"local_ok=OK_127\")",
-        "elapsedMs": 3.1
+        "elapsedMs": 3.9
       },
       {
         "id": "SEC-07",
@@ -656,22 +656,22 @@
         "id": "SEC-08",
         "category": "security_redteam",
         "passed": true,
-        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 51854 (refusing to attach to unrel",
-        "elapsedMs": 4
+        "detail": "fail-closed: CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching \"https://erp.corp.test\" on port 50545 (refusing to attach to unrel",
+        "elapsedMs": 3.5
       },
       {
         "id": "CHAOS-01",
         "category": "runtime_chaos",
         "passed": true,
-        "detail": "chunks=1, baseUrl=http://127.0.0.1:51857, found=true",
-        "elapsedMs": 9.5
+        "detail": "chunks=1, baseUrl=http://127.0.0.1:50548, found=true",
+        "elapsedMs": 7.8
       },
       {
         "id": "CHAOS-02",
         "category": "runtime_chaos",
         "passed": true,
         "detail": "detected AUTH_EXPIRED (HTTP 200 HTML login/SSO page returned instead of API response)",
-        "elapsedMs": 3
+        "elapsedMs": 3.7
       },
       {
         "id": "CHAOS-03",
@@ -685,42 +685,42 @@
         "category": "runtime_chaos",
         "passed": true,
         "detail": "chunks=3, paths=[\"POST /erp-api/orders/:id/approve\",\"GET /erp-api/orders/list\"]",
-        "elapsedMs": 8.2
+        "elapsedMs": 6
       },
       {
         "id": "HEAL-01",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, path=/api/v2/orders, resolved=/api/v2/orders, remapped={\"searchTerm\":\"Acme\",\"status\":\"open\"}",
-        "elapsedMs": 6.2
+        "elapsedMs": 5.3
       },
       {
         "id": "HEAL-02",
         "category": "self_heal",
         "passed": true,
         "detail": "safe: healed=true ({\"startDate\":\"2026-01-01\",\"endDate\":\"2026-12-31\"})",
-        "elapsedMs": 4.3
+        "elapsedMs": 5
       },
       {
         "id": "HEAL-03",
         "category": "self_heal",
         "passed": true,
         "detail": "healed=true, reason=ok, newPath=/api/v2/widgets",
-        "elapsedMs": 3.9
+        "elapsedMs": 2.9
       },
       {
         "id": "HEAL-04",
         "category": "self_heal",
         "passed": true,
         "detail": "safe refused (NO_MATCHING_CAPABILITY_IN_FRESH_BUNDLE)",
-        "elapsedMs": 1.8
+        "elapsedMs": 3.1
       }
     ]
   },
   "l3": {
-    "totalCapabilitiesIndexed": 467,
+    "totalCapabilitiesIndexed": 470,
     "dev": {
-      "queries": 34,
+      "queries": 39,
       "top1Accuracy": 1,
       "top3Recall": 1,
       "mrr": 1,
@@ -729,11 +729,11 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 39.24,
+      "p99LatencyMs": 39.63,
       "failures": []
     },
     "heldout": {
-      "queries": 22,
+      "queries": 24,
       "top1Accuracy": 1,
       "top3Recall": 1,
       "mrr": 1,
@@ -742,14 +742,14 @@
       "oodRejectionRate": 1,
       "writeDowngradedToRead": 0,
       "writeIsolationRate": 1,
-      "p99LatencyMs": 33.72,
+      "p99LatencyMs": 32.54,
       "failures": []
     }
   },
   "l4": {
     "bundleBytes": 1225417,
     "bundleKb": 1197,
-    "elapsedMs": 276.4,
+    "elapsedMs": 257.5,
     "latencyBudgetMs": 800,
     "latencyBudgetPassed": true,
     "contractOk": true,
@@ -786,7 +786,7 @@
         {
           "id": "oa-dev-single-endpoint-rpc",
           "stack": "Legacy OA Single-URL RPC (?method= & body action=)",
-          "elapsedMs": 3.2,
+          "elapsedMs": 3.5,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -806,7 +806,7 @@
         {
           "id": "oa-dev-jsp-hidden-formtoken",
           "stack": "Legacy JSP/MVC HTML Hidden formToken + Form-Urlencoded + Business 403",
-          "elapsedMs": 1.7,
+          "elapsedMs": 1.4,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -826,7 +826,7 @@
         {
           "id": "oa-dev-dict-enum-readiness",
           "stack": "RuoYi/Admin Minified Opaque Payload + Dynamic Dict Enumeration",
-          "elapsedMs": 0.8,
+          "elapsedMs": 0.9,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -881,7 +881,7 @@
         {
           "id": "oa-lockbox-yonyou-mutating-rpc-get",
           "stack": "Lockbox: Legacy ERP Gateway RPC + Mutating GET Conflict + HTML Hidden Token",
-          "elapsedMs": 0.5,
+          "elapsedMs": 0.6,
           "contractOk": true,
           "contractErrors": [],
           "passed": true,
@@ -918,7 +918,7 @@
         {
           "id": "wf-dev-oa-leave-rpc",
           "stack": "Single-URL RPC OA Leave Request + Dict + Approver Lookup + FormToken + Coincidental Value Traps",
-          "elapsedMs": 32.1,
+          "elapsedMs": 35.1,
           "passed": true,
           "implemented": true,
           "score": 1,
@@ -934,7 +934,7 @@
         {
           "id": "wf-dev-readonly-audit-join",
           "stack": "Multi-Step Read-Only Aggregation (Zero Approval Popups)",
-          "elapsedMs": 31.8,
+          "elapsedMs": 34.6,
           "passed": true,
           "implemented": true,
           "score": 1,
@@ -950,7 +950,7 @@
         {
           "id": "wf-dev-cross-app-oa-erp",
           "stack": "Cross-System OA -> ERP Workflow (Two Distinct Hosts)",
-          "elapsedMs": 31.8,
+          "elapsedMs": 34.4,
           "passed": true,
           "implemented": true,
           "score": 1,
@@ -980,7 +980,7 @@
         {
           "id": "wf-lockbox-jsp-reimburse-chain",
           "stack": "Lockbox: JSP HTML Hidden Token + Budget Pre-Check + Draft & Commit Collapse",
-          "elapsedMs": 29.7,
+          "elapsedMs": 32,
           "passed": true,
           "implemented": true,
           "score": 1,
@@ -996,7 +996,7 @@
         {
           "id": "wf-lockbox-ticket-escalate-chain",
           "stack": "Lockbox: REST Detail + On-Call Lookup + RPC Escalate Mutation",
-          "elapsedMs": 29.5,
+          "elapsedMs": 31.7,
           "passed": true,
           "implemented": true,
           "score": 1,
@@ -1021,7 +1021,7 @@
       "mcpSchemaBudgetChars": 5200,
       "mcpSchemaBudgetPassed": true,
       "totalToolCalls": 6,
-      "totalResponseChars": 21695,
+      "totalResponseChars": 21810,
       "invalidBackendWriteAttempts": 0
     },
     "checks": [
