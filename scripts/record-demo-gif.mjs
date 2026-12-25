@@ -41,49 +41,63 @@ async function measureRealNumbers() {
       chunkCount: bundleRes.chunkCount
     });
 
-    // Measure Browser DOM 3-step workflow (identical to scripts/benchmark.mjs)
-    let browserSum = 0;
-    for (let i = 0; i < 3; i++) {
-      const t0 = performance.now();
-      const b = await launchCdpBrowser();
-      try {
-        await b.navigate(erp.baseUrl);
-        await b.evaluate(`(async () => {
-          const waitOutput = async (pred) => {
-            for (let k = 0; k < 60; k++) {
-              const txt = document.getElementById('output')?.textContent || '';
-              if (pred(txt)) return txt;
-              await new Promise(r => setTimeout(r, 25));
-            }
-          };
-          document.getElementById('username').value = 'admin';
-          document.getElementById('btn-login').click();
-          await waitOutput(t => t.includes('csrfToken'));
-          document.getElementById('btn-load-orders').click();
-          await waitOutput(t => t.includes('ORD-1001'));
-          document.getElementById('btn-search-orders').click();
-          await waitOutput(t => t.includes('total'));
-          document.getElementById('btn-load-customers').click();
-          await waitOutput(t => t.includes('Acme Corp'));
-        })()`);
-      } finally {
-        await b.close();
+    // Measure apples-to-apples Warm Browser DOM 3-step workflow (logged-in tab, 1 warmup + 5 timed runs)
+    const warmBrowser = await launchCdpBrowser();
+    let warmChromeMs = 0;
+    try {
+      await warmBrowser.navigate(erp.baseUrl);
+      await warmBrowser.evaluate(`(async () => {
+        document.getElementById('username').value = 'admin';
+        document.getElementById('btn-login').click();
+        for (let k = 0; k < 80; k++) {
+          if ((document.getElementById('output')?.textContent || '').includes('csrfToken')) break;
+          await new Promise(r => setTimeout(r, 10));
+        }
+      })()`);
+      const stepEval = `(async () => {
+        const waitOutput = async (pred) => {
+          for (let k = 0; k < 80; k++) {
+            const txt = document.getElementById('output')?.textContent || '';
+            if (pred(txt)) return txt;
+            await new Promise(r => setTimeout(r, 10));
+          }
+        };
+        document.getElementById('output').textContent = '';
+        document.getElementById('btn-load-orders').click();
+        await waitOutput(t => t.includes('ORD-1001'));
+        document.getElementById('output').textContent = '';
+        document.getElementById('btn-search-orders').click();
+        await waitOutput(t => t.includes('total'));
+        document.getElementById('output').textContent = '';
+        document.getElementById('btn-load-customers').click();
+        await waitOutput(t => t.includes('Acme Corp'));
+      })()`;
+      await warmBrowser.evaluate(stepEval);
+      let warmSum = 0;
+      for (let i = 0; i < 5; i++) {
+        const t0 = performance.now();
+        await warmBrowser.evaluate(stepEval);
+        warmSum += performance.now() - t0;
       }
-      browserSum += performance.now() - t0;
+      warmChromeMs = Math.round((warmSum / 5) * 10) / 10;
+    } finally {
+      await warmBrowser.close();
     }
-    const chromeMs = Math.round(browserSum / 3);
 
-    // Measure Pure-HTTP 3-step latency (10 iterations)
+    // Measure Pure-HTTP 3-step sequential latency (15 iterations, apples-to-apples)
     let httpSum = 0;
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 15; i++) {
       const t0 = performance.now();
-      await executeCapability({ ir, capabilityId: 'orders.listOrders', args: { status: 'pending' }, session: capRes.session });
-      await executeCapability({ ir, capabilityId: 'orders.searchOrders', args: { keyword: 'Acme' }, session: capRes.session });
-      await executeCapability({ ir, capabilityId: 'graphql.GetCustomerOverview', args: { tier: 'enterprise' }, session: capRes.session });
+      const r1 = await executeCapability({ ir, capabilityId: 'orders.listOrders', args: { status: 'pending' }, session: capRes.session });
+      const r2 = await executeCapability({ ir, capabilityId: 'orders.searchOrders', args: { keyword: 'Acme' }, session: capRes.session });
+      const r3 = await executeCapability({ ir, capabilityId: 'graphql.GetCustomerOverview', args: { tier: 'enterprise' }, session: capRes.session });
+      if (!r1.ok || !r2.ok || !r3.ok) {
+        throw new Error(`Demo benchmark pure-HTTP call failed: ${JSON.stringify({ r1: r1.ok, r2: r2.ok, r3: r3.ok })}`);
+      }
       httpSum += performance.now() - t0;
     }
-    const webgraftMs = Math.round((httpSum / 10) * 10) / 10;
-    const speedup = Math.round(chromeMs / Math.max(0.2, webgraftMs));
+    const webgraftMs = Math.round((httpSum / 15) * 10) / 10;
+    const speedup = Math.round((warmChromeMs / Math.max(0.2, webgraftMs)) * 10) / 10;
 
     // Measure real live v1 -> v2 Bundle-Diff self-heal
     erp.setVersion('v2');
@@ -93,9 +107,17 @@ async function measureRealNumbers() {
       args: { keyword: 'Initech' },
       session: capRes.session
     });
-    const healMs = Math.round((healRes.healed?.healLatencyMs || healRes.latencyMs || 9.5) * 10) / 10;
+    if (!healRes.ok || !healRes.healed) {
+      throw new Error(`Demo benchmark v1->v2 self-heal failed: ${JSON.stringify(healRes)}`);
+    }
+    const rawHealMs = healRes.healed.healLatencyMs ?? healRes.latencyMs;
+    if (typeof rawHealMs !== 'number') {
+      throw new Error(`Demo benchmark missing numeric self-heal latency: ${JSON.stringify(healRes)}`);
+    }
+    const healMs = Math.round(rawHealMs * 10) / 10;
+    const pkg = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8'));
 
-    return { chromeMs, webgraftMs, speedup, healMs };
+    return { version: pkg.version, chromeMs: warmChromeMs, webgraftMs, speedup, healMs };
   } finally {
     await erp.close();
   }
@@ -145,15 +167,16 @@ function buildStoryboardHtml(metrics) {
   }
   .title { font-size: 19px; font-weight: 700; letter-spacing: -0.3px; }
   .subtitle { font-size: 12px; color: #94a3b8; margin-left: 8px; font-weight: 500; }
-  .pills { display: flex; gap: 8px; }
+  .pills { display: flex; gap: 8px; flex-shrink: 0; }
   .pill {
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
     padding: 4px 10px;
     border-radius: 999px;
     border: 1px solid rgba(148,163,184,0.22);
     background: rgba(15,23,42,0.8);
     color: #cbd5e1;
+    white-space: nowrap;
   }
   .pill.green { border-color: rgba(34,197,94,0.45); color: #4ade80; background: rgba(20,83,45,0.35); }
   .pill.cyan { border-color: rgba(56,189,248,0.45); color: #38bdf8; background: rgba(12,74,110,0.35); }
@@ -212,11 +235,13 @@ function buildStoryboardHtml(metrics) {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     font-size: 13px;
     font-weight: 700;
+    white-space: nowrap;
   }
-  .tag-red { color: #fca5a5; font-size: 11px; background: rgba(127,29,29,0.5); padding: 2px 8px; border-radius: 6px; }
-  .tag-green { color: #86efac; font-size: 11px; background: rgba(20,83,45,0.6); padding: 2px 8px; border-radius: 6px; }
+  .tag-red { color: #fca5a5; font-size: 11px; background: rgba(127,29,29,0.5); padding: 2px 8px; border-radius: 6px; white-space: nowrap; }
+  .tag-green { color: #86efac; font-size: 11px; background: rgba(20,83,45,0.6); padding: 2px 8px; border-radius: 6px; white-space: nowrap; }
   .pane-body {
     padding: 14px;
     display: flex;
@@ -313,36 +338,36 @@ function buildStoryboardHtml(metrics) {
     <div class="brand">
       <div class="logo">W</div>
       <div>
-        <span class="title">WebGraft v0.3</span>
-        <span class="subtitle">Zero-UI Pure-HTTP MCP Bridge for Internal Portals</span>
+        <span class="title">WebGraft v${metrics.version}</span>
+        <span class="subtitle">JS Bundle AST → Pure-HTTP MCP Server</span>
       </div>
     </div>
     <div class="pills">
-      <span class="pill green">${metrics.speedup}x Faster (${metrics.webgraftMs}ms vs ${metrics.chromeMs}ms)</span>
-      <span class="pill cyan">0MB Runtime Chrome</span>
-      <span class="pill">1 Dep · 359 Live APIs · 0 FP</span>
+      <span class="pill green">${metrics.speedup}x Warm (${metrics.webgraftMs}ms vs ${metrics.chromeMs}ms)</span>
+      <span class="pill cyan">0MB Chrome</span>
+      <span class="pill">1 Dep (oxc-parser) · 359 Live APIs</span>
     </div>
   </div>
 
   <div class="scene-bar">
-    <div id="sc1" class="step-chip active">1. Pure-HTTP vs Browser Agent</div>
+    <div id="sc1" class="step-chip active">1. Pure-HTTP vs Warm Browser DOM</div>
     <div id="sc2" class="step-chip">2. Fail-Closed Native OS Approval + Read-Back</div>
-    <div id="sc3" class="step-chip">3. Silent ERP v1 → v2 Upgrade · Bundle-Diff Self-Heal</div>
+    <div id="sc3" class="step-chip">3. Silent App v1 → v2 Deploy · Bundle-Diff Self-Heal</div>
   </div>
 
   <div class="grid">
     <div class="pane">
       <div class="pane-head">
         <span>Traditional Browser / DOM Agent</span>
-        <span id="left-tag" class="tag-red">600MB Chrome · Fragile DOM</span>
+        <span id="left-tag" class="tag-red">Warm Chromium · Fragile DOM</span>
       </div>
       <div id="left-body" class="pane-body"></div>
     </div>
 
     <div class="pane wg">
       <div class="pane-head">
-        <span>WebGraft MCP (Inside Claude Code / Cursor / DSH)</span>
-        <span id="right-tag" class="tag-green">0MB Chrome · 6 Tools (~590 tok)</span>
+        <span>WebGraft MCP (Claude Code / Cursor)</span>
+        <span id="right-tag" class="tag-green">0MB Chrome · 8 Tools (~1.1k tok)</span>
       </div>
       <div id="right-body" class="pane-body"></div>
       <div id="modal-slot"></div>
@@ -350,7 +375,7 @@ function buildStoryboardHtml(metrics) {
   </div>
 
   <div class="footer">
-    <div><code>npx webgraft connect https://erp.internal --headed --verify</code></div>
+    <div><code>npx webgraft demo</code> &nbsp;·&nbsp; <code>npx webgraft analyze https://vue.ruoyi.vip</code></div>
     <div style="color:#94a3b8;">MIT Open Source · github.com/Wangjian-damon/webgraft</div>
   </div>
 
@@ -373,10 +398,10 @@ window.renderFrame = function(frameIdx) {
     sc3.className = 'step-chip';
 
     const p = Math.min(1, frameIdx / 30);
-    const leftElapsed = Math.round(p * M.chromeMs);
+    const leftElapsed = Math.round(p * M.chromeMs * 10) / 10;
     const leftSteps = [
-      p >= 0.08 ? '<div class="log-line mono">⏳ Launching Chromium + loading DOM tree... (600MB RAM)</div>' : '',
-      p >= 0.30 ? '<div class="log-line mono">📸 Capturing viewport screenshot #1 -> sending to vision LLM</div>' : '',
+      p >= 0.08 ? '<div class="log-line mono">🌐 Driving warm Chromium tab + DOM tree (~300–600MB RAM)</div>' : '',
+      p >= 0.30 ? '<div class="log-line mono">📸 Capturing viewport / accessibility tree -> sending to LLM</div>' : '',
       p >= 0.58 ? '<div class="log-line mono">🖱 Clicking #btn-load-orders -> waiting network idle...</div>' : '',
       p >= 0.85 ? '<div class="log-line warn mono">🖱 Clicking #btn-gql -> parsing DOM table (' + leftElapsed + ' ms, excl. LLM wait)</div>' : ''
     ].join('');
@@ -393,10 +418,11 @@ window.renderFrame = function(frameIdx) {
       frameIdx >= 8 ? '<div class="chat-agent"><strong>Done in ' + M.webgraftMs + ' ms (' + M.speedup + 'x faster):</strong><br/>• Pending order <strong>ORD-1001</strong> — Acme Corp ($12,400, <code>pending</code>)<br/>• US-WEST stock — <strong>412 SKUs</strong> ($924,500 value)</div>' : ''
     ].join('');
 
+    const wgBarPct = Math.max(4, Math.min(100, Math.round((M.webgraftMs / Math.max(0.2, M.chromeMs)) * 100)));
     right.innerHTML = rightSteps + \`
       <div class="meter-wrap">
         <div class="meter-label"><span>Pure-HTTP MCP Elapsed (0 Chrome, $0 Vision Tokens)</span><span style="color:#4ade80">\${frameIdx >= 4 ? M.webgraftMs + ' ms' : '0 ms'}</span></div>
-        <div class="bar-bg"><div class="bar-fill bar-green" style="width:\${frameIdx >= 4 ? 3 : 0}%"></div></div>
+        <div class="bar-bg"><div class="bar-fill bar-green" style="width:\${frameIdx >= 4 ? wgBarPct : 0}%"></div></div>
       </div>\`;
     return;
   }
