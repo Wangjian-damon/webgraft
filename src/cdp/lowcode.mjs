@@ -2,6 +2,12 @@ export const SENSITIVE_EXAMPLE_FIELD_RE =
   /(?:^|[_.-])(password|passwd|pwd|paypwd|newpassword|oldpassword|newpwd|oldpwd|secret|clientsecret|appsecret|token|authtoken|accesstoken|refreshtoken|idtoken|jwt|auth|authorization|cookie|csrf|xsrf|otp|captcha|verifycode|smscode|pin|idcard|ssn|apikey|privatekey)(?:$|[_.-])/i;
 
 export const RAW_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/;
+export const SAFE_TEMPLATE_PLACEHOLDER_RE =
+  /^\{\{\s*\$?[a-zA-Z_][a-zA-Z0-9_-]{0,31}(?:\.[a-zA-Z_][a-zA-Z0-9_-]{0,31}){0,3}\s*\}\}$/;
+
+export function isSafeTemplatePlaceholder(val) {
+  return typeof val === 'string' && !RAW_JWT_RE.test(val) && SAFE_TEMPLATE_PLACEHOLDER_RE.test(val.trim());
+}
 
 const SENSITIVE_SUBSTR_TOKEN_RE =
   /(?:^|[a-z0-9])(Password|Passwd|Pwd|Secret|Token|Jwt|Cookie|Csrf|ApiKey|PrivateKey|AuthKey|VerifyCode|SmsCode|IdCard)$/;
@@ -16,6 +22,7 @@ export function isSensitiveParamKey(fieldName) {
 
 export function sanitizeExampleValue(fieldName, val, depth = 0) {
   if (val === undefined || val === null) return undefined;
+  if (isSafeTemplatePlaceholder(val)) return val;
   if (isSensitiveParamKey(fieldName)) return '<redacted>';
   if (typeof val === 'string') {
     if (val === '<redacted>' || val === '<redacted-jwt>') return val;

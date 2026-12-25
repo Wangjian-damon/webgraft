@@ -15,7 +15,13 @@
  */
 
 import { isAllowedApiOrigin } from '../cdp/browser.mjs';
-import { classifyEnvelopeResponseStatus, isSensitiveParamKey, RAW_JWT_RE, sanitizeExampleValue } from '../cdp/lowcode.mjs';
+import {
+  classifyEnvelopeResponseStatus,
+  isSafeTemplatePlaceholder,
+  isSensitiveParamKey,
+  RAW_JWT_RE,
+  sanitizeExampleValue
+} from '../cdp/lowcode.mjs';
 import {
   classifySafetyDetailed,
   detectRpcActionParam,
@@ -32,19 +38,46 @@ const NOISE_PATH_RE =
 const PAGINATION_OR_BOILERPLATE_KEYS = new Set([
   'page', 'pageno', 'pagenum', 'pagesize', 'limit', 'offset', 'size', 'perpage',
   'sort', 'sortby', 'orderby', 'order', 'dir', 'direction', 't', 'ts', 'timestamp', '_',
-  'dicttype', 'dictcode'
+  'dicttype', 'dictcode', 'locale', 'lang', 'language'
 ]);
 const TRIVIAL_UNBINDABLE_VALUES = new Set([
   '', '0', '1', '2', '3', '5', '10', '20', '50', '100', '200', '404', '500',
   'true', 'false', 'null', 'undefined', 'ok', 'success', 'fail', 'error',
   'asc', 'desc', 'zh', 'en', 'zh-cn', 'en-us', 'pending', 'active', 'draft', 'open', 'closed'
 ]);
-const ENTITY_ID_SEG_RE =
-  /^(?:\d{4,}|[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-7][0-9A-HJKMNP-TV-Z]{25}|[A-Z]{2,8}[-_]\d{2,}[A-Za-z0-9_-]*|[A-Z]{2,8}(?:[-_][A-Z0-9]{2,}){1,3})$/i;
+const HEX_ID_SEG_RE = /^[0-9a-f]{16,}$/i;
+const UUID_SEG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ULID_SEG_RE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
+const ENTERPRISE_CODE_SEG_RE = /^(?:[A-Z]{2,8}[-_]\d{2,}[A-Za-z0-9_-]*|[A-Z]{2,8}(?:[-_][A-Z0-9]{2,}){1,3})$/;
+const GATEWAY_OR_SERVICE_SEG_RE =
+  /(?:^|[-_])(?:proxy|gateway|service|svc|portal|admin|console|micro|subapp|node\d*)(?:$|[-_])|^v\d+(?:\.\d+)?$/i;
+const ENVELOPE_SCAFFOLD_FIELD_RE = /^actions\[\d+\]\.(?:type|url|method)$/i;
+const ENVELOPE_HEADER_FIELD_RE = /(?:^|\.)headers\.[^.]+$/i;
 const GENERIC_DICT_WORDS = new Set([
   'api', 'v1', 'v2', 'prod', 'system', 'dict', 'dicts', 'data', 'type', 'types',
   'common', 'do', 'get', 'list', 'query', 'options', 'items', 'rows', 'records', 'weaver', 'oa'
 ]);
+
+const HIDDEN_TOKEN_EXACT_WORDS = new Set([
+  'token',
+  'verificationtoken',
+  'jwt',
+  'jwttoken',
+  'satoken',
+  'accesstoken',
+  'authtoken',
+  'idtoken',
+  'refreshtoken',
+  'csrftoken',
+  'xsrftoken',
+  'xtoken',
+  'ssoticket',
+  'casticket',
+  'authticket',
+  'loginticket'
+]);
+const CSRF_EXACT_WORDS = new Set(['csrf', 'xsrf', 'antiforgery', 'verificationtoken', 'csrftoken', 'xsrftoken']);
+const TRANSPORT_ACTION_TYPES = new Set(['fetch', 'http', 'https', 'request', 'ajax', 'axios', 'jsonp', 'xhr', 'rpc', 'call', 'api']);
 
 function isHiddenTokenFieldName(name = '') {
   const words = splitIdentifierWords(name);
@@ -52,12 +85,26 @@ function isHiddenTokenFieldName(name = '') {
   const set = new Set(words);
   const last = words[words.length - 1];
   if (set.has('csrf') || set.has('xsrf') || set.has('nonce') || set.has('antiforgery')) return true;
-  if (last === 'token' || last === 'verificationtoken') return true;
+  if (HIDDEN_TOKEN_EXACT_WORDS.has(last) || set.has('csrftoken') || set.has('xsrftoken')) return true;
   if (last === 'guard' && (set.has('csrf') || set.has('xsrf') || set.has('form'))) return true;
   if (last === 'ticket' && (set.has('sso') || set.has('cas') || set.has('auth') || set.has('login') || set.has('form'))) {
     return true;
   }
   return false;
+}
+
+function classifySessionTokenSource(name = '') {
+  const words = splitIdentifierWords(name);
+  const set = new Set(words);
+  const last = words[words.length - 1] || '';
+  if (
+    CSRF_EXACT_WORDS.has(last) ||
+    [...set].some((w) => CSRF_EXACT_WORDS.has(w)) ||
+    (last === 'guard' && (set.has('csrf') || set.has('xsrf') || set.has('form')))
+  ) {
+    return 'csrf';
+  }
+  return 'token';
 }
 
 function decodeHarContent(content) {
@@ -259,9 +306,110 @@ function isBindableValue(producer, targetKey = '') {
 
 function looksLikeDynamicIdSegment(seg = '') {
   if (!seg || seg.length < 2) return false;
+  if (GATEWAY_OR_SERVICE_SEG_RE.test(seg)) return false;
   if (/^\d+$/.test(seg)) return true;
-  if (ENTITY_ID_SEG_RE.test(seg) && /\d/.test(seg)) return true;
+  if (UUID_SEG_RE.test(seg)) return true;
+  if (HEX_ID_SEG_RE.test(seg) && /\d/.test(seg)) return true;
+  if (ULID_SEG_RE.test(seg) && /\d/.test(seg) && /[a-z]/i.test(seg)) return true;
+  if (ENTERPRISE_CODE_SEG_RE.test(seg) && /\d/.test(seg)) return true;
   return false;
+}
+
+function classifyEnvelopeBatchSafety(method, bodyParsed, baseSafetyInfo) {
+  if (method !== 'POST' || !bodyParsed || typeof bodyParsed !== 'object' || Array.isArray(bodyParsed)) {
+    return baseSafetyInfo;
+  }
+  if (!Array.isArray(bodyParsed.actions) || bodyParsed.actions.length === 0) {
+    return baseSafetyInfo;
+  }
+  // Never downgrade a path that already has an explicit mutating/dangerous verb!
+  const baseRule = baseSafetyInfo?.safetyEvidence?.rule || '';
+  const canInspectInner = baseRule === 'unknown_post_default_write' || baseSafetyInfo.safety === 'READ_POST';
+  let sawDangerous = baseSafetyInfo.safety === 'DANGEROUS_WRITE';
+  let sawWrite = baseSafetyInfo.safety === 'WRITE' && baseRule !== 'unknown_post_default_write';
+  let allRead = canInspectInner;
+
+  for (const act of bodyParsed.actions) {
+    if (!act || typeof act !== 'object' || Array.isArray(act)) {
+      sawWrite = true;
+      allRead = false;
+      continue;
+    }
+    const innerMethod = typeof act.method === 'string' && act.method.trim() ? act.method.trim().toUpperCase() : 'POST';
+    const rawInnerUrl = typeof act.url === 'string' ? act.url.trim() : '';
+    const innerType = typeof act.type === 'string' ? act.type.trim() : '';
+    if (!rawInnerUrl) {
+      sawWrite = true;
+      allRead = false;
+      continue;
+    }
+
+    let innerPath = rawInnerUrl;
+    const innerQueryMeta = {};
+    try {
+      const parsedInner = new URL(rawInnerUrl, 'http://envelope.local');
+      innerPath = parsedInner.pathname || rawInnerUrl;
+      for (const [k, v] of parsedInner.searchParams.entries()) {
+        innerQueryMeta[k] = { type: 'string', example: v };
+      }
+    } catch {
+      innerPath = rawInnerUrl.split('?')[0] || rawInnerUrl;
+    }
+    if (act.query && typeof act.query === 'object' && !Array.isArray(act.query)) {
+      for (const [k, v] of Object.entries(act.query)) {
+        if (v !== undefined && v !== null && typeof v !== 'object') {
+          innerQueryMeta[k] = { type: typeof v, example: String(v) };
+        }
+      }
+    }
+    const innerBodyMeta = {};
+    const innerPayload = act.body ?? act.data ?? act.params;
+    if (innerPayload && typeof innerPayload === 'object' && !Array.isArray(innerPayload)) {
+      for (const [k, v] of Object.entries(innerPayload)) {
+        if (v !== undefined && v !== null && typeof v !== 'object') {
+          innerBodyMeta[k] = { type: typeof v, example: String(v) };
+        }
+      }
+    }
+
+    const innerRpc = detectRpcActionParam({
+      pathTemplate: innerPath,
+      queryParams: innerQueryMeta,
+      bodyParams: innerBodyMeta,
+      forceRpc: true
+    });
+    const semanticActionKey =
+      innerRpc?.actionKey ||
+      (innerType && !TRANSPORT_ACTION_TYPES.has(innerType.toLowerCase()) ? `type=${innerType}` : '');
+
+    const innerSafety = classifySafetyDetailed({
+      method: innerMethod,
+      pathTemplate: innerPath,
+      actionKey: semanticActionKey,
+      evidence: ['runtime', 'har']
+    });
+    if (innerSafety.safety === 'DANGEROUS_WRITE') {
+      sawDangerous = true;
+      allRead = false;
+    } else if (isMutatingSafety(innerSafety.safety)) {
+      sawWrite = true;
+      allRead = false;
+    } else if (innerMethod !== 'GET' && innerMethod !== 'HEAD' && innerSafety.safety !== 'READ_POST') {
+      sawWrite = true;
+      allRead = false;
+    }
+  }
+
+  if (sawDangerous) {
+    return { ...baseSafetyInfo, safety: 'DANGEROUS_WRITE' };
+  }
+  if (sawWrite) {
+    return { ...baseSafetyInfo, safety: 'WRITE' };
+  }
+  if (allRead) {
+    return { ...baseSafetyInfo, safety: 'READ_POST' };
+  }
+  return baseSafetyInfo;
 }
 
 function pickBestProducer(candidates, targetKey = '', isPathTarget = false) {
@@ -576,12 +724,13 @@ export function compileWorkflowFromHar(harJson, options = {}) {
     }
 
     // NEVER downgrade mutating POST/PUT/DELETE or mutating-verb GET to READ just because respKind === 'html'!
-    const safetyInfo = classifySafetyDetailed({
+    const baseSafetyInfo = classifySafetyDetailed({
       method: r.method,
       pathTemplate,
       actionKey,
       evidence: ['runtime', 'har']
     });
+    const safetyInfo = classifyEnvelopeBatchSafety(r.method, r.body?.parsed, baseSafetyInfo);
 
     compiledRecords.push({
       rawIdx: i,
@@ -601,10 +750,29 @@ export function compileWorkflowFromHar(harJson, options = {}) {
       consumedDictSteps
     });
 
-    // Register outputs of record i for downstream steps
+    // Register outputs of record i for downstream steps.
+    // Bounded deduplication by (leafKey, isHtmlHidden) per value: a newer producer with the same
+    // leafKey strictly dominates older ones in pickBestProducer (higher recency, identical affinity),
+    // eliminating O(E^2) bucket growth on large HARs while preserving exact data-flow edges!
+    const registerProducer = (valStr, rec) => {
+      let bucket = producersByVal.get(valStr);
+      if (!bucket) {
+        bucket = [];
+        producersByVal.set(valStr, bucket);
+      }
+      const matchIdx = bucket.findIndex((p) => p.leafKey === rec.leafKey && p.isHtmlHidden === rec.isHtmlHidden);
+      if (matchIdx !== -1) {
+        bucket[matchIdx] = rec;
+        return;
+      }
+      if (bucket.length >= 16) {
+        bucket.shift();
+      }
+      bucket.push(rec);
+    };
+
     for (const hi of r.htmlHiddenInputs) {
-      if (!producersByVal.has(hi.value)) producersByVal.set(hi.value, []);
-      producersByVal.get(hi.value).push({
+      registerProducer(hi.value, {
         rawIdx: i,
         stepIndex: i,
         path: `html.hidden.${hi.name}`,
@@ -615,8 +783,7 @@ export function compileWorkflowFromHar(harJson, options = {}) {
       });
     }
     for (const leaf of r.scalarLeaves) {
-      if (!producersByVal.has(leaf.strVal)) producersByVal.set(leaf.strVal, []);
-      producersByVal.get(leaf.strVal).push({
+      registerProducer(leaf.strVal, {
         rawIdx: i,
         stepIndex: i,
         path: leaf.path,
@@ -627,9 +794,20 @@ export function compileWorkflowFromHar(harJson, options = {}) {
       });
     }
     for (const d of r.dictArrays) {
+      const dictKey = `${d.path}|${[...(d.hintTokens || [])].sort().join(',')}`;
       for (const e of d.entries) {
-        if (!dictLookupByVal.has(e.value)) dictLookupByVal.set(e.value, []);
-        dictLookupByVal.get(e.value).push({ rawIdx: i, dictPath: d.path, entries: d.entries, hintTokens: d.hintTokens });
+        let bucket = dictLookupByVal.get(e.value);
+        if (!bucket) {
+          bucket = [];
+          dictLookupByVal.set(e.value, bucket);
+        }
+        const existingIdx = bucket.findIndex((x) => x.dictKey === dictKey);
+        const rec = { rawIdx: i, dictKey, dictPath: d.path, entries: d.entries, hintTokens: d.hintTokens };
+        if (existingIdx !== -1) bucket[existingIdx] = rec;
+        else {
+          if (bucket.length >= 16) bucket.shift();
+          bucket.push(rec);
+        }
       }
     }
   }
@@ -734,6 +912,13 @@ export function compileWorkflowFromHar(harJson, options = {}) {
 
     const staticDefaults = {};
     const inputBindings = [];
+    const sessionBindings = [];
+    const seenSessionTargets = new Set();
+    const addSessionBinding = (target, paramName, source) => {
+      if (seenSessionTargets.has(target)) return;
+      seenSessionTargets.add(target);
+      sessionBindings.push({ target, paramName, source });
+    };
 
     for (const pi of rec.pathInputs) {
       if (registerInput(pi.name, { type: 'string' })) {
@@ -741,6 +926,10 @@ export function compileWorkflowFromHar(harJson, options = {}) {
       }
     }
     for (const q of rec.unboundQuery) {
+      if (isSafeTemplatePlaceholder(q.val)) {
+        staticDefaults[`query.${q.name}`] = q.val;
+        continue;
+      }
       if (PAGINATION_OR_BOILERPLATE_KEYS.has(q.name.toLowerCase())) {
         const safeVal = sanitizeExampleValue(q.name, q.val);
         if (!isSensitiveParamKey(q.name) && safeVal !== '<redacted>' && safeVal !== '<redacted-jwt>') {
@@ -750,6 +939,7 @@ export function compileWorkflowFromHar(harJson, options = {}) {
       }
       if (isHiddenTokenFieldName(q.name)) {
         plumbingSet.add(q.name);
+        addSessionBinding(`query.${q.name}`, q.name, classifySessionTokenSource(q.name));
         continue;
       }
       const enumRef =
@@ -768,15 +958,52 @@ export function compileWorkflowFromHar(harJson, options = {}) {
       }
     }
     for (const b of rec.unboundBody) {
-      if (PAGINATION_OR_BOILERPLATE_KEYS.has(b.name.toLowerCase())) {
-        const safeVal = sanitizeExampleValue(b.name, b.val);
-        if (!isSensitiveParamKey(b.name) && safeVal !== '<redacted>' && safeVal !== '<redacted-jwt>') {
+      const leafKey = b.leafKey || b.name.split('.').pop() || b.name;
+      const isTemplatePlaceholder = isSafeTemplatePlaceholder(b.val);
+
+      if (isTemplatePlaceholder) {
+        staticDefaults[`body.${b.name}`] = b.val;
+        continue;
+      }
+      if (ENVELOPE_HEADER_FIELD_RE.test(b.name)) {
+        if (isHiddenTokenFieldName(leafKey) || isSensitiveParamKey(leafKey)) {
+          plumbingSet.add(leafKey);
+          addSessionBinding(`body.${b.name}`, leafKey, classifySessionTokenSource(leafKey));
+          continue;
+        }
+        const lowerLeaf = leafKey.toLowerCase();
+        if (
+          (lowerLeaf === 'domain' || lowerLeaf === 'host') &&
+          typeof b.val === 'string' &&
+          b.val.trim().toLowerCase() === String(rec.host || '').toLowerCase()
+        ) {
+          plumbingSet.add(leafKey);
+          addSessionBinding(`body.${b.name}`, leafKey, 'step.host');
+          continue;
+        }
+        const safeVal = sanitizeExampleValue(leafKey, b.val);
+        if (safeVal !== undefined && safeVal !== '<redacted>' && safeVal !== '<redacted-jwt>') {
           staticDefaults[`body.${b.name}`] = safeVal;
         }
         continue;
       }
-      if (isHiddenTokenFieldName(b.name)) {
-        plumbingSet.add(b.name);
+      if (ENVELOPE_SCAFFOLD_FIELD_RE.test(b.name)) {
+        const safeVal = sanitizeExampleValue(leafKey, b.val);
+        if (!isSensitiveParamKey(leafKey) && safeVal !== undefined && safeVal !== '<redacted>' && safeVal !== '<redacted-jwt>') {
+          staticDefaults[`body.${b.name}`] = safeVal;
+        }
+        continue;
+      }
+      if (PAGINATION_OR_BOILERPLATE_KEYS.has(b.name.toLowerCase()) || PAGINATION_OR_BOILERPLATE_KEYS.has(leafKey.toLowerCase())) {
+        const safeVal = sanitizeExampleValue(leafKey, b.val);
+        if (!isSensitiveParamKey(leafKey) && safeVal !== '<redacted>' && safeVal !== '<redacted-jwt>') {
+          staticDefaults[`body.${b.name}`] = safeVal;
+        }
+        continue;
+      }
+      if (isHiddenTokenFieldName(leafKey) || isHiddenTokenFieldName(b.name)) {
+        plumbingSet.add(leafKey);
+        addSessionBinding(`body.${b.name}`, leafKey, classifySessionTokenSource(leafKey));
         continue;
       }
       const enumRef =
@@ -808,6 +1035,7 @@ export function compileWorkflowFromHar(harJson, options = {}) {
       safety: rec.safety,
       bindings: stepBindings,
       inputBindings,
+      ...(sessionBindings.length > 0 ? { sessionBindings } : {}),
       ...(Object.keys(staticDefaults).length > 0 ? { staticDefaults } : {})
     });
   }

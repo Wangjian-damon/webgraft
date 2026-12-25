@@ -62,59 +62,270 @@ export function getCalleeObjectName(callee) {
   return '';
 }
 
-export function walkAst(node, visit, context = { fnName: '' }) {
+// Pre-seeded ESTree + JSX + TypeScript child-key table (eliminates polymorphic `for..in` over metadata keys).
+// Any unseen future AST node type is discovered dynamically once and cached so zero syntax is ever skipped.
+/** @type {Record<string, string[]>} */
+const VISITOR_KEYS = Object.assign(Object.create(null), {
+  Program: ['body'],
+  Literal: [],
+  Identifier: [],
+  ThisExpression: [],
+  Super: [],
+  EmptyStatement: [],
+  DebuggerStatement: [],
+  BreakStatement: [],
+  ContinueStatement: [],
+  TemplateElement: [],
+  JSXText: [],
+  JSXIdentifier: [],
+  JSXEmptyExpression: [],
+  ExpressionStatement: ['expression'],
+  BlockStatement: ['body'],
+  ReturnStatement: ['argument'],
+  ThrowStatement: ['argument'],
+  VariableDeclaration: ['declarations'],
+  VariableDeclarator: ['id', 'init'],
+  FunctionDeclaration: ['id', 'params', 'body', 'returnType', 'typeParameters'],
+  FunctionExpression: ['id', 'params', 'body', 'returnType', 'typeParameters'],
+  ArrowFunctionExpression: ['params', 'body', 'returnType', 'typeParameters'],
+  CallExpression: ['callee', 'arguments', 'typeArguments', 'typeParameters'],
+  NewExpression: ['callee', 'arguments', 'typeArguments', 'typeParameters'],
+  MemberExpression: ['object', 'property'],
+  ObjectExpression: ['properties'],
+  Property: ['key', 'value'],
+  ArrayExpression: ['elements'],
+  BinaryExpression: ['left', 'right'],
+  LogicalExpression: ['left', 'right'],
+  AssignmentExpression: ['left', 'right'],
+  ConditionalExpression: ['test', 'consequent', 'alternate'],
+  SequenceExpression: ['expressions'],
+  TemplateLiteral: ['expressions'],
+  TaggedTemplateExpression: ['tag', 'quasi'],
+  UnaryExpression: ['argument'],
+  UpdateExpression: ['argument'],
+  AwaitExpression: ['argument'],
+  YieldExpression: ['argument'],
+  SpreadElement: ['argument'],
+  RestElement: ['argument', 'typeAnnotation'],
+  AssignmentPattern: ['left', 'right'],
+  ObjectPattern: ['properties', 'typeAnnotation'],
+  ArrayPattern: ['elements', 'typeAnnotation'],
+  ChainExpression: ['expression'],
+  ParenthesizedExpression: ['expression'],
+  ImportExpression: ['source', 'options'],
+  ImportDeclaration: ['specifiers', 'source'],
+  ImportSpecifier: ['imported', 'local'],
+  ImportDefaultSpecifier: ['local'],
+  ImportNamespaceSpecifier: ['local'],
+  ExportNamedDeclaration: ['declaration', 'specifiers', 'source'],
+  ExportDefaultDeclaration: ['declaration'],
+  ExportAllDeclaration: ['source', 'exported'],
+  ExportSpecifier: ['local', 'exported'],
+  IfStatement: ['test', 'consequent', 'alternate'],
+  ForStatement: ['init', 'test', 'update', 'body'],
+  ForInStatement: ['left', 'right', 'body'],
+  ForOfStatement: ['left', 'right', 'body'],
+  WhileStatement: ['test', 'body'],
+  DoWhileStatement: ['body', 'test'],
+  SwitchStatement: ['discriminant', 'cases'],
+  SwitchCase: ['test', 'consequent'],
+  TryStatement: ['block', 'handler', 'finalizer'],
+  CatchClause: ['param', 'body'],
+  LabeledStatement: ['body'],
+  WithStatement: ['object', 'body'],
+  ClassDeclaration: ['id', 'superClass', 'body', 'decorators'],
+  ClassExpression: ['id', 'superClass', 'body', 'decorators'],
+  ClassBody: ['body'],
+  MethodDefinition: ['key', 'value', 'decorators'],
+  PropertyDefinition: ['key', 'value', 'decorators'],
+  AccessorProperty: ['key', 'value', 'decorators'],
+  Decorator: ['expression'],
+  StaticBlock: ['body'],
+  JSXElement: ['openingElement', 'children', 'closingElement'],
+  JSXOpeningElement: ['name', 'attributes'],
+  JSXClosingElement: ['name'],
+  JSXAttribute: ['name', 'value'],
+  JSXSpreadAttribute: ['argument'],
+  JSXSpreadChild: ['expression'],
+  JSXExpressionContainer: ['expression'],
+  JSXFragment: ['children'],
+  JSXMemberExpression: ['object', 'property'],
+  TSAsExpression: ['expression', 'typeAnnotation'],
+  TSTypeAssertion: ['expression', 'typeAnnotation'],
+  TSNonNullExpression: ['expression'],
+  TSSatisfiesExpression: ['expression', 'typeAnnotation'],
+  TSInstantiationExpression: ['expression', 'typeArguments'],
+  TSInterfaceDeclaration: ['id', 'extends', 'body'],
+  TSTypeAliasDeclaration: ['id', 'typeAnnotation'],
+  TSEnumDeclaration: ['id', 'members'],
+  TSEnumMember: ['id', 'initializer'],
+  TSModuleDeclaration: ['id', 'body'],
+  TSModuleBlock: ['body'],
+  TSParameterProperty: ['parameter'],
+  TSExportAssignment: ['expression']
+});
+
+const NON_CHILD_KEYS = new Set([
+  'type',
+  'start',
+  'end',
+  'loc',
+  'span',
+  'range',
+  'raw',
+  'name',
+  'kind',
+  'operator',
+  'computed',
+  'async',
+  'generator',
+  'shorthand',
+  'method',
+  'optional',
+  'prefix',
+  'static',
+  'regex',
+  'bigint',
+  'directive',
+  'sourceType',
+  'hashbang'
+]);
+
+function getChildKeys(node) {
+  const keys = VISITOR_KEYS[node.type];
+  if (keys !== undefined) return keys;
+  // Cache all non-metadata keys (the walker loop safely skips null/primitive values),
+  // so optional AST child properties that happen to be null on first encounter are never dropped!
+  const learned = [];
+  for (const k in node) {
+    if (!NON_CHILD_KEYS.has(k)) learned.push(k);
+  }
+  VISITOR_KEYS[node.type] = learned;
+  return learned;
+}
+
+function walkNoCtx(node, visit) {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
-    for (const item of node) walkAst(item, visit, context);
+    for (let i = 0; i < node.length; i++) walkNoCtx(node[i], visit);
     return;
   }
-  if (!node.type) return;
+  const type = node.type;
+  if (!type) return;
 
-  let nextContext = context;
-  if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportDefaultDeclaration') {
-    nextContext = { ...context, exportNode: node };
+  visit(node);
+
+  const keys = VISITOR_KEYS[type] ?? getChildKeys(node);
+  for (let i = 0; i < keys.length; i++) {
+    const v = node[keys[i]];
+    if (!v || typeof v !== 'object') continue;
+    if (Array.isArray(v)) {
+      for (let j = 0; j < v.length; j++) {
+        const item = v[j];
+        if (item && typeof item === 'object' && item.type) walkNoCtx(item, visit);
+      }
+    } else if (v.type) {
+      walkNoCtx(v, visit);
+    }
+  }
+}
+
+function walkWithCtx(node, visit, ctx, multi) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) walkWithCtx(node[i], visit, ctx, multi);
+    return;
+  }
+  const type = node.type;
+  if (!type) return;
+
+  // Save mutable context fields on the JS call stack (zero heap allocations per node!)
+  const prevExport = ctx.exportNode;
+  const prevFnName = ctx.fnName;
+  const prevFnNode = ctx.fnNode;
+  const prevDeclNode = ctx.declNode;
+  let pushedStack = false;
+
+  if (type === 'ExportNamedDeclaration' || type === 'ExportDefaultDeclaration') {
+    ctx.exportNode = node;
   } else if (
-    node.type === 'VariableDeclarator' &&
+    type === 'VariableDeclarator' &&
     node.id?.type === 'Identifier' &&
     (node.init?.type === 'ArrowFunctionExpression' || node.init?.type === 'FunctionExpression')
   ) {
-    nextContext = { ...context, fnName: node.id.name, fnNode: node.init, declNode: node };
-  } else if (node.type === 'MethodDefinition' && node.key) {
+    ctx.fnName = node.id.name;
+    ctx.fnNode = node.init;
+    ctx.declNode = node;
+  } else if (type === 'MethodDefinition' && node.key) {
     const keyName = getPropertyKeyName(node.key);
-    if (keyName) nextContext = { ...context, fnName: keyName, fnNode: node.value, declNode: node };
+    if (keyName) {
+      ctx.fnName = keyName;
+      ctx.fnNode = node.value;
+      ctx.declNode = node;
+    }
   } else if (
-    node.type === 'Property' &&
+    type === 'Property' &&
     (node.value?.type === 'ArrowFunctionExpression' || node.value?.type === 'FunctionExpression')
   ) {
     const keyName = getPropertyKeyName(node.key);
-    if (keyName) nextContext = { ...context, fnName: keyName, fnNode: node.value, declNode: node };
-  } else if (
-    node.type === 'FunctionDeclaration' ||
-    node.type === 'FunctionExpression' ||
-    node.type === 'ArrowFunctionExpression'
-  ) {
-    const prevStack = context.fnStack || [];
-    const nextStack = prevStack[prevStack.length - 1] === node ? prevStack : [...prevStack, node];
-    const fnName = node.id?.name || context.fnName || '';
-    nextContext = { ...context, fnName, fnNode: node, fnStack: nextStack };
+    if (keyName) {
+      ctx.fnName = keyName;
+      ctx.fnNode = node.value;
+      ctx.declNode = node;
+    }
+  } else if (type === 'FunctionDeclaration' || type === 'FunctionExpression' || type === 'ArrowFunctionExpression') {
+    const stack = ctx.fnStack;
+    if (stack[stack.length - 1] !== node) {
+      stack.push(node);
+      pushedStack = true;
+    }
+    ctx.fnName = node.id?.name || ctx.fnName || '';
+    ctx.fnNode = node;
   }
 
-  visit(node, nextContext);
+  if (multi) {
+    for (let vIdx = 0; vIdx < visit.length; vIdx++) {
+      visit[vIdx](node, ctx);
+    }
+  } else {
+    visit(node, ctx);
+  }
 
-  for (const k in node) {
-    if (k === 'start' || k === 'end' || k === 'loc' || k === 'span' || k === 'type') continue;
-    const v = node[k];
-    if (v && typeof v === 'object') {
-      if (Array.isArray(v)) {
-        for (let i = 0; i < v.length; i++) {
-          const item = v[i];
-          if (item && typeof item === 'object') walkAst(item, visit, nextContext);
-        }
-      } else if (v.type) {
-        walkAst(v, visit, nextContext);
+  const keys = VISITOR_KEYS[type] ?? getChildKeys(node);
+  for (let i = 0; i < keys.length; i++) {
+    const v = node[keys[i]];
+    if (!v || typeof v !== 'object') continue;
+    if (Array.isArray(v)) {
+      for (let j = 0; j < v.length; j++) {
+        const item = v[j];
+        if (item && typeof item === 'object' && item.type) walkWithCtx(item, visit, ctx, multi);
       }
+    } else if (v.type) {
+      walkWithCtx(v, visit, ctx, multi);
     }
   }
+
+  if (pushedStack) ctx.fnStack.pop();
+  ctx.exportNode = prevExport;
+  ctx.fnName = prevFnName;
+  ctx.fnNode = prevFnNode;
+  ctx.declNode = prevDeclNode;
+}
+
+export function walkAst(node, visit, context = null) {
+  if (!node || typeof node !== 'object') return;
+  if (!context && visit.length <= 1) {
+    walkNoCtx(node, visit);
+    return;
+  }
+  const ctx = {
+    fnName: context?.fnName || '',
+    fnNode: context?.fnNode || undefined,
+    declNode: context?.declNode || undefined,
+    exportNode: context?.exportNode || undefined,
+    fnStack: Array.isArray(context?.fnStack) ? [...context.fnStack] : []
+  };
+  walkWithCtx(node, visit, ctx, false);
 }
 
 export function buildLineOffsets(code) {
@@ -137,8 +348,9 @@ export function offsetToLineCol(lineOffsets, offset) {
   return { line: lo + 1, col: pos - lineOffsets[lo] + 1 };
 }
 
-export function spanFromNode(node, lineOffsets) {
+export function spanFromNode(node, lineOffsetsOrGetter) {
   if (!node || typeof node.start !== 'number') return undefined;
+  const lineOffsets = typeof lineOffsetsOrGetter === 'function' ? lineOffsetsOrGetter() : lineOffsetsOrGetter;
   const start = node.start;
   const end = typeof node.end === 'number' ? node.end : start;
   const { line, col } = offsetToLineCol(lineOffsets, start);

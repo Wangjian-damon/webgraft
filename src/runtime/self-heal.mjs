@@ -129,7 +129,9 @@ export async function healCapabilityFromBundleDiff({ ir, capability, args = {}, 
 
   const startedAt = performance.now();
   const freshBundle = await analyzeLiveUrl(targetOrigin, {
-    headers: buildAuthHeaders(session, {}, { url: targetOrigin })
+    headers: buildAuthHeaders(session, {}, { url: targetOrigin }),
+    knownChunkHashes: ir.runManifest?.chunkHashes || undefined,
+    useChunkCache: true
   });
   const freshIr = mergeCapabilities(freshBundle.capabilities, {
     baseUrl: targetOrigin,

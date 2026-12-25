@@ -1,9 +1,110 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { parseSync } from 'oxc-parser';
 import { extractFromCode, extractChunkImportsFromProgram } from './ast-extractor.mjs';
 import { extractFromModuleGraph } from './module-linker.mjs';
+import {
+  getCachedChunkExtraction,
+  isContentHashedChunkPath,
+  setCachedChunkExtraction
+} from './chunk-cache.mjs';
 import { sha256 } from '../ir/schema.mjs';
+
+const AST_WORKER_URL = new URL('./ast-worker.mjs', import.meta.url);
+const WORKER_MIN_FILES = 6;
+const WORKER_MIN_BYTES = 1_500_000;
+const RELATIVE_IMPORT_SCAN_RE = /\b(?:from|import)\s*['"](?:\.\.?\/|@\/|~\/|\/|src\/)/;
+const EXPORT_DECL_SCAN_RE = /\bexport(?:\s+(?:default|const|let|var|function|class|async|interface|type|enum|abstract|declare|namespace)|\s*[\{*])/;
+
+/**
+ * Extract self-contained JS files in parallel across built-in `node:worker_threads`
+ * when workload size justifies multi-core fan-out (>= 6 files and >= 1.5 MB).
+ * Cleanly terminates all workers in `finally` so CLI processes never hang.
+ * @param {Array<{ filename: string, code: string, evidenceTag?: string, skipChunkDiscovery?: boolean }>} items
+ * @param {{ defaultEvidenceTag?: string, maxWorkers?: number, forceParallel?: boolean }} [opts]
+ */
+export async function extractChunksParallel(items, { defaultEvidenceTag = 'bundle', maxWorkers = 8, forceParallel = false } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const totalBytes = items.reduce((sum, it) => sum + (typeof it?.code === 'string' ? it.code.length : 0), 0);
+  const cpuCount = Math.max(1, os.cpus()?.length || 1);
+  const workerCount = Math.min(maxWorkers, Math.max(1, cpuCount - 1), items.length);
+
+  if (workerCount <= 1 || (!forceParallel && (items.length < WORKER_MIN_FILES || totalBytes < WORKER_MIN_BYTES))) {
+    return items.map((item) => ({
+      filename: item.filename,
+      extracted: extractFromCode(item.code, item.filename, {
+        evidenceTag: item.evidenceTag || defaultEvidenceTag,
+        skipChunkDiscovery: Boolean(item.skipChunkDiscovery)
+      })
+    }));
+  }
+
+  // Balance slices by byte length (LPT greedy bin packing) so one giant bundle never starves other workers
+  const indexed = items.map((item, idx) => ({ item, idx, len: item.code.length })).sort((a, b) => b.len - a.len);
+  const bins = Array.from({ length: workerCount }, () => ({ load: 0, entries: [] }));
+  for (const entry of indexed) {
+    let minBin = bins[0];
+    for (let i = 1; i < bins.length; i++) {
+      if (bins[i].load < minBin.load) minBin = bins[i];
+    }
+    minBin.entries.push(entry);
+    minBin.load += entry.len;
+  }
+
+  const workers = [];
+  try {
+    const out = new Array(items.length);
+    await Promise.all(
+      bins
+        .filter((b) => b.entries.length > 0)
+        .map(
+          (bin, bIdx) =>
+            new Promise((resolve, reject) => {
+              const worker = new Worker(AST_WORKER_URL, { execArgv: [] });
+              workers.push(worker);
+              let settled = false;
+              worker.once('message', (msg) => {
+                if (settled) return;
+                settled = true;
+                if (!msg?.ok) {
+                  reject(new Error(msg?.error || 'AST worker extraction failed'));
+                  return;
+                }
+                for (let i = 0; i < bin.entries.length; i++) {
+                  out[bin.entries[i].idx] = msg.results[i];
+                }
+                resolve(undefined);
+              });
+              worker.once('error', (err) => {
+                if (settled) return;
+                settled = true;
+                reject(err);
+              });
+              worker.once('exit', (code) => {
+                if (settled) return;
+                settled = true;
+                reject(new Error(`AST worker exited prematurely with code ${code}`));
+              });
+              worker.postMessage({
+                id: bIdx,
+                defaultEvidenceTag,
+                items: bin.entries.map((e) => ({
+                  filename: e.item.filename,
+                  code: e.item.code,
+                  evidenceTag: e.item.evidenceTag || defaultEvidenceTag,
+                  skipChunkDiscovery: Boolean(e.item.skipChunkDiscovery)
+                }))
+              });
+            })
+        )
+    );
+    return out;
+  } finally {
+    await Promise.allSettled(workers.map((w) => w.terminate()));
+  }
+}
 
 const VENDOR_FILENAME_PATTERN =
   /(^|[/_.-])(vendor|vendors|node_modules|chunk-libs|chunk-elementUI|chunk-vendors|echarts|zrender|antd|ant-design|element-plus|element-ui|lodash|moment|dayjs|monaco|xlsx|pdfjs|codemirror|three|d3|highlight|prism|react-dom|vue\.runtime|vue-router|runtime-dom|runtime-core|shared\.esm-bundler|rolldown-runtime|preload-helper|objectSpread2|objectWithoutProperties|asyncToGenerator|createLucideIcon|pinia|vuex|axios|core-js|babel|polyfill|tinymce|quill|chart\.js|mermaid|katex|lucide|fontawesome|carbon|gtag)([/_.-]|\d|$)/i;
@@ -96,22 +197,65 @@ export async function analyzeLocalDirectory(dirPath, options = {}) {
   let skippedLarge = 0;
 
   const fileEntries = [];
-  for (const abs of files) {
-    const stat = await fs.stat(abs);
-    if (stat.size > maxFileBytes) {
-      skippedLarge += 1;
+  const readConcurrency = 32;
+  const rawReads = new Array(files.length);
+  let readCursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(readConcurrency, Math.max(1, files.length)) }, async () => {
+      while (true) {
+        const idx = readCursor++;
+        if (idx >= files.length) return;
+        const abs = files[idx];
+        const stat = await fs.stat(abs);
+        if (stat.size > maxFileBytes) {
+          rawReads[idx] = { skipped: true };
+          continue;
+        }
+        const rel = path.relative(root, abs).split(path.sep).join('/');
+        const code = await fs.readFile(abs, 'utf8');
+        rawReads[idx] = { skipped: false, rel, code, hash: sha256(code) };
+      }
+    })
+  );
+  for (const item of rawReads) {
+    if (!item || item.skipped) {
+      if (item?.skipped) skippedLarge += 1;
       continue;
     }
-    const rel = path.relative(root, abs).split(path.sep).join('/');
-    const code = await fs.readFile(abs, 'utf8');
-    const h = sha256(code);
-    hashParts.push(`${rel}:${h}`);
-    chunkHashes[rel] = h;
-    fileEntries.push({ filename: rel, code, evidenceTag });
+    hashParts.push(`${item.rel}:${item.hash}`);
+    chunkHashes[item.rel] = item.hash;
+    fileEntries.push({ filename: item.rel, code: item.code, evidenceTag });
     analyzedFiles += 1;
   }
 
-  for (const { filename: rel, extracted: res } of extractFromModuleGraph(fileEntries, { defaultEvidenceTag: evidenceTag })) {
+  // Partition self-contained compiled JS bundles (no cross-file imports/exports, no TS/JSX/Vue)
+  // for multi-core extraction; files participating in ESM/TS linking stay in extractFromModuleGraph.
+  const hasAmbientTs = fileEntries.some((f) => f.filename.endsWith('.d.ts'));
+  const parallelCandidates = [];
+  const graphCandidates = [];
+  for (const entry of fileEntries) {
+    const ext = path.extname(entry.filename).toLowerCase();
+    const isPlainJs = ext === '.js' || ext === '.mjs' || ext === '.cjs';
+    if (
+      !hasAmbientTs &&
+      isPlainJs &&
+      !RELATIVE_IMPORT_SCAN_RE.test(entry.code) &&
+      !EXPORT_DECL_SCAN_RE.test(entry.code)
+    ) {
+      parallelCandidates.push(entry);
+    } else {
+      graphCandidates.push(entry);
+    }
+  }
+
+  const extractedResults = [
+    ...(parallelCandidates.length > 0
+      ? await extractChunksParallel(parallelCandidates, { defaultEvidenceTag: evidenceTag })
+      : []),
+    ...(graphCandidates.length > 0 ? extractFromModuleGraph(graphCandidates, { defaultEvidenceTag: evidenceTag }) : [])
+  ];
+
+  for (const { filename: rel, extracted: res } of extractedResults) {
     capabilities.push(...res.capabilities);
     unresolved.push(...(res.unresolved || []));
     permissionGates.push(...(res.permissionGates || []));
@@ -184,8 +328,11 @@ function extractInlineScriptsFromHtml(html) {
  */
 export async function analyzeLiveUrl(targetUrl, options = {}) {
   const maxChunks = options.maxChunks ?? 100;
-  const concurrency = options.concurrency ?? 12;
+  const concurrency = options.concurrency ?? 16;
   const maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024;
+  const useChunkCache = options.useChunkCache !== false;
+  const cacheOpts = { cacheDir: options.cacheDir || '', useDisk: options.useDiskCache !== false };
+  const knownChunkHashes = options.knownChunkHashes && typeof options.knownChunkHashes === 'object' ? options.knownChunkHashes : null;
   const headers = {
     'user-agent': 'webgraft/0.7 (+authorized-analyzer)',
     ...(options.headers || {})
@@ -219,7 +366,22 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const chunkHashes = {};
   const analyzedUrls = [];
   const fetchedChunks = [];
+  const cachedExtractions = [];
   let skippedVendor = 0;
+  let cacheHits = 0;
+  let httpSkippedCacheHits = 0;
+
+  const enqueueDiscoveredChunks = (relChunks, baseForRelFallback) => {
+    for (const relChunk of relChunks || []) {
+      try {
+        const baseForRel = relChunk.startsWith('./') || relChunk.startsWith('../') ? baseForRelFallback : finalPageUrl;
+        const nextUrl = new URL(relChunk, baseForRel).toString();
+        if (!visited.has(nextUrl)) queue.push(nextUrl);
+      } catch {
+        // ignore
+      }
+    }
+  };
 
   // Analyze inline <script> blocks in index.html (catches Webpack 4 / Vue CLI / RuoYi inline chunk hash maps!)
   const inlineScripts = extractInlineScriptsFromHtml(html);
@@ -234,15 +396,19 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     } catch {
       inlineProgram = null;
     }
-    fetchedChunks.push({ filename: inlineName, code: inlineScripts[i], parsedProgram: inlineProgram, evidenceTag: 'bundle' });
-    for (const relChunk of extractChunkImportsFromProgram(inlineProgram)) {
-      try {
-        const nextUrl = new URL(relChunk, finalPageUrl).toString();
-        if (!visited.has(nextUrl)) queue.push(nextUrl);
-      } catch {
-        // ignore
-      }
-    }
+    const inlineImports = extractChunkImportsFromProgram(inlineProgram);
+    fetchedChunks.push({
+      filename: inlineName,
+      code: inlineScripts[i],
+      parsedProgram: inlineProgram,
+      evidenceTag: 'bundle',
+      skipChunkDiscovery: true,
+      contentHash: inlineHash,
+      hasRelImports: RELATIVE_IMPORT_SCAN_RE.test(inlineScripts[i]),
+      hasExports: EXPORT_DECL_SCAN_RE.test(inlineScripts[i]),
+      discoveredImports: inlineImports
+    });
+    enqueueDiscoveredChunks(inlineImports, finalPageUrl);
   }
 
   async function processChunkUrl(scriptUrl) {
@@ -258,6 +424,27 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
       return;
     }
 
+    const shortName = parsedScript.pathname.replace(/^\/+/, '') || 'entry.js';
+
+    // Content-Addressed Incremental Skip: for immutable content-hashed bundler chunks (with no query
+    // cache-buster) whose exact hash was already compiled & cached as standalone, skip BOTH HTTP & AST!
+    if (useChunkCache && knownChunkHashes && !parsedScript.search && isContentHashedChunkPath(parsedScript.pathname)) {
+      const knownHash = knownChunkHashes[shortName] || knownChunkHashes[`${parsedScript.host}/${shortName}`];
+      if (knownHash) {
+        const cached = await getCachedChunkExtraction(knownHash, cacheOpts);
+        if (cached && !cached.hasRelativeImports && !cached.hasExports) {
+          hashParts.push(`${shortName}:${knownHash}`);
+          chunkHashes[shortName] = knownHash;
+          analyzedUrls.push(scriptUrl);
+          cachedExtractions.push({ filename: shortName, extracted: cached.extracted });
+          cacheHits += 1;
+          httpSkippedCacheHits += 1;
+          enqueueDiscoveredChunks(cached.chunkImports, scriptUrl);
+          return;
+        }
+      }
+    }
+
     let res;
     try {
       res = await fetch(scriptUrl, { headers, signal: AbortSignal.timeout(options.chunkTimeoutMs ?? options.timeoutMs ?? 8000) });
@@ -269,11 +456,23 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     const code = await res.text();
     if (Buffer.byteLength(code, 'utf8') > maxChunkBytes) return;
 
-    const shortName = parsedScript.pathname.replace(/^\/+/, '') || 'entry.js';
     const chunkHash = sha256(code);
     hashParts.push(`${shortName}:${chunkHash}`);
     chunkHashes[shortName] = chunkHash;
     analyzedUrls.push(scriptUrl);
+
+    let hasRelImports = RELATIVE_IMPORT_SCAN_RE.test(code);
+    let hasExports = EXPORT_DECL_SCAN_RE.test(code);
+
+    if (useChunkCache && !hasRelImports && !hasExports) {
+      const cached = await getCachedChunkExtraction(chunkHash, cacheOpts);
+      if (cached && !cached.hasRelativeImports && !cached.hasExports) {
+        cachedExtractions.push({ filename: shortName, extracted: cached.extracted });
+        cacheHits += 1;
+        enqueueDiscoveredChunks(cached.chunkImports, scriptUrl);
+        return;
+      }
+    }
 
     let chunkProgram = null;
     try {
@@ -281,29 +480,44 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     } catch {
       chunkProgram = null;
     }
-    fetchedChunks.push({ filename: shortName, code, parsedProgram: chunkProgram, evidenceTag: 'bundle' });
-
-    for (const relChunk of extractChunkImportsFromProgram(chunkProgram)) {
-      try {
-        const baseForRel = relChunk.startsWith('./') || relChunk.startsWith('../') ? scriptUrl : finalPageUrl;
-        const nextUrl = new URL(relChunk, baseForRel).toString();
-        if (!visited.has(nextUrl)) queue.push(nextUrl);
-      } catch {
-        // ignore
+    if (chunkProgram && Array.isArray(chunkProgram.body)) {
+      for (const stmt of chunkProgram.body) {
+        if (stmt.type === 'ImportDeclaration') hasRelImports = true;
+        else if (
+          stmt.type === 'ExportNamedDeclaration' ||
+          stmt.type === 'ExportDefaultDeclaration' ||
+          stmt.type === 'ExportAllDeclaration'
+        ) {
+          hasExports = true;
+        }
       }
     }
+    const discoveredImports = extractChunkImportsFromProgram(chunkProgram);
+    fetchedChunks.push({
+      filename: shortName,
+      code,
+      parsedProgram: chunkProgram,
+      evidenceTag: 'bundle',
+      skipChunkDiscovery: true,
+      contentHash: chunkHash,
+      hasRelImports,
+      hasExports,
+      discoveredImports
+    });
+    enqueueDiscoveredChunks(discoveredImports, scriptUrl);
   }
 
-  // Bounded concurrent BFS waves
-  while (queue.length > 0 && analyzedUrls.length < maxChunks) {
-    queue.sort((a, b) => chunkPriorityScore(b) - chunkPriorityScore(a));
-    const batch = [];
-    const remainingBudget = maxChunks - analyzedUrls.length;
-    while (queue.length > 0 && batch.length < Math.min(concurrency, remainingBudget)) {
+  // Continuous work-stealing worker pool (eliminates head-of-line wave-barrier blocking!)
+  let inFlight = 0;
+  const popNextEligibleUrl = () => {
+    if (analyzedUrls.length + inFlight >= maxChunks || queue.length === 0) return null;
+    if (queue.length > 1) {
+      queue.sort((a, b) => chunkPriorityScore(b) - chunkPriorityScore(a));
+    }
+    while (queue.length > 0 && analyzedUrls.length + inFlight < maxChunks) {
       const next = queue.shift();
       if (!next || visited.has(next)) continue;
       visited.add(next);
-      // Pre-skip vendor URLs without wasting a concurrency slot
       try {
         const u = new URL(next);
         if (!options.allowCrossOrigin && u.origin !== pageOrigin) continue;
@@ -314,14 +528,58 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
       } catch {
         continue;
       }
-      batch.push(next);
+      return next;
     }
-    if (batch.length === 0) break;
-    await Promise.all(batch.map(processChunkUrl));
-  }
+    return null;
+  };
 
-  // Link & extract across all fetched chunks + inline scripts (reuses parsed ASTs, resolves cross-chunk ESM imports!)
-  for (const { filename: shortName, extracted } of extractFromModuleGraph(fetchedChunks, { defaultEvidenceTag: 'bundle' })) {
+  await new Promise((resolve) => {
+    let settled = false;
+    const pump = () => {
+      while (inFlight < concurrency) {
+        const nextUrl = popNextEligibleUrl();
+        if (!nextUrl) break;
+        inFlight += 1;
+        processChunkUrl(nextUrl)
+          .catch(() => {})
+          .finally(() => {
+            inFlight -= 1;
+            pump();
+          });
+      }
+      if (inFlight === 0 && !settled) {
+        settled = true;
+        resolve(undefined);
+      }
+    };
+    pump();
+  });
+
+  // Link & extract across all fetched (uncached) chunks + inline scripts
+  const chunkMetaByName = new Map(fetchedChunks.map((c) => [c.filename, c]));
+  const freshlyExtracted = extractFromModuleGraph(fetchedChunks, { defaultEvidenceTag: 'bundle' });
+  const cacheWrites = [];
+  for (const item of freshlyExtracted) {
+    const meta = chunkMetaByName.get(item.filename);
+    if (useChunkCache && meta?.contentHash && !meta.hasRelImports && !meta.hasExports) {
+      cacheWrites.push(
+        setCachedChunkExtraction(
+          meta.contentHash,
+          {
+            extracted: item.extracted,
+            chunkImports: meta.discoveredImports || [],
+            hasRelativeImports: false,
+            hasExports: false
+          },
+          cacheOpts
+        )
+      );
+    }
+  }
+  if (cacheWrites.length > 0) await Promise.all(cacheWrites);
+
+  const allExtracted = [...cachedExtractions, ...freshlyExtracted];
+  for (const { filename: shortName, extracted } of allExtracted) {
     capabilities.push(...extracted.capabilities);
     unresolved.push(...(extracted.unresolved || []));
     permissionGates.push(...(extracted.permissionGates || []));
@@ -367,6 +625,8 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     chunkHashes,
     chunkCount: analyzedUrls.length,
     discoveredChunks: analyzedUrls.length + truncatedChunks,
+    cacheHits,
+    httpSkippedCacheHits,
     truncatedChunks,
     analyzedUrls,
     skippedVendor

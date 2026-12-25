@@ -16,7 +16,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isMutatingSafety } from '../ir/schema.mjs';
-import { buildAuthHeaders } from './session-store.mjs';
+import { buildAuthHeaders, buildCookieHeaderForUrl } from './session-store.mjs';
 import { detectResponseAnomaly } from './executor.mjs';
 import {
   canUseNativeOsDialog,
@@ -87,8 +87,82 @@ function hasLiveAuthMaterial(session) {
     (Array.isArray(session.cookies) && session.cookies.length > 0) ||
       session.bearerToken ||
       session.csrfToken ||
-      (session.extraHeaders && Object.keys(session.extraHeaders).length > 0)
+      (session.extraHeaders && Object.keys(session.extraHeaders).length > 0) ||
+      (session.queryTokens && Object.keys(session.queryTokens).length > 0)
   );
+}
+
+const TOKEN_HEADER_FALLBACK_KEYS = ['token', 'x-token', 'access-token', 'x-access-token', 'x-auth-token', 'satoken', 'jwt', 'x-jwt'];
+const TOKEN_QUERY_FALLBACK_KEYS = ['token', 'access_token', 'accesstoken', 'auth_token', 'jwt', 'satoken'];
+const CSRF_COOKIE_FALLBACK_KEYS = ['xsrf-token', 'csrftoken', '_csrf', 'csrf_token'];
+
+function lookupCaseInsensitiveMap(mapObj, keyName) {
+  if (!mapObj || typeof mapObj !== 'object' || !keyName) return undefined;
+  const target = String(keyName).toLowerCase();
+  for (const [k, v] of Object.entries(mapObj)) {
+    if (k.toLowerCase() === target && v !== undefined && v !== null && String(v) !== '') {
+      return String(v);
+    }
+  }
+  return undefined;
+}
+
+function lookupScopedCookieValue(session, urlStr, candidateNames = []) {
+  if (!session || !Array.isArray(session.cookies) || session.cookies.length === 0) return undefined;
+  const cookieHeader = buildCookieHeaderForUrl(session.cookies, urlStr, session.origin || '');
+  if (!cookieHeader) return undefined;
+  const pairs = new Map();
+  for (const seg of cookieHeader.split(';')) {
+    const eq = seg.indexOf('=');
+    if (eq <= 0) continue;
+    const k = seg.slice(0, eq).trim().toLowerCase();
+    const v = seg.slice(eq + 1).trim();
+    if (k && v) pairs.set(k, v);
+  }
+  for (const cand of candidateNames) {
+    const hit = pairs.get(String(cand || '').toLowerCase());
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function resolveSessionBindingValue(binding, stepSession, stepUrlObj) {
+  const source = String(binding?.source || 'token');
+  const paramName = String(binding?.paramName || String(binding?.target || '').split('.').pop() || '');
+  if (source === 'step.host') {
+    return stepUrlObj?.host || undefined;
+  }
+  if (!stepSession || typeof stepSession !== 'object') return undefined;
+  const urlStr = stepUrlObj ? stepUrlObj.toString() : stepSession.origin || '';
+
+  if (source === 'csrf') {
+    if (stepSession.csrfToken) return String(stepSession.csrfToken);
+    const cookieVal = lookupScopedCookieValue(stepSession, urlStr, [paramName, ...CSRF_COOKIE_FALLBACK_KEYS]);
+    if (cookieVal) return cookieVal;
+    const hdrVal = lookupCaseInsensitiveMap(stepSession.extraHeaders, paramName);
+    if (hdrVal) return hdrVal;
+    const qVal = lookupCaseInsensitiveMap(stepSession.queryTokens, paramName);
+    if (qVal) return qVal;
+    return undefined;
+  }
+
+  // Default: session auth token (strictly origin-scoped to `stepSession`)
+  const exactQuery = lookupCaseInsensitiveMap(stepSession.queryTokens, paramName);
+  if (exactQuery) return exactQuery;
+  const exactHdr = lookupCaseInsensitiveMap(stepSession.extraHeaders, paramName);
+  if (exactHdr) return exactHdr;
+  if (stepSession.bearerToken) return String(stepSession.bearerToken);
+  for (const k of TOKEN_HEADER_FALLBACK_KEYS) {
+    const v = lookupCaseInsensitiveMap(stepSession.extraHeaders, k);
+    if (v) return v;
+  }
+  for (const k of TOKEN_QUERY_FALLBACK_KEYS) {
+    const v = lookupCaseInsensitiveMap(stepSession.queryTokens, k);
+    if (v) return v;
+  }
+  const exactCookie = lookupScopedCookieValue(stepSession, urlStr, [paramName]);
+  if (exactCookie) return exactCookie;
+  return undefined;
 }
 
 function resolvePathValue(obj, pathStr = '') {
@@ -228,7 +302,7 @@ function replacePathPlaceholder(resolvedPath, pName, value) {
   return resolvedPath.replace(re, encodeURIComponent(String(value)));
 }
 
-function buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs }) {
+function buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs, stepSession = null }) {
   const safeUserArgs = userArgs && typeof userArgs === 'object' && !Array.isArray(userArgs) ? userArgs : {};
   const stepBase = step.origin || defaultBaseUrl;
   if (!stepBase) throw new Error(`Workflow step "${step.stepId}" missing target origin`);
@@ -289,7 +363,24 @@ function buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs 
     }
   }
 
-  // 3. Cross-step data-flow bindings (override defaults)
+  // 2.5. Origin-scoped session plumbing bindings (e.g. query.token, body.csrfToken, body.headers.Domain)
+  const previewStepUrlObj = new URL(isSafeWorkflowStepPath(resolvedPath) ? resolvedPath : '/', stepBase);
+  for (const sb of step.sessionBindings || []) {
+    if (!sb?.target) continue;
+    const resolvedVal = resolveSessionBindingValue(sb, stepSession, previewStepUrlObj);
+    if (resolvedVal === undefined || resolvedVal === null || resolvedVal === '') {
+      throw new Error(
+        `WORKFLOW_AUTH_BINDING_MISSING: Step "${step.stepId}" requires session material (${sb.source || 'token'}) for "${sb.target}", but the authenticated session for "${expectedOrigin}" has none captured.`
+      );
+    }
+    if (sb.target.startsWith('query.')) {
+      queryMap[sb.target.slice(6)] = resolvedVal;
+    } else if (sb.target.startsWith('body.')) {
+      assignBodyField(sb.target.slice(5), resolvedVal);
+    }
+  }
+
+  // 3. Cross-step data-flow bindings (override defaults & session bindings)
   for (const b of step.bindings || []) {
     const resolvedVal = resolvePathValue(stepOutputs[b.fromStep], b.fromPath);
     if (resolvedVal === undefined) {
@@ -367,17 +458,19 @@ function buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs 
 }
 
 async function runSingleWorkflowStep(step, { ir, defaultBaseUrl, userArgs, stepOutputs, primarySession, allSessions }) {
-  const reqSpec = buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs });
-  const stepOrigin = new URL(reqSpec.url).origin;
-  const stepSession = resolveSessionForOrigin(stepOrigin, primarySession, allSessions);
+  const stepBase = step.origin || defaultBaseUrl;
+  if (!stepBase) throw new Error(`Workflow step "${step.stepId}" missing target origin`);
+  const expectedOrigin = new URL(stepBase).origin;
+  const stepSession = resolveSessionForOrigin(expectedOrigin, primarySession, allSessions);
   if (!stepSession || !hasLiveAuthMaterial(stepSession)) {
     return {
       ok: false,
       status: 401,
       error: 'MISSING_ORIGIN_SESSION',
-      message: `No authenticated session available for workflow step "${step.stepId}" origin "${stepOrigin}" (refusing cross-origin credential fallback).`
+      message: `No authenticated session available for workflow step "${step.stepId}" origin "${expectedOrigin}" (refusing cross-origin credential fallback).`
     };
   }
+  const reqSpec = buildWorkflowStepRequest(step, { defaultBaseUrl, userArgs, stepOutputs, stepSession });
 
   const headers = buildAuthHeaders(
     stepSession,
@@ -589,49 +682,98 @@ export async function executeWorkflow({
   const stepSafeSummaries = {};
   const completedSteps = [];
 
-  // Phase A: Execute leading non-mutating steps silently
-  for (const step of preFlightSteps) {
-    let stepRes;
-    try {
-      stepRes = await runSingleWorkflowStep(step, {
-        ir,
-        defaultBaseUrl,
-        userArgs: safeArgs,
-        stepOutputs,
-        primarySession: session,
-        allSessions
-      });
-    } catch (err) {
-      const failRes = {
-        ok: false,
-        error: 'WORKFLOW_PREFLIGHT_STEP_ERROR',
-        workflowId,
-        failedStepId: step.stepId,
-        completedSteps,
-        message: err?.message || String(err),
-        latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
-      };
-      await appendWorkflowAuditLog(auditLogPath, { ts: new Date().toISOString(), event: 'WORKFLOW_FAILED', workflowId, failedStepId: step.stepId, error: failRes.error });
-      return failRes;
+  // Phase A: Execute leading non-mutating steps silently using topological DAG wave parallelism
+  // (independent pre-flight reads execute concurrently via Promise.all; dependent steps wait for
+  //  their upstream `bindings[].fromStepId`; mutating Phase C steps remain strictly sequential!)
+  const preFlightIdSet = new Set(preFlightSteps.map((s) => s.stepId));
+  const remainingPre = preFlightSteps.map((step, order) => {
+    const deps = new Set();
+    for (const b of step.bindings || []) {
+      const depStepId = b?.fromStep || b?.fromStepId;
+      if (depStepId && preFlightIdSet.has(depStepId) && depStepId !== step.stepId) {
+        deps.add(depStepId);
+      }
+    }
+    return { step, order, deps };
+  });
+  const donePreIds = new Set();
+  const MAX_PREFLIGHT_WAVE = 6;
+
+  while (remainingPre.length > 0) {
+    const readyWave = [];
+    for (let i = 0; i < remainingPre.length && readyWave.length < MAX_PREFLIGHT_WAVE; i++) {
+      let allDepsDone = true;
+      for (const dep of remainingPre[i].deps) {
+        if (!donePreIds.has(dep)) {
+          allDepsDone = false;
+          break;
+        }
+      }
+      if (allDepsDone) {
+        readyWave.push(remainingPre[i]);
+      }
+    }
+    // Guard against malformed cyclic bindings: fall back to executing the next step in recorded order
+    if (readyWave.length === 0) {
+      readyWave.push(remainingPre[0]);
+    }
+    const readySet = new Set(readyWave);
+    for (let i = remainingPre.length - 1; i >= 0; i--) {
+      if (readySet.has(remainingPre[i])) remainingPre.splice(i, 1);
     }
 
-    if (!stepRes.ok) {
-      const failRes = {
-        ok: false,
-        error: stepRes.error || 'WORKFLOW_STEP_FAILED',
-        workflowId,
-        failedStepId: step.stepId,
-        status: stepRes.status,
-        completedSteps,
-        message: stepRes.message || `Pre-flight step "${step.stepId}" failed`,
-        latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
-      };
-      await appendWorkflowAuditLog(auditLogPath, { ts: new Date().toISOString(), event: 'WORKFLOW_FAILED', workflowId, failedStepId: step.stepId, error: failRes.error });
-      return failRes;
+    const waveResults = await Promise.all(
+      readyWave.map(async ({ step }) => {
+        try {
+          const stepRes = await runSingleWorkflowStep(step, {
+            ir,
+            defaultBaseUrl,
+            userArgs: safeArgs,
+            stepOutputs,
+            primarySession: session,
+            allSessions
+          });
+          return { step, stepRes, thrown: null };
+        } catch (err) {
+          return { step, stepRes: null, thrown: err };
+        }
+      })
+    );
+
+    // Process results in deterministic recorded order and fail closed on the first failure
+    for (const { step, stepRes, thrown } of waveResults) {
+      if (thrown) {
+        const failRes = {
+          ok: false,
+          error: 'WORKFLOW_PREFLIGHT_STEP_ERROR',
+          workflowId,
+          failedStepId: step.stepId,
+          completedSteps,
+          message: thrown?.message || String(thrown),
+          latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+        };
+        await appendWorkflowAuditLog(auditLogPath, { ts: new Date().toISOString(), event: 'WORKFLOW_FAILED', workflowId, failedStepId: step.stepId, error: failRes.error });
+        return failRes;
+      }
+      if (!stepRes.ok) {
+        const failRes = {
+          ok: false,
+          error: stepRes.error || 'WORKFLOW_STEP_FAILED',
+          workflowId,
+          failedStepId: step.stepId,
+          status: stepRes.status,
+          completedSteps,
+          message: stepRes.message || `Pre-flight step "${step.stepId}" failed`,
+          latencyMs: Math.round((performance.now() - startedAt) * 10) / 10
+        };
+        await appendWorkflowAuditLog(auditLogPath, { ts: new Date().toISOString(), event: 'WORKFLOW_FAILED', workflowId, failedStepId: step.stepId, error: failRes.error });
+        return failRes;
+      }
+      donePreIds.add(step.stepId);
+      stepOutputs[step.stepId] = stepRes.output;
+      stepSafeSummaries[step.stepId] = stepRes.isHtmlOutput ? stepRes.redactedSummary : stepRes.output;
+      completedSteps.push({ stepId: step.stepId, safety: step.safety, status: stepRes.status });
     }
-    stepOutputs[step.stepId] = stepRes.output;
-    stepSafeSummaries[step.stepId] = stepRes.isHtmlOutput ? stepRes.redactedSummary : stepRes.output;
-    completedSteps.push({ stepId: step.stepId, safety: step.safety, status: stepRes.status });
   }
 
   // Phase B: Single collapsed fail-closed human approval before ANY mutating step fires

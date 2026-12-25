@@ -500,6 +500,40 @@ export function evaluateCapabilityAccess(cap, principal = null, { authCaptured =
 }
 
 /**
+ * Per-IR domain lookup index so buildResolutionPlan runs in O(1) instead of O(N) per candidate.
+ * @type {WeakMap<object, { len: number, firstId: string, lastId: string, healLen: number, byDomain: Map<string, any[]> }>}
+ */
+const DOMAIN_LOOKUP_CACHE = new WeakMap();
+
+function getDomainReadLookups(ir, domain) {
+  const caps = ir?.capabilities || [];
+  const len = caps.length;
+  const firstId = caps[0]?.id || '';
+  const lastId = caps[len - 1]?.id || '';
+  const healLen = ir?.healHistory?.length || 0;
+  let cached = ir && typeof ir === 'object' ? DOMAIN_LOOKUP_CACHE.get(ir) : null;
+  if (!cached || cached.len !== len || cached.firstId !== firstId || cached.lastId !== lastId || cached.healLen !== healLen) {
+    /** @type {Map<string, any[]>} */
+    const byDomain = new Map();
+    for (let i = 0; i < len; i++) {
+      const c = caps[i];
+      if (isMutatingSafety(c.safety) || isSystemPlumbingCapability(c)) continue;
+      if (Object.keys(c.pathParams || {}).length > 0) continue;
+      const d = inferLogicalDomain(c);
+      let arr = byDomain.get(d);
+      if (!arr) {
+        arr = [];
+        byDomain.set(d, arr);
+      }
+      arr.push(c);
+    }
+    cached = { len, firstId, lastId, healLen, byDomain };
+    if (ir && typeof ir === 'object') DOMAIN_LOOKUP_CACHE.set(ir, cached);
+  }
+  return cached.byDomain.get(domain) || [];
+}
+
+/**
  * Find companion READ lookup capabilities in the same domain that can auto-resolve a missing ID
  * (e.g. before orders.approveOrder(id), suggest orders.listOrders / orders.searchOrders).
  */
@@ -510,12 +544,8 @@ export function buildResolutionPlan(ir, cap, missingRequired = []) {
   if (!missingPathKey) return null;
 
   const domain = inferLogicalDomain(cap);
-  const lookupCaps = (ir?.capabilities || []).filter((c) => {
-    if (c.id === cap.id || isMutatingSafety(c.safety) || isSystemPlumbingCapability(c)) return false;
-    if (c.access?.status === 'OUT_OF_SCOPE') return false;
-    if (inferLogicalDomain(c) !== domain) return false;
-    return Object.keys(c.pathParams || {}).length === 0;
-  });
+  const domainReadCaps = getDomainReadLookups(ir, domain);
+  const lookupCaps = domainReadCaps.filter((c) => c.id !== cap.id && c.access?.status !== 'OUT_OF_SCOPE');
 
   if (lookupCaps.length === 0) return null;
   const primary = lookupCaps.find((c) => c.method === 'GET') || lookupCaps[0];
@@ -551,6 +581,7 @@ export function buildTaskFeasibilityAdvisory({
   if (!cap) {
     const queryableHints = [];
     for (const app of apps) {
+      if (queryableHints.length >= 5) break;
       for (const c of app.ir?.capabilities || []) {
         if (isSystemPlumbingCapability(c) || isMutatingSafety(c.safety)) continue;
         if (c.access?.status === 'OUT_OF_SCOPE') continue;
@@ -560,6 +591,7 @@ export function buildTaskFeasibilityAdvisory({
           capabilityId: c.id,
           title: c.businessTitle || humanizeCapability(c).title
         });
+        if (queryableHints.length >= 5) break;
       }
     }
     return {

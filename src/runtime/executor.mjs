@@ -24,6 +24,25 @@ import { resolveLocale } from './locale.mjs';
 const SIGNATURE_OR_WAF_RE = /\b(sign|signature|x-sign|nonce|hmac|sm4|aes|encrypt|encrypted|anti[-_]?replay|browser[-_\s]?context|waf|cors)\b/i;
 const BINARY_CONTENT_TYPE_RE = /^(application\/(pdf|octet-stream|zip|gzip|vnd\.ms-excel|vnd\.openxmlformats-officedocument\.|msword)|image\/|audio\/|video\/)/i;
 
+/** @type {WeakMap<object, { len: number, firstId: string, lastId: string, byId: Map<string, any> }>} */
+const CAP_BY_ID_CACHE = new WeakMap();
+
+export function findCapabilityById(ir, capabilityId) {
+  const caps = ir?.capabilities || [];
+  if (!ir || typeof ir !== 'object') return caps.find((c) => c.id === capabilityId);
+  const len = caps.length;
+  const firstId = caps[0]?.id || '';
+  const lastId = caps[len - 1]?.id || '';
+  let cached = CAP_BY_ID_CACHE.get(ir);
+  if (!cached || cached.len !== len || cached.firstId !== firstId || cached.lastId !== lastId) {
+    const byId = new Map();
+    for (let i = 0; i < len; i++) byId.set(caps[i].id, caps[i]);
+    cached = { len, firstId, lastId, byId };
+    CAP_BY_ID_CACHE.set(ir, cached);
+  }
+  return cached.byId.get(capabilityId);
+}
+
 let sharedPageFetchPool = null;
 function getSharedPageFetchPool() {
   if (!sharedPageFetchPool) {
@@ -817,7 +836,7 @@ export async function executeCapability({
   onRefreshAuth = null,
   auditLogPath = null
 }) {
-  const cap = (ir.capabilities || []).find((c) => c.id === capabilityId);
+  const cap = findCapabilityById(ir, capabilityId);
   if (!cap) {
     return { ok: false, error: 'CAPABILITY_NOT_FOUND', message: `Unknown capability "${capabilityId}"` };
   }
@@ -1523,18 +1542,49 @@ export async function executeCapability({
 
 /**
  * Full Readiness Verification pass:
- * - Safely smoke-tests zero-param READ capabilities
+ * - Safely smoke-tests zero-param READ capabilities using bounded concurrency (adaptive 429 backoff)
  * - Harvests real sample IDs from list responses (e.g. ORD-1001) to also verify parameterized READ detail endpoints
  * - NEVER touches WRITE / DANGEROUS_WRITE endpoints (marks them APPROVAL_REQUIRED)
  * - Classifies every capability with an honest readiness status
  */
-export async function verifyReadCapabilities({ ir, session = null, limit = 25 }) {
+export async function verifyReadCapabilities({ ir, session = null, limit = 25, concurrency = 8 }) {
   const observedIdsByResource = new Map();
   let discoveredPrincipal = session?.principal ? { ...session.principal } : null;
   const checks = [];
   let tested = 0;
+  let maxWorkers = Math.max(1, Math.min(16, Number(concurrency) || 8));
+  let rateLimited = false;
+
+  /**
+   * Execute probe tasks with bounded concurrency, adaptive 429 throttle, and deterministic result ordering.
+   * @template T, R
+   * @param {T[]} items
+   * @param {(item: T) => Promise<R>} workerFn
+   * @returns {Promise<R[]>}
+   */
+  const runProbePool = async (items, workerFn) => {
+    if (items.length === 0) return [];
+    /** @type {R[]} */
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workerCount = Math.min(rateLimited ? 1 : maxWorkers, items.length);
+    const runWorker = async (workerIdx) => {
+      while (true) {
+        if (rateLimited && workerIdx > 0) return;
+        const idx = cursor++;
+        if (idx >= items.length) return;
+        if (rateLimited && idx > 0) {
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        results[idx] = await workerFn(items[idx]);
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, (_, workerIdx) => runWorker(workerIdx)));
+    return results;
+  };
 
   // Pass 1: Zero-param READ endpoints (and harvest real sample IDs + user identity/permissions)
+  const pass1Caps = [];
   for (const cap of ir.capabilities || []) {
     if (isMutatingSafety(cap.safety)) {
       cap.readiness = 'APPROVAL_REQUIRED';
@@ -1546,6 +1596,10 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
       continue;
     }
     tested += 1;
+    pass1Caps.push(cap);
+  }
+
+  const pass1Results = await runProbePool(pass1Caps, async (cap) => {
     const res = await executeCapability({
       ir,
       capabilityId: cap.id,
@@ -1553,6 +1607,14 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
       session,
       autoHeal: false
     });
+    if (res.httpStatus === 429 || res.anomaly?.kind === 'ANTI_BOT_OR_RATE_LIMIT') {
+      rateLimited = true;
+      maxWorkers = 1;
+    }
+    return { cap, res };
+  });
+
+  for (const { cap, res } of pass1Results) {
     cap.verified = res.ok;
     cap.lastLatencyMs = res.latencyMs;
     if (res.contentType) cap.responseContentType = res.contentType;
@@ -1594,6 +1656,7 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
   }
 
   // Pass 2: Parameterized READ endpoints (verify using harvested sample IDs if available!)
+  const pass2Tasks = [];
   for (const cap of ir.capabilities || []) {
     if (cap.safety !== 'READ' || Object.keys(cap.pathParams || {}).length === 0) continue;
     const domain = cap.id.split('.')[0];
@@ -1601,73 +1664,98 @@ export async function verifyReadCapabilities({ ir, session = null, limit = 25 })
     const sampleId = observedIdsByResource.get(domain);
     if (pathKeys.length === 1 && sampleId && tested < limit) {
       tested += 1;
-      const res = await executeCapability({
-        ir,
-        capabilityId: cap.id,
-        args: { [pathKeys[0]]: sampleId },
-        session,
-        autoHeal: false
-      });
-      cap.verified = res.ok;
-      cap.lastLatencyMs = res.latencyMs;
-      cap.readiness = res.ok
-        ? 'VERIFIED_READY'
-        : res.anomaly?.kind === 'AUTH_EXPIRED'
-          ? 'AUTH_REQUIRED'
-          : res.anomaly?.kind === 'FORBIDDEN'
-            ? 'FORBIDDEN'
-            : 'FAILED';
-      checks.push({
-        id: cap.id,
-        method: cap.method,
-        path: cap.pathTemplate,
-        sampleUsed: { [pathKeys[0]]: sampleId },
-        readiness: cap.readiness,
-        ok: res.ok,
-        httpStatus: res.httpStatus,
-        anomaly: res.anomaly?.kind || null,
-        latencyMs: res.latencyMs
-      });
+      pass2Tasks.push({ cap, paramKey: pathKeys[0], sampleId });
     } else {
       cap.readiness = 'NEEDS_PARAMS';
     }
   }
 
+  const pass2Results = await runProbePool(pass2Tasks, async (task) => {
+    const res = await executeCapability({
+      ir,
+      capabilityId: task.cap.id,
+      args: { [task.paramKey]: task.sampleId },
+      session,
+      autoHeal: false
+    });
+    if (res.httpStatus === 429 || res.anomaly?.kind === 'ANTI_BOT_OR_RATE_LIMIT') {
+      rateLimited = true;
+      maxWorkers = 1;
+    }
+    return { ...task, res };
+  });
+
+  for (const { cap, paramKey, sampleId, res } of pass2Results) {
+    cap.verified = res.ok;
+    cap.lastLatencyMs = res.latencyMs;
+    cap.readiness = res.ok
+      ? 'VERIFIED_READY'
+      : res.anomaly?.kind === 'AUTH_EXPIRED'
+        ? 'AUTH_REQUIRED'
+        : res.anomaly?.kind === 'FORBIDDEN'
+          ? 'FORBIDDEN'
+          : 'FAILED';
+    checks.push({
+      id: cap.id,
+      method: cap.method,
+      path: cap.pathTemplate,
+      sampleUsed: { [paramKey]: sampleId },
+      readiness: cap.readiness,
+      ok: res.ok,
+      httpStatus: res.httpStatus,
+      anomaly: res.anomaly?.kind || null,
+      latencyMs: res.latencyMs
+    });
+  }
+
   // Pass 3: READ_POST capabilities
+  const pass3Caps = [];
   for (const cap of ir.capabilities || []) {
     if (cap.safety === 'READ_POST' && !cap.readiness) {
       if (tested < limit) {
         tested += 1;
-        const res = await executeCapability({
-          ir,
-          capabilityId: cap.id,
-          args: {},
-          session,
-          autoHeal: false
-        });
-        cap.verified = res.ok;
-        cap.lastLatencyMs = res.latencyMs;
-        cap.readiness = res.ok
-          ? 'VERIFIED_READY'
-          : res.anomaly?.kind === 'AUTH_EXPIRED'
-            ? 'AUTH_REQUIRED'
-            : res.anomaly?.kind === 'FORBIDDEN'
-              ? 'FORBIDDEN'
-              : 'NEEDS_PARAMS';
-        checks.push({
-          id: cap.id,
-          method: cap.method,
-          path: cap.pathTemplate,
-          readiness: cap.readiness,
-          ok: res.ok,
-          httpStatus: res.httpStatus,
-          anomaly: res.anomaly?.kind || null,
-          latencyMs: res.latencyMs
-        });
+        pass3Caps.push(cap);
       } else {
         cap.readiness = 'NEEDS_PARAMS';
       }
     }
+  }
+
+  const pass3Results = await runProbePool(pass3Caps, async (cap) => {
+    const res = await executeCapability({
+      ir,
+      capabilityId: cap.id,
+      args: {},
+      session,
+      autoHeal: false
+    });
+    if (res.httpStatus === 429 || res.anomaly?.kind === 'ANTI_BOT_OR_RATE_LIMIT') {
+      rateLimited = true;
+      maxWorkers = 1;
+    }
+    return { cap, res };
+  });
+
+  for (const { cap, res } of pass3Results) {
+    cap.verified = res.ok;
+    cap.lastLatencyMs = res.latencyMs;
+    cap.readiness = res.ok
+      ? 'VERIFIED_READY'
+      : res.anomaly?.kind === 'AUTH_EXPIRED'
+        ? 'AUTH_REQUIRED'
+        : res.anomaly?.kind === 'FORBIDDEN'
+          ? 'FORBIDDEN'
+          : 'NEEDS_PARAMS';
+    checks.push({
+      id: cap.id,
+      method: cap.method,
+      path: cap.pathTemplate,
+      readiness: cap.readiness,
+      ok: res.ok,
+      httpStatus: res.httpStatus,
+      anomaly: res.anomaly?.kind || null,
+      latencyMs: res.latencyMs
+    });
   }
 
   if (discoveredPrincipal && session) {

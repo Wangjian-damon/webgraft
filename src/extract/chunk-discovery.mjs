@@ -9,27 +9,60 @@ import { unwrapExpr, getStaticString, getPropertyKeyName, walkAst } from './ast-
 export function extractWebpackChunkMaps(program) {
   const discovered = new Set();
   const scopedObjects = new Map(); // fnNode | 'program' -> Map<name, ObjectExpression>
+  const candidates = [];
 
+  function hasTrailingJsLiteral(node, depth = 0) {
+    if (!node || depth > 8) return false;
+    const n = unwrapExpr(node);
+    if (!n) return false;
+    const s = getStaticString(n);
+    if (s !== null) return /\.(?:async\.)?js$/i.test(s);
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      return hasTrailingJsLiteral(n.right, depth + 1);
+    }
+    return false;
+  }
+
+  // Single fused walk: collect scoped object literals AND candidate chunk expressions
   walkAst(program, (node, ctx) => {
-    const scopeKey = ctx.fnStack?.[ctx.fnStack.length - 1] || 'program';
-    if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.init) {
-      const init = unwrapExpr(node.init);
-      if (init?.type === 'ObjectExpression' && (init.properties?.length || 0) > 0) {
-        if (!scopedObjects.has(scopeKey)) scopedObjects.set(scopeKey, new Map());
-        scopedObjects.get(scopeKey).set(node.id.name, init);
+    const t = node.type;
+    if (t === 'VariableDeclarator') {
+      if (node.id?.type === 'Identifier' && node.init) {
+        const init = unwrapExpr(node.init);
+        if (init?.type === 'ObjectExpression' && (init.properties?.length || 0) > 0) {
+          const scopeKey = ctx.fnStack?.[ctx.fnStack.length - 1] || 'program';
+          if (!scopedObjects.has(scopeKey)) scopedObjects.set(scopeKey, new Map());
+          scopedObjects.get(scopeKey).set(node.id.name, init);
+        }
       }
-    } else if (
-      node.type === 'AssignmentExpression' &&
-      node.left?.type === 'Identifier' &&
-      node.right
-    ) {
-      const right = unwrapExpr(node.right);
-      if (right?.type === 'ObjectExpression' && (right.properties?.length || 0) > 0) {
-        if (!scopedObjects.has(scopeKey)) scopedObjects.set(scopeKey, new Map());
-        scopedObjects.get(scopeKey).set(node.left.name, right);
+    } else if (t === 'AssignmentExpression') {
+      if (node.left?.type === 'Identifier' && node.right) {
+        const right = unwrapExpr(node.right);
+        if (right?.type === 'ObjectExpression' && (right.properties?.length || 0) > 0) {
+          const scopeKey = ctx.fnStack?.[ctx.fnStack.length - 1] || 'program';
+          if (!scopedObjects.has(scopeKey)) scopedObjects.set(scopeKey, new Map());
+          scopedObjects.get(scopeKey).set(node.left.name, right);
+        }
+      }
+    } else if (t === 'BinaryExpression' && node.operator === '+') {
+      if (hasTrailingJsLiteral(node.right)) {
+        candidates.push({ kind: 'bin', node, fnStack: ctx.fnStack ? [...ctx.fnStack] : [] });
+      }
+    } else if (t === 'TemplateLiteral' && node.expressions?.length > 0) {
+      const lastQuasi = node.quasis?.[node.quasis.length - 1];
+      const tail = lastQuasi?.value?.cooked ?? lastQuasi?.value?.raw ?? '';
+      if (/\.(?:async\.)?js$/i.test(tail)) {
+        candidates.push({ kind: 'tpl', node, fnStack: ctx.fnStack ? [...ctx.fnStack] : [] });
+      }
+    } else if (t === 'ConditionalExpression') {
+      const cons = getStaticString(node.consequent);
+      if (cons && /\.(?:async\.)?js$/i.test(cons)) {
+        candidates.push({ kind: 'cond', node, fnStack: ctx.fnStack ? [...ctx.fnStack] : [] });
       }
     }
   });
+
+  if (candidates.length === 0) return [];
 
   function resolveObjectNode(rawNode, ctx = null) {
     const o = unwrapExpr(rawNode);
@@ -230,16 +263,17 @@ export function extractWebpackChunkMaps(program) {
     }
   }
 
-  walkAst(program, (node, ctx) => {
-    if (node.type === 'BinaryExpression' && node.operator === '+') {
-      inspectChunkParts(flattenAdd(node), ctx);
-    } else if (node.type === 'TemplateLiteral' && node.expressions?.length > 0) {
-      inspectChunkParts(flattenTemplate(node), ctx);
-    } else if (node.type === 'ConditionalExpression') {
+  for (const cand of candidates) {
+    const ctx = { fnStack: cand.fnStack };
+    if (cand.kind === 'bin') {
+      inspectChunkParts(flattenAdd(cand.node), ctx);
+    } else if (cand.kind === 'tpl') {
+      inspectChunkParts(flattenTemplate(cand.node), ctx);
+    } else if (cand.kind === 'cond') {
       // Direct full-path ternary emitted by Webpack 5 / Rsbuild for 1-2 async chunks:
       // e === 483 ? "static/js/async/483.a1b2c3d4.js" : ...
       const fullMap = extractConditionalMap(
-        node,
+        cand.node,
         (v) => /^(?:\.?\/)?(?:static\/js|js|chunks|assets)\/(?:async\/)?[a-zA-Z0-9_.-]+\.(?:async\.)?js$/i.test(v)
       );
       if (fullMap) {
@@ -248,7 +282,7 @@ export function extractWebpackChunkMaps(program) {
         }
       }
     }
-  });
+  }
 
   return [...discovered];
 }

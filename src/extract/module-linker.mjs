@@ -330,7 +330,7 @@ function indexProgramExports(program, code, fileKey) {
  * API path constants, GraphQL fragments, and transitive TypeScript interfaces/type aliases)
  * and run `extractFromCode` once per file reusing parsed ASTs.
  *
- * @param {Array<{ filename: string, code: string, evidenceTag?: string, gateSource?: string, parsedProgram?: any }>} fileEntries
+ * @param {Array<{ filename: string, code: string, evidenceTag?: string, gateSource?: string, parsedProgram?: any, skipChunkDiscovery?: boolean }>} fileEntries
  * @param {{ defaultEvidenceTag?: string }} [options]
  */
 export function extractFromModuleGraph(fileEntries, options = {}) {
@@ -583,7 +583,8 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
       evidenceTag: entry.evidenceTag || options.defaultEvidenceTag || 'bundle',
       gateSource: entry.gateSource,
       parsedProgram: entry.parsedProgram || undefined,
-      externalBindings: externalBindings || undefined
+      externalBindings: externalBindings || undefined,
+      skipChunkDiscovery: Boolean(entry.skipChunkDiscovery)
     });
     results.push({ filename: entry.filename, extracted });
   }

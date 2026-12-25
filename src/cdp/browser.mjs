@@ -5,9 +5,18 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { extractPrincipalFromPayload, mergePrincipals } from '../runtime/capability-graph.mjs';
 import { buildCookieHeaderForUrl } from '../runtime/session-store.mjs';
+import { collapseDynamicPathSegments, computeInformativeResponseShape } from '../runtime/path-collapse.mjs';
+import { extractSessionSecretValues, scrubKnownSecretsFromPath } from '../ir/secret-scan.mjs';
 import { extractFromCode } from '../extract/ast-extractor.mjs';
 import { isVendorFilename } from '../extract/bundle-loader.mjs';
 import { connectWebSocket } from './ws-client.mjs';
+import {
+  AUTO_CONNECT_SETUP,
+  normalizeBrowserUrl,
+  probeChromeAttach,
+  resolveChromeHttpEndpoint,
+  rewriteDebuggerWsUrl
+} from './discovery.mjs';
 import {
   classifyEnvelopeResponseStatus,
   sanitizeExampleValue,
@@ -16,6 +25,15 @@ import {
   extractLowcodeDataSourceCandidates
 } from './lowcode.mjs';
 export { connectRawWebSocket, CdpConnection } from './ws-client.mjs';
+export {
+  AUTO_CONNECT_SETUP,
+  getDefaultChromeUserDataDirs,
+  normalizeBrowserUrl,
+  probeChromeAttach,
+  readDevToolsActivePort,
+  resolveChromeHttpEndpoint,
+  rewriteDebuggerWsUrl
+} from './discovery.mjs';
 export {
   classifyEnvelopeResponseStatus,
   sanitizeExampleValue,
@@ -212,62 +230,263 @@ function wireTargetLifecycle(
 }
 
 /**
- * Attach to an already-running Chrome instance launched with --remote-debugging-port=<port>.
+ * Attach to an already-running Chrome instance via:
+ *  - Explicit port (`port: 9222`, launched with `--remote-debugging-port=<port>`),
+ *  - Chrome 146+ auto-connect (`port: 'auto'`, reads `DevToolsActivePort` from `chrome://inspect/#remote-debugging`,
+ *    supporting both HTTP `/json/list` and direct browser-WS `Target.getTargets` when HTTP JSON endpoints are disabled),
+ *  - Remote/container/WSL endpoint (`browserUrl: 'http://172.17.0.1:9222'` or `WEBGRAFT_BROWSER_URL`).
+ *
  * Uses non-pausing Network-only attach (no waitForDebuggerOnStart freeze, no unnecessary Page/Runtime domain flood)
  * so business pages with about:srcdoc sandboxes and micro-frontend iframes never stall.
- * Supports `forcePageLevel: true` as automatic fallback if browser-level WS disconnects or stalls.
+ * Strictly enforces fail-closed `targetUrlMatch` (throws `CDP_TARGET_TAB_NOT_FOUND` rather than hijacking unrelated tabs).
  * Never closes or kills the user's browser on close().
+ * @param {{
+ *   port?: number | 'auto',
+ *   browserUrl?: string,
+ *   userDataDir?: string,
+ *   targetUrlMatch?: string,
+ *   forcePageLevel?: boolean,
+ *   waitForDebuggerOnStart?: boolean,
+ *   allowBlankFallback?: boolean
+ * }} [options]
  */
 export async function attachCdpBrowser({
-  port = 9222,
+  port = /** @type {number | 'auto'} */ (9222),
+  browserUrl = '',
+  userDataDir = '',
   targetUrlMatch = '',
   forcePageLevel = false,
   waitForDebuggerOnStart = false,
   allowBlankFallback = false
 } = {}) {
-  const [listRes, verRes] = await Promise.all([
-    fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(4000) }),
-    forcePageLevel
-      ? Promise.resolve(null)
-      : fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) }).catch(() => null)
-  ]);
-  if (!listRes.ok) {
-    throw new Error(`Could not query Chrome debugging endpoint on port ${port} (${listRes.status})`);
-  }
-  const targets = await listRes.json();
   const isDebuggableHttpTarget = (t) => {
     const u = String(t?.url || '');
     if (/^(devtools|chrome|chrome-extension|edge):\/\//i.test(u)) return false;
     return t.type === 'page' || t.type === 'iframe';
   };
-  const pages = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl && isDebuggableHttpTarget(t));
-  let chosen = null;
-  if (targetUrlMatch) {
-    chosen = pages.find((t) => String(t.url || '').includes(targetUrlMatch)) || null;
-    if (!chosen && allowBlankFallback) {
-      chosen = pages.find((t) => isSandboxBlankUrl(t.url) || /^chrome:\/\/newtab/i.test(String(t.url || ''))) || null;
+
+  const selectTargetTab = (pages, endpointLabel) => {
+    let chosen = null;
+    if (targetUrlMatch) {
+      chosen = pages.find((t) => String(t.url || '').includes(targetUrlMatch)) || null;
+      if (!chosen && allowBlankFallback) {
+        chosen = pages.find((t) => isSandboxBlankUrl(t.url) || /^chrome:\/\/newtab/i.test(String(t.url || ''))) || null;
+      }
+      if (!chosen) {
+        const openTabs = pages.map((p) => {
+          try {
+            return new URL(String(p.url || '')).origin;
+          } catch {
+            return String(p.url || 'unknown');
+          }
+        });
+        /** @type {Error & { code?: string }} */
+        const err = new Error(
+          `CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching "${targetUrlMatch}" on ${endpointLabel} (refusing to attach to unrelated tabs: [${openTabs.join(', ') || 'none'}]). Open the target portal tab first or pass --navigate <url>.`
+        );
+        err.code = 'CDP_TARGET_TAB_NOT_FOUND';
+        throw err;
+      }
+    } else {
+      chosen = pages[0] || null;
     }
     if (!chosen) {
-      const openTabs = pages.map((p) => {
-        try {
-          return new URL(String(p.url || '')).origin;
-        } catch {
-          return String(p.url || 'unknown');
-        }
-      });
-      /** @type {Error & { code?: string }} */
-      const err = new Error(
-        `CDP_TARGET_TAB_NOT_FOUND: No open Chrome tab matching "${targetUrlMatch}" on port ${port} (refusing to attach to unrelated tabs: [${openTabs.join(', ') || 'none'}]). Open the target portal tab first or pass --navigate <url>.`
+      throw new Error(`No debuggable Chrome page tab found on ${endpointLabel}`);
+    }
+    return chosen;
+  };
+
+  const attachViaBrowserWebSocket = async ({
+    browserWsUrl,
+    targets,
+    chosen,
+    endpointLabel,
+    resolvedPort,
+    resolvedBrowserUrl,
+    autoConnected = false,
+    directBrowserWsOnly = false
+  }) => {
+    const cdp = await connectWebSocket(browserWsUrl);
+    try {
+      let resolvedTargets = targets;
+      let resolvedChosen = chosen;
+      if (!resolvedTargets) {
+        const res = await cdp.send('Target.getTargets', {}, undefined, { timeoutMs: 4000 });
+        resolvedTargets = (res?.targetInfos || []).map((t) => ({
+          id: t.targetId,
+          type: t.type,
+          url: t.url || ''
+        }));
+      }
+      if (!resolvedChosen) {
+        const pages = resolvedTargets.filter((t) => t.type === 'page' && isDebuggableHttpTarget(t));
+        resolvedChosen = selectTargetTab(pages, endpointLabel);
+      }
+
+      const attachedSessions = new Set();
+      const attachedTargetIds = new Map();
+      const attachingTargetIds = new Set();
+      wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, attachingTargetIds, { waitForDebuggerOnStart });
+
+      // Attach primary page target once (Network-only; Runtime.evaluate works without Runtime.enable)
+      attachingTargetIds.add(resolvedChosen.id);
+      let primarySid;
+      try {
+        const attached = await cdp.send('Target.attachToTarget', { targetId: resolvedChosen.id, flatten: true }, undefined, {
+          timeoutMs: 4000
+        });
+        primarySid = attached.sessionId;
+        attachedSessions.add(primarySid);
+        attachedTargetIds.set(resolvedChosen.id, primarySid);
+      } finally {
+        attachingTargetIds.delete(resolvedChosen.id);
+      }
+      await cdp.send('Network.enable', {}, primarySid, { timeoutMs: 3000 }).catch(() => {});
+      await sendAutoAttach(cdp, primarySid, { scope: 'page', waitForDebuggerOnStart });
+
+      // Also attach other open page/iframe targets (skipping about:srcdoc sandboxes)
+      const siblingTargets = resolvedTargets.filter(
+        (t) => t.id !== resolvedChosen.id && isDebuggableHttpTarget(t) && !isSandboxBlankUrl(t.url)
       );
-      err.code = 'CDP_TARGET_TAB_NOT_FOUND';
+      await Promise.allSettled(
+        siblingTargets.slice(0, 20).map(async (t) => {
+          if (attachedTargetIds.has(t.id) || attachingTargetIds.has(t.id)) return;
+          attachingTargetIds.add(t.id);
+          try {
+            const attached = await cdp.send('Target.attachToTarget', { targetId: t.id, flatten: true }, undefined, {
+              timeoutMs: 3000
+            });
+            if (attached?.sessionId) {
+              attachedSessions.add(attached.sessionId);
+              attachedTargetIds.set(t.id, attached.sessionId);
+              await initChildTargetSession(cdp, attached.sessionId, false, t.type || 'iframe', t.url || '', {
+                waitForDebuggerOnStart
+              });
+            }
+          } finally {
+            attachingTargetIds.delete(t.id);
+          }
+        })
+      );
+
+      // Watch future tabs at browser level (pages only — iframes are already watched per page session)
+      await sendAutoAttach(cdp, undefined, { scope: 'browser', waitForDebuggerOnStart });
+
+      return {
+        cdp,
+        sessionId: primarySid,
+        attachedSessions,
+        attached: true,
+        browserLevel: true,
+        autoConnected,
+        directBrowserWsOnly,
+        resolvedPort,
+        resolvedBrowserUrl,
+        pageUrl: resolvedChosen.url,
+        async navigate(url) {
+          await cdp.send('Page.navigate', { url }, primarySid, { timeoutMs: 5000 });
+          await new Promise((r) => setTimeout(r, 800));
+        },
+        async evaluate(expression, { timeoutMs = 4000 } = {}) {
+          const evalRes = await cdp.send(
+            'Runtime.evaluate',
+            { expression, awaitPromise: true, returnByValue: true },
+            primarySid,
+            { timeoutMs }
+          );
+          if (evalRes.exceptionDetails) throw new Error(`Browser eval error: ${evalRes.exceptionDetails.text}`);
+          return evalRes.result?.value;
+        },
+        async getCookies(urls, { timeoutMs = 4000 } = {}) {
+          const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, primarySid, { timeoutMs });
+          return cookies || [];
+        },
+        async close() {
+          cdp.close();
+        }
+      };
+    } catch (err) {
+      cdp.close();
       throw err;
     }
+  };
+
+  let httpBaseUrl = '';
+  let endpointLabel = '';
+  let resolvedPort = typeof port === 'number' ? port : undefined;
+  let resolvedBrowserUrl = '';
+  let autoConnected = false;
+  let discoveredBrowserWsUrl = '';
+
+  const explicitBrowserUrl = String(browserUrl || '').trim();
+  const isAutoMode = String(port || '').toLowerCase() === 'auto';
+  const envBrowserUrl = !explicitBrowserUrl && isAutoMode ? String(process.env.WEBGRAFT_BROWSER_URL || '').trim() : '';
+  const effectiveBrowserUrl = explicitBrowserUrl || envBrowserUrl;
+
+  if (effectiveBrowserUrl) {
+    const normalized = normalizeBrowserUrl(effectiveBrowserUrl);
+    httpBaseUrl = await resolveChromeHttpEndpoint(normalized);
+    resolvedBrowserUrl = normalized;
+    endpointLabel = normalized;
+  } else if (isAutoMode) {
+    const probe = await probeChromeAttach({ attachPort: 'auto', userDataDir });
+    if (!probe.ok) {
+      /** @type {Error & { code?: string }} */
+      const err = new Error(`CDP_AUTO_CONNECT_UNAVAILABLE: ${probe.message || AUTO_CONNECT_SETUP}`);
+      err.code = 'CDP_AUTO_CONNECT_UNAVAILABLE';
+      throw err;
+    }
+    autoConnected = probe.mode === 'auto-connect';
+    resolvedPort = probe.port ?? undefined;
+    httpBaseUrl = probe.httpBaseUrl || `http://127.0.0.1:${probe.port}`;
+    discoveredBrowserWsUrl = probe.wsUrl || '';
+    endpointLabel = `port ${probe.port}`;
   } else {
-    chosen = pages[0] || null;
+    const numPort = Number(port);
+    if (!Number.isInteger(numPort) || numPort <= 0 || numPort >= 65536) {
+      throw new Error(`Invalid Chrome debugging port: ${JSON.stringify(port)}`);
+    }
+    resolvedPort = numPort;
+    httpBaseUrl = `http://127.0.0.1:${numPort}`;
+    endpointLabel = `port ${numPort}`;
   }
-  if (!chosen) {
-    throw new Error(`No debuggable Chrome page tab found on port ${port}`);
+
+  let listRes = null;
+  let verRes = null;
+  try {
+    [listRes, verRes] = await Promise.all([
+      fetch(`${httpBaseUrl}/json/list`, { signal: AbortSignal.timeout(4000) }),
+      forcePageLevel
+        ? Promise.resolve(null)
+        : fetch(`${httpBaseUrl}/json/version`, { signal: AbortSignal.timeout(3000) }).catch(() => null)
+    ]);
+  } catch (err) {
+    // Chrome 146+ auto-connect (`chrome://inspect/#remote-debugging`) may expose ONLY the DevToolsActivePort
+    // browser WebSocket without HTTP `/json/list`. Fall through cleanly to direct browser-WS target discovery.
+    if (!discoveredBrowserWsUrl) {
+      throw new Error(`Could not query Chrome debugging endpoint on ${endpointLabel}: ${err.message}`);
+    }
   }
+
+  if (!listRes || !listRes.ok) {
+    if (discoveredBrowserWsUrl) {
+      return attachViaBrowserWebSocket({
+        browserWsUrl: discoveredBrowserWsUrl,
+        targets: null,
+        chosen: null,
+        endpointLabel,
+        resolvedPort,
+        resolvedBrowserUrl,
+        autoConnected,
+        directBrowserWsOnly: true
+      });
+    }
+    throw new Error(`Could not query Chrome debugging endpoint on ${endpointLabel} (${listRes?.status ?? 'unreachable'})`);
+  }
+
+  const targets = await listRes.json();
+  const pages = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl && isDebuggableHttpTarget(t));
+  const chosen = selectTargetTab(pages, endpointLabel);
 
   let browserWsUrl = '';
   if (!forcePageLevel && verRes?.ok) {
@@ -278,96 +497,41 @@ export async function attachCdpBrowser({
       // fall back to page-level WS
     }
   }
+  if (!forcePageLevel && !browserWsUrl && discoveredBrowserWsUrl) {
+    browserWsUrl = discoveredBrowserWsUrl;
+  }
+  if (browserWsUrl && resolvedBrowserUrl) {
+    browserWsUrl = rewriteDebuggerWsUrl(browserWsUrl, httpBaseUrl);
+  }
 
   if (browserWsUrl) {
-    const cdp = await connectWebSocket(browserWsUrl);
-    const attachedSessions = new Set();
-    const attachedTargetIds = new Map();
-    const attachingTargetIds = new Set();
-    wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, attachingTargetIds, { waitForDebuggerOnStart });
-
-    // Attach primary page target once (Network-only; Runtime.evaluate works without Runtime.enable)
-    attachingTargetIds.add(chosen.id);
-    let primarySid;
-    try {
-      const attached = await cdp.send('Target.attachToTarget', { targetId: chosen.id, flatten: true }, undefined, {
-        timeoutMs: 4000
-      });
-      primarySid = attached.sessionId;
-      attachedSessions.add(primarySid);
-      attachedTargetIds.set(chosen.id, primarySid);
-    } finally {
-      attachingTargetIds.delete(chosen.id);
-    }
-    await cdp.send('Network.enable', {}, primarySid, { timeoutMs: 3000 }).catch(() => {});
-    await sendAutoAttach(cdp, primarySid, { scope: 'page', waitForDebuggerOnStart });
-
-    // Also attach other open page/iframe targets (skipping about:srcdoc sandboxes)
-    const siblingTargets = targets.filter(
-      (t) => t.id !== chosen.id && isDebuggableHttpTarget(t) && !isSandboxBlankUrl(t.url)
-    );
-    await Promise.allSettled(
-      siblingTargets.slice(0, 20).map(async (t) => {
-        if (attachedTargetIds.has(t.id) || attachingTargetIds.has(t.id)) return;
-        attachingTargetIds.add(t.id);
-        try {
-          const attached = await cdp.send('Target.attachToTarget', { targetId: t.id, flatten: true }, undefined, {
-            timeoutMs: 3000
-          });
-          if (attached?.sessionId) {
-            attachedSessions.add(attached.sessionId);
-            attachedTargetIds.set(t.id, attached.sessionId);
-            await initChildTargetSession(cdp, attached.sessionId, false, t.type || 'iframe', t.url || '', {
-              waitForDebuggerOnStart
-            });
-          }
-        } finally {
-          attachingTargetIds.delete(t.id);
-        }
-      })
-    );
-
-    // Watch future tabs at browser level (pages only — iframes are already watched per page session)
-    await sendAutoAttach(cdp, undefined, { scope: 'browser', waitForDebuggerOnStart });
-
-    return {
-      cdp,
-      sessionId: primarySid,
-      attachedSessions,
-      attached: true,
-      browserLevel: true,
-      pageUrl: chosen.url,
-      async navigate(url) {
-        await cdp.send('Page.navigate', { url }, primarySid, { timeoutMs: 5000 });
-        await new Promise((r) => setTimeout(r, 800));
-      },
-      async evaluate(expression, { timeoutMs = 4000 } = {}) {
-        const evalRes = await cdp.send(
-          'Runtime.evaluate',
-          { expression, awaitPromise: true, returnByValue: true },
-          primarySid,
-          { timeoutMs }
-        );
-        if (evalRes.exceptionDetails) throw new Error(`Browser eval error: ${evalRes.exceptionDetails.text}`);
-        return evalRes.result?.value;
-      },
-      async getCookies(urls, { timeoutMs = 4000 } = {}) {
-        const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, primarySid, { timeoutMs });
-        return cookies || [];
-      },
-      async close() {
-        cdp.close();
-      }
-    };
+    return attachViaBrowserWebSocket({
+      browserWsUrl,
+      targets,
+      chosen,
+      endpointLabel,
+      resolvedPort,
+      resolvedBrowserUrl,
+      autoConnected,
+      directBrowserWsOnly: false
+    });
   }
 
   // Fallback: clean page-level WS (Network-only + non-pausing child iframe watch)
-  const cdp = await connectWebSocket(chosen.webSocketDebuggerUrl);
+  const pageWsUrl = resolvedBrowserUrl
+    ? rewriteDebuggerWsUrl(chosen.webSocketDebuggerUrl, httpBaseUrl)
+    : chosen.webSocketDebuggerUrl;
+  const cdp = await connectWebSocket(pageWsUrl);
   const attachedSessions = new Set();
   const attachedTargetIds = new Map([[chosen.id, 'root']]);
-  wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, new Set(), { waitForDebuggerOnStart: false });
-  await cdp.send('Network.enable', {}, undefined, { timeoutMs: 3000 });
-  await sendAutoAttach(cdp, undefined, { scope: 'page', waitForDebuggerOnStart: false });
+  try {
+    wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, new Set(), { waitForDebuggerOnStart: false });
+    await cdp.send('Network.enable', {}, undefined, { timeoutMs: 3000 });
+    await sendAutoAttach(cdp, undefined, { scope: 'page', waitForDebuggerOnStart: false });
+  } catch (err) {
+    cdp.close();
+    throw err;
+  }
 
   return {
     cdp,
@@ -375,6 +539,10 @@ export async function attachCdpBrowser({
     attachedSessions,
     attached: true,
     browserLevel: false,
+    autoConnected,
+    directBrowserWsOnly: false,
+    resolvedPort,
+    resolvedBrowserUrl,
     pageUrl: chosen.url,
     async navigate(url) {
       await cdp.send('Page.navigate', { url }, undefined, { timeoutMs: 5000 });
@@ -888,7 +1056,8 @@ function waitForEnter(promptText, onRegisterAbort = null) {
 }
 
 const AUTH_COOKIE_HINT = /(sid|session|sess|token|auth|jwt|sso|login|access)/i;
-const EXTRA_AUTH_HEADER_RE = /^(x-token|x-access-token|access-token|x-auth-token|token|satoken|x-tenant-id)$/i;
+const EXTRA_AUTH_HEADER_RE = /^(x-token|x-access-token|access-token|x-auth-token|token|satoken|x-tenant-id|jwt|x-jwt)$/i;
+const QUERY_AUTH_TOKEN_RE = /^(token|access_?token|auth_?token|id_?token|jwt|satoken|(?:sso|cas|auth|login)[_-]?ticket)$/i;
 
 /**
  * Poll the open Chrome window until authentication stabilizes on the target portal origin:
@@ -1004,9 +1173,12 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
   const customTokenKeys = Array.isArray(options.tokenKeys) ? options.tokenKeys : [];
   const staticAuthHeaders = Array.isArray(options.staticAuthHeaders) ? options.staticAuthHeaders : [];
 
-  let browser = options.attachPort
+  const shouldAttach = Boolean(options.attachPort || options.browserUrl);
+  let browser = shouldAttach
     ? await attachCdpBrowser({
-        port: Number(options.attachPort),
+        port: options.attachPort === 'auto' ? 'auto' : options.attachPort ? Number(options.attachPort) : 9222,
+        browserUrl: options.browserUrl || '',
+        userDataDir: options.userDataDir || '',
         targetUrlMatch: origin,
         forcePageLevel: Boolean(options.forcePageLevel),
         waitForDebuggerOnStart: Boolean(options.waitForDebuggerOnStart),
@@ -1090,13 +1262,23 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
   };
 
   const triggerPageLevelFallback = (reasonMsg, staleBrowser) => {
-    if (!options.attachPort || !staleBrowser?.browserLevel || didFallbackReconnect || closingIntentionally) {
+    if (
+      !shouldAttach ||
+      !staleBrowser?.browserLevel ||
+      staleBrowser?.directBrowserWsOnly ||
+      didFallbackReconnect ||
+      closingIntentionally
+    ) {
       return false;
     }
     didFallbackReconnect = true;
     process.stderr.write(`[webgraft] WARNING: ${reasonMsg}; switching to page-level CDP fallback...\n`);
     reconnectPromise = attachCdpBrowser({
-      port: Number(options.attachPort),
+      port:
+        staleBrowser?.resolvedPort ??
+        (options.attachPort === 'auto' ? 'auto' : options.attachPort ? Number(options.attachPort) : 9222),
+      browserUrl: staleBrowser?.resolvedBrowserUrl || options.browserUrl || '',
+      userDataDir: options.userDataDir || '',
       targetUrlMatch: origin,
       forcePageLevel: true,
       allowBlankFallback: Boolean(options.navigateUrl)
@@ -1390,9 +1572,9 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
 
   wireBrowserCapture(browser);
 
-  // Silent-stall heartbeat detector for --attach browser-level sessions (recovers cleanly to page-level if Chrome stalls)
+  // Silent-stall heartbeat detector for --attach / --browser-url browser-level sessions (recovers cleanly to page-level if Chrome stalls)
   const heartbeatMs = options.heartbeatMs ?? 4000;
-  if (options.attachPort && browser.browserLevel && heartbeatMs > 0) {
+  if (shouldAttach && browser.browserLevel && heartbeatMs > 0) {
     let probing = false;
     heartbeatTimer = setInterval(() => {
       if (probing || closingIntentionally || didFallbackReconnect || !browser.browserLevel || browser.cdp.closed) return;
@@ -1413,7 +1595,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
   }
 
   try {
-    if (!options.attachPort) {
+    if (!shouldAttach) {
       await browser.navigate(targetUrl);
     } else if (options.navigateUrl) {
       await browser.navigate(String(options.navigateUrl)).catch(() => {});
@@ -1477,7 +1659,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       } else {
         await sleepOrAbort(options.waitMs ?? 15000);
       }
-    } else if (options.attachPort && options.waitMs) {
+    } else if (shouldAttach && options.waitMs) {
       await sleepOrAbort(Number(options.waitMs));
     }
 
@@ -1561,6 +1743,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
     let csrfToken = '';
     let bearerToken = '';
     const extraHeaders = {};
+    const queryTokens = {};
     let principal = null;
     const runtimeCandidates = [];
     const runtimeScriptCandidates = [];
@@ -1604,12 +1787,14 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         continue;
       }
 
+      const trustedAuthOrigin = isAllowedApiOrigin(parsedUrl.origin, origin, { allowedApiOrigins, allowCrossOrigin: false });
       let rawContentType = '';
       const signingHeaders = [];
       for (const [hk, hv] of Object.entries(item.headers || {})) {
         const lower = hk.toLowerCase();
         if (lower === 'content-type' && hv) rawContentType = String(hv);
         if (SIGNING_HEADER_RE.test(lower) && hv) signingHeaders.push(lower);
+        if (!trustedAuthOrigin) continue;
         if ((lower === 'x-csrf-token' || lower === 'x-xsrf-token') && hv) {
           csrfHeaderName = lower;
           csrfToken = String(hv);
@@ -1634,13 +1819,15 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       if (item.responseBody) {
         try {
           parsedResp = JSON.parse(item.responseBody);
-          if (parsedResp?.csrfToken && !csrfToken) {
+          if (trustedAuthOrigin && parsedResp?.csrfToken && !csrfToken) {
             csrfHeaderName = csrfHeaderName || 'x-csrf-token';
             csrfToken = String(parsedResp.csrfToken);
           }
-          const foundPrincipal = extractPrincipalFromPayload(parsedUrl.pathname, parsedResp);
-          if (foundPrincipal) {
-            principal = mergePrincipals(principal, foundPrincipal);
+          if (trustedAuthOrigin) {
+            const foundPrincipal = extractPrincipalFromPayload(parsedUrl.pathname, parsedResp);
+            if (foundPrincipal) {
+              principal = mergePrincipals(principal, foundPrincipal);
+            }
           }
           // Harvest declarative APIs from lowcode page-schema dataSource.list responses
           const lowcodeExtracted = extractLowcodeDataSourceCandidates(parsedResp, parsedUrl.pathname);
@@ -1662,8 +1849,21 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       }
 
       const queryParams = {};
+      const effQueryStatus = classifyEnvelopeResponseStatus(item.status, parsedResp);
       for (const [k, v] of parsedUrl.searchParams.entries()) {
         queryParams[k] = { type: 'string', required: false, example: sanitizeExampleValue(k, v) };
+        if (
+          trustedAuthOrigin &&
+          effQueryStatus >= 200 &&
+          effQueryStatus < 300 &&
+          QUERY_AUTH_TOKEN_RE.test(k) &&
+          v &&
+          v !== '<redacted>' &&
+          v !== '<redacted-jwt>' &&
+          !/^\{\{.*\}\}$/.test(v)
+        ) {
+          queryTokens[k] = v;
+        }
       }
 
       const parsedBody = parseRuntimePostBody(item.postData, rawContentType);
@@ -1686,6 +1886,7 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
               : undefined;
       const candEvidence = effectiveStatus === 401 || effectiveStatus >= 500 ? ['bundle'] : ['runtime'];
 
+      const sampleResponse = summarizeSampleResponse(item.status, parsedResp);
       runtimeCandidates.push({
         method: item.method,
         url: parsedUrl.pathname,
@@ -1702,7 +1903,8 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
         requiresCsrf: hasCsrfHeader,
         readiness,
         evidence: candEvidence,
-        sampleResponse: summarizeSampleResponse(item.status, parsedResp)
+        sampleResponse,
+        _responseShape: computeInformativeResponseShape(parsedResp, sampleResponse)
       });
     }
 
@@ -1894,9 +2096,18 @@ export async function captureSessionViaCdp(targetUrl, options = {}) {
       bearerToken,
       storageTokenKeys: storageTokens.tokenKeys.length > 0 ? storageTokens.tokenKeys : undefined,
       extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+      queryTokens: Object.keys(queryTokens).length > 0 ? queryTokens : undefined,
       principal: principal || undefined,
       updatedAt: new Date().toISOString()
     };
+
+    const knownSecrets = extractSessionSecretValues(session);
+    for (const cand of runtimeCandidates) {
+      if (typeof cand.url === 'string') {
+        cand.url = scrubKnownSecretsFromPath(cand.url, knownSecrets);
+      }
+    }
+    collapseDynamicPathSegments(runtimeCandidates);
 
     const recordedHar = options.recordWorkflow
       ? {

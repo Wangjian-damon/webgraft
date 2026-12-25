@@ -14,7 +14,7 @@ import { captureSessionViaCdp } from '../cdp/browser.mjs';
 import { compileWorkflowFromHar } from '../extract/workflow-compiler.mjs';
 import { importHarFile } from '../runtime/har-importer.mjs';
 import { verifyReadCapabilities } from '../runtime/executor.mjs';
-import { loadSession, mergeSessions } from '../runtime/session-store.mjs';
+import { loadSession, mergeSessions, redactSession } from '../runtime/session-store.mjs';
 import { renderCapabilitiesPlaybook } from '../runtime/playbook.mjs';
 import { applyPersonalScopeToIr } from '../runtime/capability-graph.mjs';
 import { diffCapabilityGraphs } from '../runtime/diff.mjs';
@@ -353,6 +353,7 @@ export async function runConnectWorkflow({
   mergeExisting = true,
   loginMode = 'none', // 'none' | 'auto' | 'headed' | 'attach'
   attachPort = undefined,
+  browserUrl = '',
   waitMs = undefined,
   forcePageLevel = false,
   allowCrossOrigin = true,
@@ -438,7 +439,8 @@ export async function runConnectWorkflow({
     await runCapture({
       headed: loginMode === 'headed',
       autoDetectAuth: loginMode === 'headed',
-      attachPort: loginMode === 'attach' ? Number(attachPort || 9222) : undefined,
+      attachPort: loginMode === 'attach' ? normalizeWorkflowAttachPort(attachPort, browserUrl) : undefined,
+      browserUrl: loginMode === 'attach' ? String(browserUrl || '') : '',
       waitMs: waitMs ? Number(waitMs) : undefined,
       forcePageLevel: Boolean(forcePageLevel),
       allowCrossOrigin: Boolean(allowCrossOriginCapture)
@@ -513,6 +515,21 @@ function taggedError(message, code) {
   return err;
 }
 
+function normalizeWorkflowAttachPort(attachPort, browserUrl) {
+  if (attachPort === undefined || attachPort === null || attachPort === '') {
+    return browserUrl ? undefined : 9222;
+  }
+  if (typeof attachPort === 'string' && attachPort.trim().toLowerCase() === 'auto') {
+    return 'auto';
+  }
+  const n = Number(attachPort);
+  if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+  throw taggedError(
+    `Invalid attachPort ${JSON.stringify(attachPort)}: expected integer 1-65535 or "auto"`,
+    'INVALID_ATTACH_PORT'
+  );
+}
+
 /**
  * Shared Incremental Harvest & Offline HAR 1.2 Import Workflow
  * (powers CLI `webgraft harvest`, CLI `webgraft import har`, and MCP `harvest_app`).
@@ -527,6 +544,7 @@ export async function runHarvestWorkflow({
   harPath = '',
   baseUrl = '',
   attachPort = undefined,
+  browserUrl = '',
   waitMs = undefined,
   interactiveWait = false,
   navigateUrl = '',
@@ -541,6 +559,7 @@ export async function runHarvestWorkflow({
   outPath = '',
   playbookPath = '',
   recordWorkflow = false,
+  recordReportPath = '',
   workflowGoal = '',
   workflowId = '',
   onTrafficEvent = null,
@@ -699,7 +718,8 @@ export async function runHarvestWorkflow({
     const captureMode = mode === 'headed' ? 'headed' : 'attach';
     const captureOpts = {
       headed: captureMode === 'headed',
-      attachPort: captureMode === 'attach' ? Number(attachPort || 9222) : undefined,
+      attachPort: captureMode === 'attach' ? normalizeWorkflowAttachPort(attachPort, browserUrl) : undefined,
+      browserUrl: captureMode === 'attach' ? String(browserUrl || '') : '',
       forcePageLevel: Boolean(forcePageLevel),
       navigateUrl: navigateUrl ? String(navigateUrl) : undefined,
       interactiveWait: Boolean(interactiveWait),
@@ -762,6 +782,41 @@ export async function runHarvestWorkflow({
     session: mergedSession
   });
 
+  let writtenRecordReportPath;
+  if (!useHar && recordWorkflow) {
+    const absReport = recordReportPath
+      ? path.resolve(String(recordReportPath))
+      : path.join(saved.paths.appDir, 'record-report.json');
+    const recordedEntriesCount = Array.isArray(captured?.recordedHar?.log?.entries)
+      ? captured.recordedHar.log.entries.length
+      : 0;
+    const recordReport = {
+      schemaVersion: ir.schemaVersion,
+      generatedAt: new Date().toISOString(),
+      appId: saved.meta.appId,
+      mode: mode === 'headed' ? 'headed' : 'attach',
+      elapsedMs,
+      browserLevel: Boolean(captured?.browserLevel),
+      reconnected: captured?.reconnected || undefined,
+      trafficCaptured: captured?.trafficCount || 0,
+      recordedEntriesCount,
+      compiledWorkflows: (newlyCompiledWorkflows || []).map((w) => ({
+        id: w.id,
+        goal: w.goal || '',
+        stepsCount: w.steps?.length || 0,
+        totalDataFlowEdges: w.totalDataFlowEdges || 0,
+        sessionBindingsCount: (w.steps || []).reduce((n, s) => n + (s.sessionBindings?.length || 0), 0),
+        inputs: (w.inputs || []).map((i) => (typeof i === 'string' ? i : i?.name)).filter(Boolean),
+        approvalCollapse: w.approvalCollapse || null
+      })),
+      totalWorkflowsInApp: (ir.workflows || []).length,
+      session: redactSession(mergedSession)
+    };
+    await fs.mkdir(path.dirname(absReport), { recursive: true, mode: 0o700 });
+    await fs.writeFile(absReport, JSON.stringify(recordReport, null, 2), { encoding: 'utf8', mode: 0o600 });
+    writtenRecordReportPath = absReport;
+  }
+
   if (outPath) {
     const absOut = path.resolve(String(outPath));
     const absPlaybook = path.resolve(path.dirname(absOut), String(playbookPath || 'CAPABILITIES.md'));
@@ -792,6 +847,7 @@ export async function runHarvestWorkflow({
     session: mergedSession,
     captured,
     compiledWorkflows: newlyCompiledWorkflows,
+    recordReportPath: writtenRecordReportPath,
     useHar,
     harFile: absHarPath || undefined,
     delta,

@@ -6,6 +6,28 @@ import { buildCompactCapabilityIndex, matchUserIntent } from './intent-router.mj
 import { renderCapabilitiesPlaybook } from './playbook.mjs';
 import { applyPersonalScopeToIr, buildTaskFeasibilityAdvisory } from './capability-graph.mjs';
 
+/**
+ * mtime + size-validated in-memory cache for registered apps so long-lived MCP servers
+ * never re-read and re-parse megabytes of capabilities.json from disk on every tool call,
+ * while preserving the exact same IR object identity for WeakMap router index hits.
+ * @type {Map<string, { metaSig: string, irSig: string, sessionSig: string, entry: any }>}
+ */
+const APP_DISK_CACHE = new Map();
+const MAX_CACHED_APPS = 128;
+
+async function statFileSig(filePath) {
+  try {
+    const st = await fs.stat(filePath);
+    return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+export function clearRegisteredAppCache() {
+  APP_DISK_CACHE.clear();
+}
+
 export function resolveWebGraftHome(overrideHome = '') {
   return path.resolve(overrideHome || process.env.WEBGRAFT_HOME || path.join(os.homedir(), '.webgraft'));
 }
@@ -81,24 +103,45 @@ export async function saveRegisteredApp({ homeDir, appId, name, ir, session = nu
   if (session) {
     await saveSession(paths.sessionPath, session);
   }
+  APP_DISK_CACHE.delete(paths.appDir);
   return { meta, paths };
 }
 
 export async function loadRegisteredApp({ homeDir, appId }) {
   const paths = getAppPaths(homeDir, appId);
   try {
+    const [metaSig, irSig, sessionSig] = await Promise.all([
+      statFileSig(paths.metaPath),
+      statFileSig(paths.irPath),
+      statFileSig(paths.sessionPath)
+    ]);
+    if (metaSig === 'missing' || irSig === 'missing') {
+      APP_DISK_CACHE.delete(paths.appDir);
+      return null;
+    }
+    const cached = APP_DISK_CACHE.get(paths.appDir);
+    if (cached && cached.metaSig === metaSig && cached.irSig === irSig && cached.sessionSig === sessionSig) {
+      return cached.entry;
+    }
     const [metaRaw, irRaw, session] = await Promise.all([
       fs.readFile(paths.metaPath, 'utf8'),
       fs.readFile(paths.irPath, 'utf8'),
-      loadSession(paths.sessionPath)
+      sessionSig === 'missing' ? Promise.resolve(null) : loadSession(paths.sessionPath)
     ]);
-    return {
+    const entry = {
       meta: JSON.parse(metaRaw),
       ir: JSON.parse(irRaw),
       session,
       paths
     };
+    if (APP_DISK_CACHE.size >= MAX_CACHED_APPS) {
+      const oldestKey = APP_DISK_CACHE.keys().next().value;
+      if (oldestKey) APP_DISK_CACHE.delete(oldestKey);
+    }
+    APP_DISK_CACHE.set(paths.appDir, { metaSig, irSig, sessionSig, entry });
+    return entry;
   } catch {
+    APP_DISK_CACHE.delete(paths.appDir);
     return null;
   }
 }
@@ -111,13 +154,9 @@ export async function listRegisteredApps({ homeDir }) {
   } catch {
     return [];
   }
-  const apps = [];
-  for (const e of entries) {
-    if (!e.isDirectory()) continue;
-    const loaded = await loadRegisteredApp({ homeDir, appId: e.name });
-    if (loaded) apps.push(loaded);
-  }
-  return apps.sort((a, b) => a.meta.appId.localeCompare(b.meta.appId));
+  const dirNames = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+  const loaded = await Promise.all(dirNames.map((name) => loadRegisteredApp({ homeDir, appId: name })));
+  return loaded.filter(Boolean).sort((a, b) => a.meta.appId.localeCompare(b.meta.appId));
 }
 
 /**

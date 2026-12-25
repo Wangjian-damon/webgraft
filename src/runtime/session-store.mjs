@@ -34,6 +34,10 @@ export function mergeSessions(prevSession, nextSession) {
         nextSession.extraHeaders && Object.keys(nextSession.extraHeaders).length > 0
           ? { ...nextSession.extraHeaders }
           : undefined,
+      queryTokens:
+        nextSession.queryTokens && Object.keys(nextSession.queryTokens).length > 0
+          ? { ...nextSession.queryTokens }
+          : undefined,
       principal: nextSession.principal,
       updatedAt: nextSession.updatedAt || new Date().toISOString()
     };
@@ -54,6 +58,25 @@ export function mergeSessions(prevSession, nextSession) {
     ...(prevSession.extraHeaders || {}),
     ...(nextSession.extraHeaders || {})
   };
+  const TOKEN_EXTRA_HEADER_RE = /^(?:authorization|token|x-token|access-token|x-access-token|x-auth-token|satoken|jwt|x-jwt)$/i;
+  const bearerRefreshed = Boolean(nextSession.bearerToken && nextSession.bearerToken !== prevSession.bearerToken);
+  const extraTokenHeaderRefreshed = Object.entries(nextSession.extraHeaders || {}).some(
+    ([k, v]) =>
+      Boolean(v) &&
+      TOKEN_EXTRA_HEADER_RE.test(k) &&
+      String(v) !== String((prevSession.extraHeaders || {})[k] ?? '')
+  );
+  const hasNextQueryTokens = Boolean(nextSession.queryTokens && Object.keys(nextSession.queryTokens).length > 0);
+  const mergedQueryTokens =
+    !hasNextQueryTokens && (bearerRefreshed || extraTokenHeaderRefreshed)
+      ? {}
+      : {
+          ...(prevSession.queryTokens || {}),
+          ...(nextSession.queryTokens || {})
+        };
+  const mergedHiddenFormTokens = [
+    ...new Set([...(prevSession.hiddenFormTokens || []), ...(nextSession.hiddenFormTokens || [])])
+  ];
   const mergedApiOrigins = [...new Set([...(prevSession.apiOrigins || []), ...(nextSession.apiOrigins || [])])];
   const mergedStorageKeys = [...new Set([...(prevSession.storageTokenKeys || []), ...(nextSession.storageTokenKeys || [])])];
   return {
@@ -64,6 +87,8 @@ export function mergeSessions(prevSession, nextSession) {
     csrfHeaderName: nextSession.csrfHeaderName || prevSession.csrfHeaderName || 'x-csrf-token',
     bearerToken: nextSession.bearerToken || prevSession.bearerToken || '',
     extraHeaders: Object.keys(mergedExtraHeaders).length > 0 ? mergedExtraHeaders : undefined,
+    queryTokens: Object.keys(mergedQueryTokens).length > 0 ? mergedQueryTokens : undefined,
+    hiddenFormTokens: mergedHiddenFormTokens.length > 0 ? mergedHiddenFormTokens : undefined,
     apiOrigins: mergedApiOrigins.length > 0 ? mergedApiOrigins : undefined,
     storageTokenKeys: mergedStorageKeys.length > 0 ? mergedStorageKeys : undefined,
     principal: effectivePrincipal,
@@ -149,6 +174,7 @@ export function redactSession(session) {
         ? session.storageTokenKeys
         : undefined,
     extraHeaderNames: session.extraHeaders ? Object.keys(session.extraHeaders) : [],
+    queryTokenNames: session.queryTokens ? Object.keys(session.queryTokens) : undefined,
     csrfHeaderName: session.csrfHeaderName || '',
     hasCsrfToken: Boolean(session.csrfToken),
     principal: p

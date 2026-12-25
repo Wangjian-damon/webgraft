@@ -3,6 +3,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { captureSessionViaCdp, createPageFetchPool } from '../cdp/browser.mjs';
 import { executeCapability } from '../runtime/executor.mjs';
+import { executeReadPipeline } from '../runtime/read-pipeline.mjs';
 import { executeWorkflow } from '../runtime/workflow-runner.mjs';
 import { loadSession, mergeSessions, redactSession, saveSession } from '../runtime/session-store.mjs';
 import { renderCapabilitiesPlaybook } from '../runtime/playbook.mjs';
@@ -35,7 +36,7 @@ const BRIDGE_TOOLS = [
         expectedPermissions: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Permission codes or file' },
         diffFromPath: { type: 'string', description: 'Prior IR JSON path' },
         login: { type: 'string', enum: ['none', 'auto', 'headed', 'attach'] },
-        attachPort: { type: 'number' },
+        attachPort: { oneOf: [{ type: 'number' }, { type: 'string' }] },
         waitMs: { type: 'number' },
         forcePageLevel: { type: 'boolean' },
         mergeExisting: { type: 'boolean' },
@@ -54,7 +55,7 @@ const BRIDGE_TOOLS = [
         name: { type: 'string' },
         mode: { type: 'string', enum: ['attach', 'headed', 'har'] },
         harPath: { type: 'string', description: 'Local .har path for offline import' },
-        attachPort: { type: 'number' },
+        attachPort: { oneOf: [{ type: 'number' }, { type: 'string' }] },
         waitMs: { type: 'number' },
         navigateUrl: { type: 'string' },
         extraUrls: { type: 'array', items: { type: 'string' } },
@@ -99,14 +100,19 @@ const BRIDGE_TOOLS = [
   },
   {
     name: 'run_read',
-    description: 'Execute a READ/READ_POST capability via pure HTTP (<150ms) and return a business outcomeReceipt. Strictly read-only (refuses writes).',
+    description: 'Execute a READ/READ_POST capability (or optional read-only fanOut/join/filter/project/aggregate pipeline) via pure HTTP. Strictly read-only.',
     inputSchema: {
       type: 'object',
       required: ['capabilityId'],
       properties: {
         appId: { type: 'string' },
         capabilityId: { type: 'string' },
-        args: { type: 'object', additionalProperties: true }
+        args: { type: 'object', additionalProperties: true },
+        pipeline: {
+          type: 'object',
+          description: 'Optional read-only batch flow: itemsPath, filter, fanOut, join, postFilter, project, aggregate',
+          additionalProperties: true
+        }
       }
     }
   },
@@ -142,6 +148,115 @@ const BRIDGE_TOOLS = [
   }
 ];
 
+const MCP_MAX_RESPONSE_CHARS = 32768;
+const MCP_REAUTH_TIMEOUT_MS = 20000;
+
+function findPrimaryListRef(data) {
+  const listKeys = ['items', 'list', 'records', 'rows', 'results', 'users', 'merchants', 'orders'];
+  if (Array.isArray(data)) {
+    return { arr: data, cloneWith: (slice) => slice };
+  }
+  if (!data || typeof data !== 'object') return null;
+  for (const k of listKeys) {
+    if (Array.isArray(data[k])) {
+      return { arr: data[k], cloneWith: (slice) => ({ ...data, [k]: slice }) };
+    }
+  }
+  if (Array.isArray(data.data)) {
+    return { arr: data.data, cloneWith: (slice) => ({ ...data, data: slice }) };
+  }
+  if (data.data && typeof data.data === 'object') {
+    for (const k of listKeys) {
+      if (Array.isArray(data.data[k])) {
+        return {
+          arr: data.data[k],
+          cloneWith: (slice) => ({ ...data, data: { ...data.data, [k]: slice } })
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function compactOversizedToolPayload(payload, maxChars = MCP_MAX_RESPONSE_CHARS) {
+  if (!payload || typeof payload !== 'object' || payload.data === undefined) return payload;
+  const serialized = JSON.stringify(payload, null, 2);
+  if (serialized.length <= maxChars) return payload;
+
+  const originalChars = serialized.length;
+  const hint = 'Response truncated to protect LLM context. Narrow results using filter, pagination (page/pageSize), or specific IDs.';
+  const listRef = findPrimaryListRef(payload.data);
+
+  if (listRef && listRef.arr.length > 0) {
+    const totalItems = listRef.arr.length;
+    const sample = listRef.arr[0];
+    const itemKeys =
+      sample && typeof sample === 'object' && !Array.isArray(sample) ? Object.keys(sample).slice(0, 16) : undefined;
+    let lo = 0;
+    let hi = Math.min(totalItems, 100);
+    let best = null;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const cand = {
+        ...payload,
+        data: listRef.cloneWith(listRef.arr.slice(0, mid)),
+        truncated: true,
+        truncation: {
+          originalChars,
+          totalItems,
+          returnedItems: mid,
+          ...(itemKeys ? { itemKeys } : {}),
+          hint
+        }
+      };
+      if (JSON.stringify(cand, null, 2).length <= maxChars) {
+        best = cand;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best) return best;
+  }
+
+  const rawDataStr = typeof payload.data === 'string' ? payload.data : JSON.stringify(payload.data);
+  let lo = 0;
+  let hi = Math.min(rawDataStr.length, maxChars);
+  let bestFallback = null;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const cand = {
+      ...payload,
+      data: {
+        preview: rawDataStr.slice(0, mid)
+      },
+      truncated: true,
+      truncation: {
+        originalChars,
+        returnedChars: mid,
+        hint
+      }
+    };
+    if (JSON.stringify(cand, null, 2).length <= maxChars) {
+      bestFallback = cand;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (bestFallback) return bestFallback;
+  return {
+    ...payload,
+    data: undefined,
+    truncated: true,
+    truncation: {
+      originalChars,
+      returnedChars: 0,
+      hint
+    }
+  };
+}
+
 export function createMcpHandler({
   homeDir = null,
   ir = null,
@@ -154,6 +269,7 @@ export function createMcpHandler({
   strictTickets = false,
   trustHostPrompt = false,
   allowInteractiveReauth = false,
+  maxResponseChars = MCP_MAX_RESPONSE_CHARS,
   nativeApprovalHandler = null, // optional test hook for os-dialog mode
   cdpCaptureHook = null, // optional hook for fast automated tests
   allowedUploadDirs = [], // opt-in local upload directories for MCP multipart filePath
@@ -234,11 +350,27 @@ export function createMcpHandler({
     return null;
   }
 
+  function parseMcpAttachPort(raw, defaultValue) {
+    if (raw === undefined || raw === null || raw === '') return { ok: true, value: defaultValue };
+    if (typeof raw === 'string' && raw.trim().toLowerCase() === 'auto') return { ok: true, value: 'auto' };
+    const n = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
+    if (Number.isInteger(n) && n > 0 && n < 65536) return { ok: true, value: n };
+    return {
+      ok: false,
+      error: 'INVALID_ATTACH_PORT',
+      message: `Invalid attachPort ${JSON.stringify(raw)}: expected integer 1-65535 or "auto"`
+    };
+  }
+
   async function handleConnectApp(args) {
     const target = String(args.url || '').trim();
     const siteProfilePath = args.siteProfilePath ? String(args.siteProfilePath).trim() : '';
     if (!target && !siteProfilePath) {
       return { ok: false, error: 'MISSING_URL', message: 'connect_app requires url or siteProfilePath' };
+    }
+    const parsedAttach = parseMcpAttachPort(args.attachPort, undefined);
+    if (!parsedAttach.ok) {
+      return parsedAttach;
     }
 
     const res = await runConnectWorkflow({
@@ -254,7 +386,7 @@ export function createMcpHandler({
       diffFromPath: args.diffFromPath ? String(args.diffFromPath) : '',
       mergeExisting: args.mergeExisting !== false,
       loginMode: args.login || 'none',
-      attachPort: args.attachPort ? Number(args.attachPort) : undefined,
+      attachPort: parsedAttach.value,
       waitMs: args.waitMs ? Number(args.waitMs) : undefined,
       forcePageLevel: Boolean(args.forcePageLevel),
       allowCrossOrigin: true,
@@ -297,6 +429,10 @@ export function createMcpHandler({
   }
 
   async function handleHarvestApp(args) {
+    const parsedAttach = parseMcpAttachPort(args.attachPort, 9222);
+    if (!parsedAttach.ok) {
+      return parsedAttach;
+    }
     let res;
     try {
       res = await runHarvestWorkflow({
@@ -306,7 +442,7 @@ export function createMcpHandler({
         name: args.name ? String(args.name) : '',
         mode: args.mode || (args.harPath ? 'har' : 'attach'),
         harPath: args.harPath ? String(args.harPath) : '',
-        attachPort: args.attachPort ? Number(args.attachPort) : 9222,
+        attachPort: parsedAttach.value,
         waitMs: args.waitMs ? Number(args.waitMs) : 10000,
         navigateUrl: args.navigateUrl ? String(args.navigateUrl) : '',
         extraUrls: Array.isArray(args.extraUrls) ? args.extraUrls : [],
@@ -527,7 +663,13 @@ export function createMcpHandler({
                     inputs: (w.inputs || []).map((i) => (typeof i === 'string' ? i : i?.name)).filter(Boolean)
                   }))
                 : undefined,
-            hasSession: Boolean(a.session?.cookies?.length || a.session?.bearerToken),
+            hasSession: Boolean(
+              a.session?.cookies?.length ||
+                a.session?.bearerToken ||
+                a.session?.csrfToken ||
+                (a.session?.extraHeaders && Object.keys(a.session.extraHeaders).length > 0) ||
+                (a.session?.queryTokens && Object.keys(a.session.queryTokens).length > 0)
+            ),
             playbookUri: `webgraft://apps/${a.meta.appId}/playbook`
           }))
         };
@@ -600,12 +742,12 @@ export function createMcpHandler({
           payload = { ok: false, error: 'APP_NOT_FOUND', message: 'Target app not found. Call list_apps or connect_app first.' };
         } else {
           const buildRefreshHandler = () => {
-            if (!cdpCaptureHook && !(allowInteractiveReauth && canUseNativeOsDialog())) return null;
+            if (!cdpCaptureHook && !(allowInteractiveReauth && !strictTickets && canUseNativeOsDialog())) return null;
             return async (portalUrl) => {
               try {
                 const capRes = cdpCaptureHook
-                  ? await cdpCaptureHook(portalUrl, { headed: true, autoDetectAuth: true })
-                  : await captureSessionViaCdp(portalUrl, { headed: true, autoDetectAuth: true });
+                  ? await cdpCaptureHook(portalUrl, { headed: true, autoDetectAuth: true, waitMs: MCP_REAUTH_TIMEOUT_MS })
+                  : await captureSessionViaCdp(portalUrl, { headed: true, autoDetectAuth: true, waitMs: MCP_REAUTH_TIMEOUT_MS });
                 if (capRes?.session) {
                   const refreshedSession = mergeSessions(app.session, capRes.session);
                   app.session = refreshedSession;
@@ -622,22 +764,43 @@ export function createMcpHandler({
               return null;
             };
           };
-          payload = await executeCapability({
-            ir: app.ir,
-            appName: app.meta.name || app.meta.appId,
-            capabilityId: toolArgs.capabilityId,
-            args: toolArgs.args || {},
-            session: app.session,
-            allowedSafety: 'read',
-            allowedReadDirs: effectiveAllowedReadDirs,
-            allowedWriteDirs: effectiveAllowedWriteDirs,
-            pageFetchPool: mcpPageFetchPool,
-            auditLogPath: effectiveAuditPath,
-            onRefreshAuth: buildRefreshHandler(),
-            onPersistIr: app.paths?.irPath
-              ? async (updated) => fs.writeFile(app.paths.irPath, JSON.stringify(updated, null, 2))
-              : null
-          });
+          const persistIrHandler = app.paths?.irPath
+            ? async (updated) => fs.writeFile(app.paths.irPath, JSON.stringify(updated, null, 2))
+            : null;
+          if (toolArgs.pipeline !== undefined && toolArgs.pipeline !== null) {
+            payload = await executeReadPipeline({
+              primaryApp: app,
+              resolveApp: resolveTargetApp,
+              capabilityId: toolArgs.capabilityId,
+              args: toolArgs.args || {},
+              pipeline: toolArgs.pipeline,
+              allowedReadDirs: effectiveAllowedReadDirs,
+              allowedWriteDirs: effectiveAllowedWriteDirs,
+              pageFetchPool: mcpPageFetchPool,
+              auditLogPath: effectiveAuditPath,
+              onRefreshAuth: buildRefreshHandler(),
+              onPersistIr: persistIrHandler
+            });
+          } else {
+            payload = await executeCapability({
+              ir: app.ir,
+              appName: app.meta.name || app.meta.appId,
+              capabilityId: toolArgs.capabilityId,
+              args: toolArgs.args || {},
+              session: app.session,
+              allowedSafety: 'read',
+              allowedReadDirs: effectiveAllowedReadDirs,
+              allowedWriteDirs: effectiveAllowedWriteDirs,
+              pageFetchPool: mcpPageFetchPool,
+              auditLogPath: effectiveAuditPath,
+              onRefreshAuth: buildRefreshHandler(),
+              onPersistIr: persistIrHandler
+            });
+          }
+          if (payload?.anomaly?.kind === 'AUTH_EXPIRED' && !payload.message) {
+            payload.message = `Session expired (${payload.anomaly.detail || 'AUTH_EXPIRED'}). Reconnect via connect_app(login="attach"|"headed") or harvest_app.`;
+          }
+          payload = compactOversizedToolPayload(payload, maxResponseChars);
         }
       } else if (toolName === 'run_write') {
         const app = await resolveTargetApp(toolArgs.appId, toolArgs.capabilityId);
@@ -650,12 +813,12 @@ export function createMcpHandler({
               ? 'host-native'
               : 'os-dialog';
           const buildRefreshHandler = () => {
-            if (!cdpCaptureHook && !(allowInteractiveReauth && canUseNativeOsDialog())) return null;
+            if (!cdpCaptureHook && !(allowInteractiveReauth && !strictTickets && canUseNativeOsDialog())) return null;
             return async (portalUrl) => {
               try {
                 const capRes = cdpCaptureHook
-                  ? await cdpCaptureHook(portalUrl, { headed: true, autoDetectAuth: true })
-                  : await captureSessionViaCdp(portalUrl, { headed: true, autoDetectAuth: true });
+                  ? await cdpCaptureHook(portalUrl, { headed: true, autoDetectAuth: true, waitMs: MCP_REAUTH_TIMEOUT_MS })
+                  : await captureSessionViaCdp(portalUrl, { headed: true, autoDetectAuth: true, waitMs: MCP_REAUTH_TIMEOUT_MS });
                 if (capRes?.session) {
                   const refreshedSession = mergeSessions(app.session, capRes.session);
                   app.session = refreshedSession;
@@ -695,6 +858,9 @@ export function createMcpHandler({
               ? async (updated) => fs.writeFile(app.paths.irPath, JSON.stringify(updated, null, 2))
               : null
           });
+          if (payload?.anomaly?.kind === 'AUTH_EXPIRED' && !payload.message) {
+            payload.message = `Session expired (${payload.anomaly.detail || 'AUTH_EXPIRED'}). Reconnect via connect_app(login="attach"|"headed") or harvest_app.`;
+          }
         }
       } else if (toolName === 'run_workflow') {
         const allApps = await resolveAllApps();
@@ -735,6 +901,7 @@ export function createMcpHandler({
             impactSummary: String(toolArgs.impactSummary || ''),
             auditLogPath: effectiveAuditPath
           });
+          payload = compactOversizedToolPayload(payload, maxResponseChars);
         }
       } else {
         return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } };
@@ -770,6 +937,7 @@ export async function startStdioMcpServer({
   portalName = 'portal',
   strictTickets = false,
   trustHostPrompt = false,
+  allowInteractiveReauth = false,
   nativeApprovalHandler = null
 } = {}) {
   let ir = null;
@@ -790,7 +958,7 @@ export async function startStdioMcpServer({
     portalName,
     strictTickets,
     trustHostPrompt,
-    allowInteractiveReauth: true,
+    allowInteractiveReauth: Boolean(allowInteractiveReauth && !strictTickets),
     nativeApprovalHandler
   });
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });

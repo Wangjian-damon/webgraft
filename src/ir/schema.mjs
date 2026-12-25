@@ -5,6 +5,14 @@ import { sanitizeExampleValue } from '../cdp/lowcode.mjs';
 export { splitIdentifierWords, classifySafetyDetailed, classifySafety, isMutatingSafety } from './safety.mjs';
 export { dedupePermissionGates, normalizePermissionKey, auditPermissionGates } from './permissions.mjs';
 export { validateIrContract, assertIrContract } from './contract.mjs';
+export {
+  extractSessionSecretValues,
+  isPlaceholderSecretValue,
+  maskSecretPreview,
+  scanObjectForSecrets,
+  scanStringForSecrets,
+  scrubKnownSecretsFromPath
+} from './secret-scan.mjs';
 
 export const VALID_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
@@ -448,17 +456,28 @@ export function computeSchemaCompleteness(cap) {
  * why auth wasn't captured and what to do next instead of emitting an ambiguous "{}".
  */
 export function buildAuthHints({ session = null, staticAuthHints = null, explicitAuthHints = null, reason = '' } = {}) {
-  const detectedHeaders = [...new Set(staticAuthHints?.detectedHeaders || [])];
+  const staticHeaders = [...new Set((staticAuthHints?.detectedHeaders || []).map((h) => String(h || '').trim().toLowerCase()).filter(Boolean))];
+  const hiddenFormTokens = [
+    ...new Set((Array.isArray(session?.hiddenFormTokens) ? session.hiddenFormTokens : []).map((k) => String(k || '').trim()).filter(Boolean))
+  ];
+  const queryTokenKeys = [
+    ...new Set(
+      (session?.queryTokens && typeof session.queryTokens === 'object' ? Object.keys(session.queryTokens) : [])
+        .map((k) => String(k || '').trim())
+        .filter(Boolean)
+    )
+  ];
   const detectedTokenKeys = [
     ...new Set([
       ...(staticAuthHints?.detectedTokenKeys || []),
-      ...(Array.isArray(session?.hiddenFormTokens) ? session.hiddenFormTokens : [])
+      ...hiddenFormTokens,
+      ...queryTokenKeys
     ])
   ];
   const usesCredentials = Boolean(staticAuthHints?.usesCredentials);
   const detectedStaticSchemes = [
     ...(usesCredentials ? ['cookie'] : []),
-    ...detectedHeaders
+    ...staticHeaders
   ];
 
   const hasCapturedSession = Boolean(
@@ -467,7 +486,8 @@ export function buildAuthHints({ session = null, staticAuthHints = null, explici
         session.bearerToken ||
         session.csrfToken ||
         session.principal ||
-        (session.extraHeaders && Object.keys(session.extraHeaders).length > 0))
+        (session.extraHeaders && Object.keys(session.extraHeaders).length > 0) ||
+        queryTokenKeys.length > 0)
   );
 
   // Live captured session ALWAYS overrides a stale explicitAuthHints ({ authCaptured: false }) inherited from a prior cold scan!
@@ -479,6 +499,16 @@ export function buildAuthHints({ session = null, staticAuthHints = null, explici
     if (session.extraHeaders) {
       for (const h of Object.keys(session.extraHeaders)) schemes.push(h.toLowerCase());
     }
+    if (queryTokenKeys.length > 0) {
+      schemes.push('query-token');
+    }
+    const detectedHeaders = [
+      ...new Set([
+        ...staticHeaders,
+        ...Object.keys(session.extraHeaders || {}).map((h) => h.toLowerCase()),
+        ...(session.csrfToken && session.csrfHeaderName ? [session.csrfHeaderName.toLowerCase()] : [])
+      ])
+    ];
     return {
       authCaptured: true,
       schemes: [...new Set(schemes)],
@@ -487,10 +517,13 @@ export function buildAuthHints({ session = null, staticAuthHints = null, explici
         ...(session.csrfHeaderName ? [session.csrfHeaderName] : []),
         ...Object.keys(session.extraHeaders || {})
       ],
+      detectedHeaders,
       hasBearerToken: Boolean(session.bearerToken),
       hasCsrfToken: Boolean(session.csrfToken),
       detectedStaticSchemes,
-      detectedTokenKeys: detectedTokenKeys.length > 0 ? detectedTokenKeys : undefined
+      detectedTokenKeys: detectedTokenKeys.length > 0 ? detectedTokenKeys : undefined,
+      hiddenFormTokens: hiddenFormTokens.length > 0 ? hiddenFormTokens : undefined,
+      queryTokenKeys: queryTokenKeys.length > 0 ? queryTokenKeys : undefined
     };
   }
 
@@ -503,8 +536,10 @@ export function buildAuthHints({ session = null, staticAuthHints = null, explici
     reason:
       reason ||
       'No authenticated browser session was captured (cold static extraction only). This does NOT imply the target requires no authentication.',
+    detectedHeaders: staticHeaders,
     detectedStaticSchemes,
     detectedTokenKeys: detectedTokenKeys.length > 0 ? detectedTokenKeys : undefined,
+    hiddenFormTokens: hiddenFormTokens.length > 0 ? hiddenFormTokens : undefined,
     usesCredentials,
     nextSteps: [
       'Capture a live session interactively: webgraft connect <url> --headed --verify',
@@ -569,34 +604,60 @@ function escapeSegmentWithParams(seg) {
     .join('');
 }
 
+/** @type {Map<string, RegExp>} */
+const PREFIX_MATCH_RE_CACHE = new Map();
+/** @type {Map<string, RegExp>} */
+const PREFIX_EXTRACT_RE_CACHE = new Map();
+const MAX_PREFIX_RE_CACHE = 512;
+
+function getPrefixMatchRegex(tpl) {
+  let re = PREFIX_MATCH_RE_CACHE.get(tpl);
+  if (!re) {
+    const pattern =
+      '^' +
+      tpl
+        .split('/')
+        .map((seg) => escapeSegmentWithParams(seg))
+        .join('/') +
+      '$';
+    re = new RegExp(pattern);
+    if (PREFIX_MATCH_RE_CACHE.size >= MAX_PREFIX_RE_CACHE) PREFIX_MATCH_RE_CACHE.clear();
+    PREFIX_MATCH_RE_CACHE.set(tpl, re);
+  }
+  return re;
+}
+
+function getPrefixExtractRegex(tpl) {
+  let re = PREFIX_EXTRACT_RE_CACHE.get(tpl);
+  if (!re) {
+    const pattern =
+      '^(' +
+      tpl
+        .split('/')
+        .map((seg) => escapeSegmentWithParams(seg))
+        .join('/') +
+      ')(?=\\/|$)';
+    re = new RegExp(pattern);
+    if (PREFIX_EXTRACT_RE_CACHE.size >= MAX_PREFIX_RE_CACHE) PREFIX_EXTRACT_RE_CACHE.clear();
+    PREFIX_EXTRACT_RE_CACHE.set(tpl, re);
+  }
+  return re;
+}
+
 function prefixTemplateMatchesConcrete(prefixTemplate, concretePrefix) {
   const tpl = String(prefixTemplate || '').replace(/\/+$/, '');
   const conc = String(concretePrefix || '').replace(/\/+$/, '');
   if (!tpl || !conc) return false;
   if (tpl === conc) return true;
   if (!tpl.includes(':')) return false;
-  const pattern =
-    '^' +
-    tpl
-      .split('/')
-      .map((seg) => escapeSegmentWithParams(seg))
-      .join('/') +
-    '$';
-  return new RegExp(pattern).test(conc);
+  return getPrefixMatchRegex(tpl).test(conc);
 }
 
 function extractMatchingPrefixFromPath(prefixTemplate, concretePath) {
   const tpl = String(prefixTemplate || '').replace(/\/+$/, '');
   const conc = String(concretePath || '');
   if (!tpl || !conc || !tpl.includes(':')) return '';
-  const pattern =
-    '^(' +
-    tpl
-      .split('/')
-      .map((seg) => escapeSegmentWithParams(seg))
-      .join('/') +
-    ')(?=\\/|$)';
-  const m = conc.match(new RegExp(pattern));
+  const m = conc.match(getPrefixExtractRegex(tpl));
   return m ? m[1] : '';
 }
 
@@ -1239,13 +1300,33 @@ export function mergeCapabilities(candidates, meta = {}) {
     return !a || !b || a === b;
   };
 
+  // Pre-index runtimeCaps by `(method, lastPathSegment)` for O(1) suffix lookup in Pass 1!
+  /** @type {Map<string, any[]>} */
+  const runtimeByMethodTail = new Map();
+  for (let i = 0; i < runtimeCaps.length; i++) {
+    const rc = runtimeCaps[i];
+    const rcPath = String(rc.pathTemplate || '').replace(/\/+$/, '');
+    const slash = rcPath.lastIndexOf('/');
+    const tail = slash >= 0 ? rcPath.slice(slash + 1) : rcPath;
+    const bucketKey = `${rc.method}|${tail}`;
+    let bucket = runtimeByMethodTail.get(bucketKey);
+    if (!bucket) {
+      bucket = [];
+      runtimeByMethodTail.set(bucketKey, bucket);
+    }
+    bucket.push(rc);
+  }
+
   // Pass 1: Direct suffix match against runtime endpoints (origin-scoped to prevent cross-host contamination)
   for (const [uKey, uEntry] of [...unresolvedByKey.entries()]) {
     const cleanRaw = String(uEntry.rawPath || '').replace(/\/+$/, '');
     if (!cleanRaw || cleanRaw === '/') continue;
 
-    const matchedRuntime = runtimeCaps.find((rc) => {
-      if (rc.method !== uEntry.method) return false;
+    const rawSlash = cleanRaw.lastIndexOf('/');
+    const rawTail = rawSlash >= 0 ? cleanRaw.slice(rawSlash + 1) : cleanRaw;
+    const candidateRcs = runtimeByMethodTail.get(`${uEntry.method}|${rawTail}`) || [];
+
+    const matchedRuntime = candidateRcs.find((rc) => {
       if (!sameOriginScope(rc.origin, uEntry.origin)) return false;
       const rcPath = String(rc.pathTemplate || '').replace(/\/+$/, '');
       if (rcPath.length <= cleanRaw.length || !rcPath.endsWith(cleanRaw)) return false;
@@ -1323,11 +1404,17 @@ export function mergeCapabilities(candidates, meta = {}) {
     }
   }
 
-  // Pass 1b: Learn dynamic prefixTemplate -> concretePrefix from ANY runtime capability path
-  // Supports BOTH multi-segment templates (e.g. /:gw/api/v1) AND bare single-wildcard templates
-  // anchored by rawPath (e.g. /:param0 + /api/v1/account/token anchored on /:param0/api/v1 -> /sys-proxy)!
+  // Pass 1b: Learn dynamic prefixTemplate -> concretePrefix ONCE per unique template/anchor
+  // (instead of scanning all runtimeCaps for every unresolved entry — eliminates O(N*U) regex storm!)
   const anchoredPrefixMap = new Map(); // `${prefixTemplate}|${anchor}` -> concretePrefix
   if (unresolvedByKey.size > 0 && runtimeCaps.length > 0) {
+    /** @type {Map<string, Set<string>>} */
+    const multiObservedAnchored = new Map();
+    /** @type {Map<string, Set<string>>} */
+    const multiObservedTpl = new Map();
+    const evaluatedAnchoredKeys = new Set();
+    const evaluatedTpls = new Set();
+
     for (const uEntry of unresolvedByKey.values()) {
       const tpl = uEntry.prefixTemplate;
       if (!tpl) continue;
@@ -1336,35 +1423,50 @@ export function mergeCapabilities(candidates, meta = {}) {
         const anchor = extractAnchoredPrefixAnchor(uEntry.rawPath);
         if (!anchor) continue;
         const mapKey = `${tpl}|${anchor}`;
-        if (anchoredPrefixMap.has(mapKey)) continue;
-        const normTpl = tpl.startsWith('/') ? tpl : `/${tpl}`;
-        const anchoredTpl = `${normTpl}${anchor}`;
-        const observed = new Set();
-        for (const rc of runtimeCaps) {
-          const hit = extractMatchingPrefixFromPath(anchoredTpl, rc.pathTemplate);
-          if (hit && hit.endsWith(anchor) && hit.length > anchor.length) {
-            const concreteSeg = hit.slice(0, hit.length - anchor.length);
-            if (concreteSeg && concreteSeg !== '/') observed.add(concreteSeg);
+        if (!evaluatedAnchoredKeys.has(mapKey)) {
+          evaluatedAnchoredKeys.add(mapKey);
+          if (!anchoredPrefixMap.has(mapKey)) {
+            const normTpl = tpl.startsWith('/') ? tpl : `/${tpl}`;
+            const anchoredTpl = `${normTpl}${anchor}`;
+            const observed = new Set();
+            for (let i = 0; i < runtimeCaps.length; i++) {
+              const hit = extractMatchingPrefixFromPath(anchoredTpl, runtimeCaps[i].pathTemplate);
+              if (hit && hit.endsWith(anchor) && hit.length > anchor.length) {
+                const concreteSeg = hit.slice(0, hit.length - anchor.length);
+                if (concreteSeg && concreteSeg !== '/') observed.add(concreteSeg);
+              }
+            }
+            if (observed.size === 1) {
+              anchoredPrefixMap.set(mapKey, [...observed][0]);
+            } else if (observed.size > 1) {
+              multiObservedAnchored.set(mapKey, observed);
+            }
           }
         }
-        if (observed.size === 1) {
-          anchoredPrefixMap.set(mapKey, [...observed][0]);
-        } else if (observed.size > 1) {
-          uEntry.candidatePrefixes = [...new Set([...(uEntry.candidatePrefixes || []), ...observed])];
+        const multi = multiObservedAnchored.get(mapKey);
+        if (multi) {
+          uEntry.candidatePrefixes = [...new Set([...(uEntry.candidatePrefixes || []), ...multi])];
         }
         continue;
       }
 
       if (learnedPrefixMap.has(tpl)) continue;
-      const observedPrefixes = new Set();
-      for (const rc of runtimeCaps) {
-        const hit = extractMatchingPrefixFromPath(tpl, rc.pathTemplate);
-        if (hit) observedPrefixes.add(hit);
+      if (!evaluatedTpls.has(tpl)) {
+        evaluatedTpls.add(tpl);
+        const observedPrefixes = new Set();
+        for (let i = 0; i < runtimeCaps.length; i++) {
+          const hit = extractMatchingPrefixFromPath(tpl, runtimeCaps[i].pathTemplate);
+          if (hit) observedPrefixes.add(hit);
+        }
+        if (observedPrefixes.size === 1) {
+          learnedPrefixMap.set(tpl, [...observedPrefixes][0]);
+        } else if (observedPrefixes.size > 1) {
+          multiObservedTpl.set(tpl, observedPrefixes);
+        }
       }
-      if (observedPrefixes.size === 1) {
-        learnedPrefixMap.set(tpl, [...observedPrefixes][0]);
-      } else if (observedPrefixes.size > 1) {
-        uEntry.candidatePrefixes = [...new Set([...(uEntry.candidatePrefixes || []), ...observedPrefixes])];
+      const multi = multiObservedTpl.get(tpl);
+      if (multi) {
+        uEntry.candidatePrefixes = [...new Set([...(uEntry.candidatePrefixes || []), ...multi])];
       }
     }
   }

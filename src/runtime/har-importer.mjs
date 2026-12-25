@@ -11,11 +11,14 @@ import {
 } from '../cdp/lowcode.mjs';
 import { extractPrincipalFromPayload, mergePrincipals } from './capability-graph.mjs';
 import { compileWorkflowFromHar } from '../extract/workflow-compiler.mjs';
+import { collapseDynamicPathSegments, computeInformativeResponseShape } from './path-collapse.mjs';
+import { extractSessionSecretValues, scrubKnownSecretsFromPath } from '../ir/secret-scan.mjs';
 
 const BLOCKED_TELEMETRY_HOSTS =
   /(^|\.)(google-analytics\.com|googletagmanager\.com|doubleclick\.net|sentry\.io|datadoghq\.com|segment\.io|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)$/i;
 const SIGNING_HEADER_RE = /^(x-sign|x-signature|signature|sign|x-nonce|x-timestamp|x-encrypt|x-sm4|x-hmac)$/i;
-const EXTRA_AUTH_HEADER_RE = /^(x-token|x-access-token|access-token|x-auth-token|token|satoken|x-tenant-id)$/i;
+const EXTRA_AUTH_HEADER_RE = /^(x-token|x-access-token|access-token|x-auth-token|token|satoken|x-tenant-id|jwt|x-jwt)$/i;
+const QUERY_AUTH_TOKEN_RE = /^(token|access_?token|auth_?token|id_?token|jwt|satoken|(?:sso|cas|auth|login)[_-]?ticket)$/i;
 const SCRIPT_URL_EXT_RE = /\.(?:m?js|cjs)$/i;
 const STATIC_NON_SCRIPT_EXT_RE =
   /\.(?:css|scss|less|png|jpg|jpeg|gif|svg|ico|webp|woff2?|ttf|eot|map|mp4|mp3|wasm|pdf)$/i;
@@ -313,6 +316,7 @@ export function importHarObject(harJson, options = {}) {
   let csrfToken = '';
   let bearerToken = '';
   const extraHeaders = {};
+  const queryTokens = {};
   let principal = null;
 
   const runtimeCandidates = [];
@@ -489,12 +493,38 @@ export function importHarObject(harJson, options = {}) {
     }
 
     const queryParams = {};
+    const effectiveStatusPre = classifyEnvelopeResponseStatus(status, parsedResp);
     for (const [k, v] of parsedUrl.searchParams.entries()) {
       queryParams[k] = { type: 'string', required: false, example: sanitizeExampleValue(k, v) };
+      if (
+        trustedAuth &&
+        effectiveStatusPre >= 200 &&
+        effectiveStatusPre < 300 &&
+        QUERY_AUTH_TOKEN_RE.test(k) &&
+        v &&
+        v !== '<redacted>' &&
+        v !== '<redacted-jwt>' &&
+        !/^\{\{.*\}\}$/.test(v)
+      ) {
+        queryTokens[k] = v;
+      }
     }
     for (const qp of req.queryString || []) {
       if (qp?.name && !queryParams[qp.name]) {
         queryParams[qp.name] = { type: 'string', required: false, example: sanitizeExampleValue(qp.name, qp.value) };
+        const qv = String(qp.value ?? '');
+        if (
+          trustedAuth &&
+          effectiveStatusPre >= 200 &&
+          effectiveStatusPre < 300 &&
+          QUERY_AUTH_TOKEN_RE.test(qp.name) &&
+          qv &&
+          qv !== '<redacted>' &&
+          qv !== '<redacted-jwt>' &&
+          !/^\{\{.*\}\}$/.test(qv)
+        ) {
+          queryTokens[qp.name] = qv;
+        }
       }
     }
 
@@ -524,6 +554,7 @@ export function importHarObject(harJson, options = {}) {
       evidence = ['bundle'];
     }
 
+    const sampleResponse = summarizeSampleResponse(status, parsedResp);
     runtimeCandidates.push({
       method,
       url: parsedUrl.pathname,
@@ -541,11 +572,37 @@ export function importHarObject(harJson, options = {}) {
       readiness,
       evidence,
       sourceFile: options.harName || 'import.har',
-      sampleResponse: summarizeSampleResponse(status, parsedResp)
+      sampleResponse,
+      _responseShape: computeInformativeResponseShape(parsedResp, sampleResponse)
     });
   }
 
   groundObservedDictsOntoCandidates(runtimeCandidates, observedDicts);
+
+  const hiddenFormTokenList = [...hiddenFormTokens];
+  const extraApiOrigins = [...observedApiOrigins].filter((o) => o !== primaryOrigin);
+  const session = {
+    origin: primaryOrigin,
+    apiOrigins: extraApiOrigins.length > 0 ? extraApiOrigins : undefined,
+    cookies: [...cookieMap.values()],
+    csrfHeaderName: csrfHeaderName || 'x-csrf-token',
+    csrfToken,
+    bearerToken,
+    extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+    queryTokens: Object.keys(queryTokens).length > 0 ? queryTokens : undefined,
+    hiddenFormTokens: hiddenFormTokenList.length > 0 ? hiddenFormTokenList : undefined,
+    principal: principal || undefined,
+    updatedAt: new Date().toISOString()
+  };
+
+  // Reverse credential scrubbing on captured URL paths + response-shape dynamic path parameter collapsing
+  const knownSecrets = extractSessionSecretValues(session);
+  for (const cand of runtimeCandidates) {
+    if (typeof cand.url === 'string') {
+      cand.url = scrubKnownSecretsFromPath(cand.url, knownSecrets);
+    }
+  }
+  collapseDynamicPathSegments(runtimeCandidates);
 
   const compiledWorkflows = [];
   if (options.compileWorkflow !== false) {
@@ -561,21 +618,6 @@ export function importHarObject(harJson, options = {}) {
       compiledWorkflows.push(wf);
     }
   }
-
-  const hiddenFormTokenList = [...hiddenFormTokens];
-  const extraApiOrigins = [...observedApiOrigins].filter((o) => o !== primaryOrigin);
-  const session = {
-    origin: primaryOrigin,
-    apiOrigins: extraApiOrigins.length > 0 ? extraApiOrigins : undefined,
-    cookies: [...cookieMap.values()],
-    csrfHeaderName: csrfHeaderName || 'x-csrf-token',
-    csrfToken,
-    bearerToken,
-    extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
-    hiddenFormTokens: hiddenFormTokenList.length > 0 ? hiddenFormTokenList : undefined,
-    principal: principal || undefined,
-    updatedAt: new Date().toISOString()
-  };
 
   return {
     origin: primaryOrigin,

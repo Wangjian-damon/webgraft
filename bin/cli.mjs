@@ -3,8 +3,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { isMutatingSafety, mergeCapabilities, validateIrContract } from '../src/ir/schema.mjs';
+import { extractSessionSecretValues, isMutatingSafety, mergeCapabilities, validateIrContract } from '../src/ir/schema.mjs';
 import { captureSessionViaCdp } from '../src/cdp/browser.mjs';
+import { runDoctorChecks } from '../src/runtime/doctor.mjs';
 import { loadSession, mergeSessions, saveSession, redactSession } from '../src/runtime/session-store.mjs';
 import { executeCapability, verifyReadCapabilities } from '../src/runtime/executor.mjs';
 import { executeWorkflow } from '../src/runtime/workflow-runner.mjs';
@@ -44,7 +45,8 @@ const BOOLEAN_FLAGS = new Set([
   'os-dialog',
   'native-approval',
   'strict-tickets',
-  'trust-host-prompt'
+  'trust-host-prompt',
+  'interactive-reauth'
 ]);
 const OPTIONAL_NUMBER_FLAGS = new Set(['attach']);
 const REPEATABLE_CSV_FLAGS = new Set(['prefix', 'extra-url']);
@@ -75,7 +77,7 @@ function parseFlags(argv) {
       }
       const next = argv[i + 1];
       if (OPTIONAL_NUMBER_FLAGS.has(key)) {
-        if (next && /^\d+$/.test(next)) {
+        if (next && /^(?:\d+|auto)$/i.test(next)) {
           flags[key] = next;
           i += 1;
         } else {
@@ -100,11 +102,25 @@ function parseFlags(argv) {
   return { positional, flags };
 }
 
+function usageError(message) {
+  /** @type {Error & { exitCode?: number }} */
+  const err = new Error(message);
+  err.exitCode = 2;
+  return err;
+}
+
+/**
+ * @param {any} val
+ * @param {number | 'auto'} [fallback]
+ * @returns {number | 'auto' | undefined}
+ */
 function resolveAttachPort(val, fallback = 9222) {
   if (!val) return undefined;
   if (val === true) return fallback;
+  if (typeof val === 'string' && val.trim().toLowerCase() === 'auto') return 'auto';
   const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+  if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+  throw usageError(`Invalid --attach value ${JSON.stringify(val)}: expected a port number (1-65535) or "auto"`);
 }
 
 function askYesNo(promptText) {
@@ -119,6 +135,14 @@ function askYesNo(promptText) {
 
 function stringFlag(val) {
   return typeof val === 'string' ? val : '';
+}
+
+function requiredStringFlag(val, flagName) {
+  if (val === undefined || val === false) return '';
+  if (typeof val !== 'string' || !val.trim()) {
+    throw usageError(`${flagName} requires a non-empty value`);
+  }
+  return val.trim();
 }
 
 function parseJsonObjectFlag(raw, flagName = '--args') {
@@ -161,16 +185,17 @@ function usage() {
   console.log(`webgraft (v0.7.0) — Zero-UI Pure-HTTP Bridge, Capability Portrait & Discovery Compiler for Any Web App
 
 Usage:
-  webgraft mcp [--strict-tickets] [--trust-host-prompt] [--home ~/.webgraft] [--ir capabilities.json]
+  webgraft mcp [--strict-tickets] [--trust-host-prompt] [--interactive-reauth] [--home ~/.webgraft] [--ir capabilities.json]
   webgraft init [--dir .] [--strict-tickets]
+  webgraft doctor [--home ~/.webgraft] [--attach [9222|auto]] [--browser-url <http://host:port>] [--site profile.json] [--url <url>] [--app <appId>] [--json]
   webgraft apps [--home ~/.webgraft]
-  webgraft connect [<url-or-dist-dir>] [--site profile.json] [--name portal] [--home ~/.webgraft] [--fresh] [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file>] [--headed | --attach [9222]] [--page-level] [--wait-ms 12000] [--prefix k=v] [--check-permissions <file>] [--diff <prev.json>] [--verify | --no-verify]
-  webgraft harvest <appId-or-url> [--name portal] [--home ~/.webgraft] [--attach [9222] | --headed] [--page-level] [--navigate <url>] [--wait-ms 20000] [--prefix k=v] [--extra-url <url>] [--check-permissions <file>] [--diff <prev.json>] [--verify]
-  webgraft record <appId-or-url> [--name portal] [--home ~/.webgraft] [--attach [9222] | --headed] [--page-level] [--navigate <url>] [--wait-ms 25000] --goal "<business goal>" [--workflow-id <id>] [--allow-cross-origin]
+  webgraft connect [<url-or-dist-dir>] [--site profile.json] [--name portal] [--home ~/.webgraft] [--fresh] [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file>] [--headed | --attach [9222|auto] | --browser-url <url>] [--page-level] [--wait-ms 12000] [--prefix k=v] [--check-permissions <file>] [--diff <prev.json>] [--verify | --no-verify]
+  webgraft harvest <appId-or-url> [--name portal] [--home ~/.webgraft] [--attach [9222|auto] | --browser-url <url> | --headed] [--page-level] [--navigate <url>] [--wait-ms 20000] [--prefix k=v] [--extra-url <url>] [--check-permissions <file>] [--diff <prev.json>] [--verify]
+  webgraft record <appId-or-url> [--name portal] [--home ~/.webgraft] [--attach [9222|auto] | --browser-url <url> | --headed] [--page-level] [--navigate <url>] [--wait-ms 25000] --goal "<business goal>" [--workflow-id <id>] [--report <path>] [--allow-cross-origin]
   webgraft import har <file.har> [--app <appId> | --name <appId>] [--home ~/.webgraft] [--base-url <url>] [--goal "<business goal>"] [--workflow-id <id>] [--prefix k=v] [--out capabilities.json] [--check-permissions <file>] [--diff <prev.json>] [--verify]
   webgraft workflows [--app <appId> | --ir capabilities.json]
   webgraft run-workflow <workflowId> [--app <appId> | --ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--os-dialog | --ticket <id>] [--reason "..."]
-  webgraft compile [<url-or-dist-dir>] [--site profile.json] [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file>] [--headed | --attach [9222]] [--prefix k=v] [--check-permissions <file>] [--diff <prev.json>] [--verify] [--out capabilities.json] [--json]
+  webgraft compile [<url-or-dist-dir>] [--site profile.json] [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file>] [--headed | --attach [9222|auto] | --browser-url <url>] [--prefix k=v] [--check-permissions <file>] [--diff <prev.json>] [--verify] [--out capabilities.json] [--json]
   webgraft ask "<natural language goal>" [--app <appId> | --ir capabilities.json] [--execute] [--session .webgraft/session.json] [--json]
   webgraft verify [--app <appId> | --ir capabilities.json] [--session .webgraft/session.json] [--limit 25]
   webgraft approvals [--pending]
@@ -178,9 +203,9 @@ Usage:
   webgraft deny <ticketId>
   webgraft approve-ui [--port 4179]
   webgraft analyze [<url-or-dist-dir>] [--site profile.json] [--extra-url <url1,url2>] [--repo <src-dir>] [--openapi <file-or-url>] [--prefix k=v] [--check-permissions <file>] [--diff <prev.json>] [--out capabilities.json] [--max-chunks 100] [--allow-cross-origin]
-  webgraft capture <url> [--headed] [--attach [9222]] [--page-level] [--wait-ms 5000] [--ir capabilities.json] [--session .webgraft/session.json]
+  webgraft capture <url> [--headed] [--attach [9222|auto] | --browser-url <url>] [--page-level] [--wait-ms 5000] [--ir capabilities.json] [--session .webgraft/session.json]
   webgraft diff <old-ir.json> <new-ir.json>
-  webgraft validate <capabilities.json> [--strict]
+  webgraft validate <capabilities.json> [--strict] [--session <session.json>]
   webgraft list [--app <appId> | --ir capabilities.json] [--filter <keyword>]
   webgraft run <capabilityId> [--app <appId> | --ir capabilities.json] [--session .webgraft/session.json] [--args '{"k":"v"}'] [--os-dialog | --confirm | --ticket <id>] [--reason "..."] [--mode page-fetch]`);
 }
@@ -209,6 +234,32 @@ async function main() {
   const { positional, flags } = parseFlags(rest);
   const homeDir = resolveWebGraftHome(flags.home ? String(flags.home) : '');
   const approvalStoreDir = path.resolve(String(flags['approvals-dir'] || path.join(homeDir, 'approvals')));
+
+  if (cmd === 'doctor') {
+    const report = await runDoctorChecks({
+      homeDir,
+      attachPort: flags.attach !== undefined ? resolveAttachPort(flags.attach, 'auto') : undefined,
+      browserUrl: requiredStringFlag(flags['browser-url'], '--browser-url'),
+      userDataDir: requiredStringFlag(flags['user-data-dir'], '--user-data-dir'),
+      siteProfilePath: requiredStringFlag(flags.site, '--site'),
+      targetUrl: requiredStringFlag(flags.url, '--url') || positional[0] || '',
+      appId: requiredStringFlag(flags.app, '--app')
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(
+        `webgraft doctor (${report.status.toUpperCase()}) — ok=${report.summary.ok}, warn=${report.summary.warn}, error=${report.summary.error}`
+      );
+      for (const c of report.checks) {
+        const tag = c.status === 'ok' ? '[OK]  ' : c.status === 'warn' ? '[WARN]' : '[ERR] ';
+        console.log(`  ${tag} ${c.name}: ${c.message}`);
+        if (c.hint) console.log(`         hint: ${c.hint}`);
+      }
+    }
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
 
   if (cmd === 'apps') {
     const apps = await listRegisteredApps({ homeDir });
@@ -249,8 +300,9 @@ async function main() {
       expectedPermissions: flags['check-permissions'] ? String(flags['check-permissions']) : '',
       diffFromPath: flags.diff ? String(flags.diff) : '',
       mergeExisting: !flags.fresh,
-      loginMode: flags.headed ? 'headed' : flags.attach ? 'attach' : 'none',
+      loginMode: flags.headed ? 'headed' : flags.attach || flags['browser-url'] ? 'attach' : 'none',
       attachPort: resolveAttachPort(flags.attach),
+      browserUrl: requiredStringFlag(flags['browser-url'], '--browser-url'),
       waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : undefined,
       forcePageLevel: Boolean(flags['page-level']),
       allowCrossOrigin: Boolean(flags['allow-cross-origin']),
@@ -392,13 +444,15 @@ async function main() {
       url: isDirectUrl ? targetOrAppId : '',
       name: flags.name ? String(flags.name) : '',
       mode: flags.headed ? 'headed' : 'attach',
-      attachPort: resolveAttachPort(flags.attach, 9222),
+      attachPort: flags.attach ? resolveAttachPort(flags.attach, 9222) : flags['browser-url'] ? undefined : 9222,
+      browserUrl: requiredStringFlag(flags['browser-url'], '--browser-url'),
       forcePageLevel: Boolean(flags['page-level']),
       navigateUrl: flags.navigate ? String(flags.navigate) : '',
       interactiveWait: Boolean(flags.headed) && !flags['wait-ms'],
       waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : 25000,
       allowCrossOrigin: Boolean(flags['allow-cross-origin']),
       recordWorkflow: true,
+      recordReportPath: stringFlag(flags.report),
       workflowGoal: stringFlag(flags.goal),
       workflowId: stringFlag(flags['workflow-id']),
       verify: Boolean(flags.verify),
@@ -412,7 +466,7 @@ async function main() {
         }
       }
     });
-    const { ir, saved, session, captured, compiledWorkflows, elapsedMs } = res;
+    const { ir, saved, session, captured, compiledWorkflows, recordReportPath, elapsedMs } = res;
     console.log(
       JSON.stringify(
         {
@@ -420,6 +474,7 @@ async function main() {
           schemaVersion: ir.schemaVersion,
           appId: saved.meta.appId,
           elapsedMs,
+          reportPath: recordReportPath,
           trafficCaptured: captured.trafficCount,
           compiledWorkflows: (compiledWorkflows || []).map((w) => ({
             id: w.id,
@@ -504,7 +559,12 @@ async function main() {
       url: isDirectUrl ? targetOrAppId : '',
       name: flags.name ? String(flags.name) : '',
       mode: flags.headed ? 'headed' : 'attach',
-      attachPort: flags.attach ? resolveAttachPort(flags.attach, 9222) : flags.headed ? undefined : 9222,
+      attachPort: flags.attach
+        ? resolveAttachPort(flags.attach, 9222)
+        : flags.headed || flags['browser-url']
+          ? undefined
+          : 9222,
+      browserUrl: requiredStringFlag(flags['browser-url'], '--browser-url'),
       forcePageLevel: Boolean(flags['page-level']),
       navigateUrl: flags.navigate ? String(flags.navigate) : '',
       interactiveWait: !flags['wait-ms'],
@@ -591,10 +651,11 @@ async function main() {
     let capturedSummary = null;
 
     const captureTargetUrl = /^https?:\/\//i.test(target) ? target : analyzed.meta.baseUrl;
-    if (analyzed.isUrl && captureTargetUrl && (flags.headed || flags.attach || flags.capture)) {
+    if (analyzed.isUrl && captureTargetUrl && (flags.headed || flags.attach || flags['browser-url'] || flags.capture)) {
       const captured = await captureSessionViaCdp(captureTargetUrl, {
         headed: Boolean(flags.headed),
         attachPort: resolveAttachPort(flags.attach),
+        browserUrl: requiredStringFlag(flags['browser-url'], '--browser-url'),
         forcePageLevel: Boolean(flags['page-level']),
         waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : undefined,
         allowCrossOrigin: Boolean(flags['allow-cross-origin']),
@@ -876,10 +937,30 @@ async function main() {
 
   if (cmd === 'validate') {
     const targetPath = positional[0];
-    if (!targetPath) throw new Error('validate requires <capabilities.json>');
+    if (!targetPath) throw usageError('validate requires <capabilities.json>');
     const ir = JSON.parse(await fs.readFile(path.resolve(targetPath), 'utf8'));
-    const report = validateIrContract(ir, { requireElapsedMs: Boolean(flags.strict) });
-    console.log(JSON.stringify({ file: path.resolve(targetPath), ...report }, null, 2));
+    const sessionFlagPath = requiredStringFlag(flags.session, '--session');
+    let knownSecrets = [];
+    if (sessionFlagPath) {
+      const sess = await loadSession(path.resolve(sessionFlagPath));
+      if (!sess) throw new Error(`Could not load session file: ${path.resolve(sessionFlagPath)}`);
+      knownSecrets = extractSessionSecretValues(sess);
+    }
+    const report = validateIrContract(ir, {
+      requireElapsedMs: Boolean(flags.strict),
+      knownSecrets
+    });
+    console.log(
+      JSON.stringify(
+        {
+          file: path.resolve(targetPath),
+          sessionChecked: Boolean(sessionFlagPath) || undefined,
+          ...report
+        },
+        null,
+        2
+      )
+    );
     if (!report.ok) process.exitCode = 1;
     return;
   }
@@ -914,6 +995,7 @@ async function main() {
     const captured = await captureSessionViaCdp(url, {
       headed: Boolean(flags.headed),
       attachPort: resolveAttachPort(flags.attach),
+      browserUrl: requiredStringFlag(flags['browser-url'], '--browser-url'),
       forcePageLevel: Boolean(flags['page-level']),
       waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : undefined,
       allowCrossOrigin: Boolean(flags['allow-cross-origin']),
@@ -1059,6 +1141,7 @@ async function main() {
       portalName: String(flags.name || 'portal'),
       strictTickets: Boolean(flags['strict-tickets'] || process.env.WEBGRAFT_STRICT_TICKETS === '1'),
       trustHostPrompt: Boolean(flags['trust-host-prompt'] || process.env.WEBGRAFT_TRUST_HOST_PROMPT === '1'),
+      allowInteractiveReauth: Boolean(flags['interactive-reauth'] || process.env.WEBGRAFT_INTERACTIVE_REAUTH === '1'),
       auditLogPath: path.join(homeDir, 'audit.jsonl')
     });
     return;
@@ -1102,5 +1185,5 @@ async function main() {
 
 main().catch((err) => {
   console.error(`Error: ${err.message}`);
-  process.exit(1);
+  process.exit(Number.isInteger(err?.exitCode) ? err.exitCode : 1);
 });

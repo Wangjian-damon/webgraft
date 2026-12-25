@@ -4,7 +4,8 @@
  * and secret-isolation invariants across CLI, MCP, tests, and release gates.
  */
 
-import { isSensitiveParamKey, RAW_JWT_RE } from '../cdp/lowcode.mjs';
+import { isSafeTemplatePlaceholder, isSensitiveParamKey, RAW_JWT_RE } from '../cdp/lowcode.mjs';
+import { scanObjectForSecrets } from './secret-scan.mjs';
 
 const VALID_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 const VALID_SAFETY = new Set(['READ', 'READ_POST', 'WRITE', 'DANGEROUS_WRITE']);
@@ -26,7 +27,7 @@ const VALID_RUN_MODES = new Set(['cold-static', 'authenticated', 'har-import', '
 function findUnredactedSecretInExample(keyName, val, pathLabel, fail, depth = 0) {
   if (val === undefined || val === null || depth > 5) return;
   if (typeof val === 'string') {
-    if (!val || val === '<redacted>' || val === '<redacted-jwt>') return;
+    if (!val || val === '<redacted>' || val === '<redacted-jwt>' || isSafeTemplatePlaceholder(val)) return;
     if (isSensitiveParamKey(keyName) || RAW_JWT_RE.test(val)) {
       fail(`${pathLabel}: unredacted sensitive example detected`);
     }
@@ -54,7 +55,7 @@ function findUnredactedSecretInExample(keyName, val, pathLabel, fail, depth = 0)
 /**
  * Validate a compiled WebGraft Capability Graph IR against the v0.7.0 contract.
  * @param {any} ir
- * @param {{ requireElapsedMs?: boolean }} [options]
+ * @param {{ requireElapsedMs?: boolean, knownSecrets?: string[] }} [options]
  * @returns {{ ok: boolean, errors: string[], warnings: string[] }}
  */
 export function validateIrContract(ir, options = {}) {
@@ -123,7 +124,7 @@ export function validateIrContract(ir, options = {}) {
     if (RAW_JWT_RE.test(serializedAuthHints)) {
       fail('Secret leak detected: raw JWT token found inside target.authHints');
     }
-    if ('cookies' in authHints || 'bearerToken' in authHints || 'csrfToken' in authHints) {
+    if ('cookies' in authHints || 'bearerToken' in authHints || 'csrfToken' in authHints || 'queryTokens' in authHints) {
       fail('Secret leak detected: raw session secret fields present in target.authHints');
     }
   }
@@ -238,6 +239,20 @@ export function validateIrContract(ir, options = {}) {
             }
             if (!VALID_SAFETY.has(st.safety)) fail(`${sPrefix}: invalid safety ${JSON.stringify(st.safety)}`);
             if (st.safety === 'WRITE' || st.safety === 'DANGEROUS_WRITE') hasMutating = true;
+            if (st.sessionBindings !== undefined) {
+              if (!Array.isArray(st.sessionBindings)) {
+                fail(`${sPrefix}.sessionBindings must be an array when present`);
+              } else {
+                for (let sbIdx = 0; sbIdx < st.sessionBindings.length; sbIdx++) {
+                  const sb = st.sessionBindings[sbIdx];
+                  if (!sb || typeof sb !== 'object' || typeof sb.target !== 'string' || !sb.target) {
+                    fail(`${sPrefix}.sessionBindings[${sbIdx}] must have a non-empty target`);
+                  } else if ('value' in sb) {
+                    fail(`${sPrefix}.sessionBindings[${sbIdx}]: secret leak detected (must not embed raw value)`);
+                  }
+                }
+              }
+            }
             if (st.staticDefaults && typeof st.staticDefaults === 'object') {
               for (const [dk, dv] of Object.entries(st.staticDefaults)) {
                 const leafKey = dk.split('.').pop() || dk;
@@ -355,6 +370,22 @@ export function validateIrContract(ir, options = {}) {
     }
   }
 
+  // 9. Deep secret leak & reverse credential taint scan across the entire IR
+  const secretScan = scanObjectForSecrets(ir, {
+    knownSecrets: Array.isArray(options.knownSecrets) ? options.knownSecrets : [],
+    rootLabel: 'ir'
+  });
+  for (const finding of secretScan.findings) {
+    // Avoid duplicating raw JWT errors already flagged directly in authHints/workflows
+    if (
+      finding.rule === 'raw_jwt' &&
+      (finding.path.startsWith('ir.target.authHints') || finding.path.startsWith('ir.workflows'))
+    ) {
+      continue;
+    }
+    fail(`Secret leak detected (${finding.rule}) at ${finding.path}: ${finding.preview}`);
+  }
+
   if (caps && caps.length === 0 && unres && unres.length === 0) {
     warn('IR has 0 capabilities and 0 unresolved endpoints');
   }
@@ -366,7 +397,7 @@ export function validateIrContract(ir, options = {}) {
  * Throw a descriptive error if an IR violates the v0.7.0 contract.
  * @param {any} ir
  * @param {string} [label]
- * @param {{ requireElapsedMs?: boolean }} [options]
+ * @param {{ requireElapsedMs?: boolean, knownSecrets?: string[] }} [options]
  */
 export function assertIrContract(ir, label = 'IR', options = {}) {
   const res = validateIrContract(ir, options);
