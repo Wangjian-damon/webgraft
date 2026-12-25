@@ -57,7 +57,7 @@ function startServer(handler) {
 
 test('Composite-First routing: routes leave request to run_workflow with Chinese enumLabels & days, keeps atomic reads, blocks OOD chat channel & cold-scan workflows', async () => {
   const oaIr = {
-    schemaVersion: '0.7.0',
+    schemaVersion: '0.8.0',
     target: { baseUrl: 'https://oa.corp.example', authHints: { authCaptured: true } },
     capabilities: [
       {
@@ -597,7 +597,7 @@ test('Audit Round 2 Regression: WHATWG control-char URL smuggling, cross-origin 
 
 test('Audit Round 2 Regression: numeric enumLabels priority, calendar date guard, symmetric chat_message, cold-scan stale profile, delete-log isolation, Markdown escape & CLI --args null', async () => {
   const ir = {
-    schemaVersion: '0.7.0',
+    schemaVersion: '0.8.0',
     target: { baseUrl: 'https://oa.corp.example', authHints: { authCaptured: true } },
     capabilities: [
       {

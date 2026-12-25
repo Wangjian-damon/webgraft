@@ -2455,7 +2455,7 @@ test('v0.6.0 Hub-Ready Discovery Contracts: AST permissionGates + audit, join ke
     permissionGates: ext.permissionGates,
     expectedPermissionCodes: ['BUSINESS_PRODUCTION_EDIT', 'orgMerchant_add', 'UNSEEN_PERMISSION_KEY_48']
   });
-  assert.equal(coldIr.schemaVersion, '0.7.0');
+  assert.equal(coldIr.schemaVersion, '0.8.0');
   assert.equal(coldIr.runManifest.mode, 'cold-static');
   assert.equal(coldIr.runManifest.authCaptured, false);
   assert.equal(coldIr.stats.evidenceTiers.discovered, coldIr.capabilities.length);
@@ -3149,7 +3149,7 @@ test('v0.6.0 Two-Axis Review Hardening Regressions: minified permissionGates, pa
       ).result.content[0].text
     );
     assert.equal(mcpSiteConn.ok, true, 'MCP connect_app with siteProfilePath must succeed');
-    assert.equal(mcpSiteConn.schemaVersion, '0.7.0');
+    assert.equal(mcpSiteConn.schemaVersion, '0.8.0');
     assert.equal(typeof mcpSiteConn.runManifest.elapsedMs, 'number', 'runManifest.elapsedMs must be recorded');
     assert.equal(mcpSiteConn.runManifest.hosts.length, 3);
     assert.ok(mcpSiteConn.runManifest.hosts.every((h) => typeof h.elapsedMs === 'number'), 'Every host in runManifest must record elapsedMs');
@@ -3173,7 +3173,7 @@ test('v0.6.0 Two-Axis Review Hardening Regressions: minified permissionGates, pa
       ).result.content[0].text
     );
     assert.equal(standaloneHar.ok, true, 'MCP harvest_app mode="har" must work with harPath alone');
-    assert.equal(standaloneHar.schemaVersion, '0.7.0');
+    assert.equal(standaloneHar.schemaVersion, '0.8.0');
     assert.equal(typeof standaloneHar.runManifest.elapsedMs, 'number');
     assert.equal(standaloneHar.verifySkipped, true, 'Offline HAR import without verify=true must flag verifySkipped');
     assert.match(standaloneHar.verifyNote, /Offline HAR import/);

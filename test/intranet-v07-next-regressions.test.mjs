@@ -445,7 +445,7 @@ test('P1-1: proxy prefixes are never misclassified as /:id, ACF-QL envelope scaf
 
 test('P1-2: Chinese natural-language arg extraction (用户ID是...) and read-goal workflow routing beat atomic distractors without weakening write-goal isolation', () => {
   const ir = {
-    schemaVersion: '0.7.0',
+    schemaVersion: '0.8.0',
     target: { baseUrl: 'https://portal.test', authHints: { authCaptured: true } },
     capabilities: [
       {
@@ -826,7 +826,7 @@ test('Audit Hardening: ACF-QL fail-closed safety (transport fetch, outer READ_PO
 
   // 4. Required #5 + Opt #1: CJK + ASCII `\b` boundary & DANGEROUS_WRITE read-goal guard
   const boundaryIr = {
-    schemaVersion: '0.7.0',
+    schemaVersion: '0.8.0',
     target: { baseUrl: 'https://portal.test', authHints: { authCaptured: true } },
     capabilities: [
       {
@@ -863,7 +863,7 @@ test('Audit Hardening: ACF-QL fail-closed safety (transport fetch, outer READ_PO
 
   // Dotted ACF-QL input path extraction & non-ID `valid` param not blocking single-ID extraction
   const dottedIr = {
-    schemaVersion: '0.7.0',
+    schemaVersion: '0.8.0',
     target: { baseUrl: 'https://portal.test', authHints: { authCaptured: true } },
     capabilities: [
       {

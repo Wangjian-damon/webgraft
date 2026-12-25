@@ -13,7 +13,7 @@ import { runConnectWorkflow, runHarvestWorkflow } from '../src/core/workflows.mj
 import { runInitSetup } from '../src/init/setup.mjs';
 import { matchIntentAcrossApps } from '../src/runtime/registry.mjs';
 
-test('IR Contract Validator: accepts valid v0.7.0 IR and rejects every structural, cold-scan & secret-leak violation', () => {
+test('IR Contract Validator: accepts valid v0.8.0 IR and rejects every structural, cold-scan & secret-leak violation', () => {
   const validIr = mergeCapabilities(
     [
       { method: 'GET', url: '/api/v1/items', evidence: ['bundle'] },

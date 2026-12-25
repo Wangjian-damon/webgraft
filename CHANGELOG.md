@@ -4,6 +4,21 @@ All notable changes to `webgraft` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-25
+
+### Added
+- **Standalone Zero-Chrome Sandbox (`npx webgraft demo`)**: 1-second local live showcase (`src/runtime/demo.mjs`, supports `--json`) that runs real `oxc-parser` AST compilation, parallel pure-HTTP REST+GraphQL reads, RBAC `BLOCKED_PERMISSION`, `READ_ONLY_TOOL_VIOLATION`, fail-closed single-use SHA-256 approval tickets + Post-Write Read-Back verification, and live `v1 -> v2` Bundle-Diff self-healing with zero Chrome and zero external fixtures.
+- **Trace-to-Workflow Compiler & Composite Workflows (`run_workflow`, `webgraft record` / `workflows` / `run-workflow`)**: Compiles multi-step browser/HAR traces into Composite Workflows with silent pre-flight reads, hidden HTML `formToken` extraction, dictionary enum grounding, session token bindings, and collapsed single human confirmation across multiple writes.
+- **Legacy OA Single-URL RPC Splitting & Pinning**: Distinguishes distinct RPC actions multiplexed over a single endpoint (`?method=` / body `action=`) with per-action safety classification and callable readiness.
+- **Chrome 146 Auto-Connect, Remote CDP & Diagnostics (`webgraft doctor`, `--attach auto`, `--browser-url`)**: Automatically discovers `DevToolsActivePort` and direct Chrome 146 WebSocket endpoints (`src/cdp/discovery.mjs`), plus a full environment/session/CDP/site diagnostic CLI (`src/runtime/doctor.mjs`).
+- **100× Scale Compiler & Runtime Pipelines**: Content-addressed per-chunk AST cache (`src/extract/chunk-cache.mjs`), parallel AST worker (`src/extract/ast-worker.mjs`), response-shape dynamic path collapsing (`src/runtime/path-collapse.mjs`), and read-only batch `fanOut`/`join`/`filter`/`project`/`aggregate` pipelines (`src/runtime/read-pipeline.mjs`).
+- **WebGraft-Bench v5 Frontier Suites & CI Regression Gate (`npm run eval:check`)**: Added L1-OA, L5 Trace-to-Workflow, and L6-Sim stateful dual-system OA+ERP evaluation suites enforced on every CI run.
+- **Developer-First Documentation & Technical Reference**: Repositioned [README.md](./README.md) & [README.zh-CN.md](./README.zh-CN.md) with 10-second onboarding, honest warm vs cold benchmarks, refreshed `v0.8.0` demo GIF/MP4, and deep technical reference in [docs/reference.md](./docs/reference.md).
+
+### Security
+- **Deep Secret Leak Scanner & Reverse Credential Tainting (`src/ir/secret-scan.mjs`)**: Scans nested IR structures, URLs, and HAR examples for leaked credentials (`validate --session`) and scrubs known session tokens from recorded paths.
+- **OA & Workflow Hardening**: Enforced WHATWG control-char URL smuggling rejection, backslash step path rejection, cross-origin redirect header isolation, QR/SSO HTML login redirect detection, approval ticket creation audit logs, and strict fail-closed cold-scan workflow refusal.
+
 ## [0.7.0] - 2026-12-18
 
 ### Security

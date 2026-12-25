@@ -77,6 +77,23 @@ async function main() {
     errors.push(`IR schemaVersion (${sampleIr.schemaVersion}) !== package.json version (${pkg.version})`);
   }
 
+  const [majorMinor] = String(pkg.version).match(/^\d+\.\d+/) || [];
+  const expectedUa = `webgraft/${majorMinor} (+authorized-analyzer)`;
+  for (const rel of ['src/cdp/browser.mjs', 'src/extract/bundle-loader.mjs']) {
+    const srcText = await fs.readFile(path.join(ROOT, rel), 'utf8');
+    if (!srcText.includes(expectedUa)) {
+      errors.push(`${rel} missing synced user-agent "${expectedUa}"`);
+    }
+  }
+  const doctorSrc = await fs.readFile(path.join(ROOT, 'src/runtime/doctor.mjs'), 'utf8');
+  if (!doctorSrc.includes(`schemaVersion: '${pkg.version}'`)) {
+    errors.push(`src/runtime/doctor.mjs schemaVersion mismatch: expected '${pkg.version}'`);
+  }
+  const cacheSrc = await fs.readFile(path.join(ROOT, 'src/extract/chunk-cache.mjs'), 'utf8');
+  if (!cacheSrc.includes(`'v1-${pkg.version}'`)) {
+    errors.push(`src/extract/chunk-cache.mjs CHUNK_CACHE_SCHEMA_VERSION mismatch: expected 'v1-${pkg.version}'`);
+  }
+
   // 3. MCP tool schema budget
   const toolsReply = await mcp.handleRequest({ id: 2, method: 'tools/list' });
   const tools = toolsReply?.result?.tools || [];

@@ -1,6 +1,6 @@
-# WebGraft Technical Reference & Discovery Contracts (`v0.7.0`)
+# WebGraft Technical Reference & Discovery Contracts (`v0.8.0`)
 
-This document collects the full compiler capabilities, IR `v0.7.0` discovery contract, enterprise authentication & workflow protocols, CLI flags, security invariants, and offline evaluation suite (`WebGraft-Bench v5`) referenced from the main [README](../README.md).
+This document collects the full compiler capabilities, IR `v0.8.0` discovery contract, enterprise authentication & workflow protocols, CLI flags, security invariants, and offline evaluation suite (`WebGraft-Bench v5`) referenced from the main [README](../README.md).
 
 ---
 
@@ -20,7 +20,7 @@ WebGraft parses live minified JS bundles, local TypeScript/Vue repositories (`--
 
 ---
 
-## 2. Hub-Ready Discovery Contract (`schemaVersion: "0.7.0"`)
+## 2. Hub-Ready Discovery Contract (`schemaVersion: "0.8.0"`)
 
 Validate any IR file strictly with:
 
@@ -156,7 +156,7 @@ webgraft run-workflow <workflowId> --app <appId>              # Execute Composit
 webgraft apps                                                 # List registered apps & session status
 webgraft ask "<goal>" [--app <appId>] [--execute]             # Natural-language intent routing / execution
 webgraft diff <old-ir.json> <new-ir.json>                     # Manifest-aware diff across runs
-webgraft validate <capabilities.json> [--strict]              # Strict v0.7.0 IR contract verification
+webgraft validate <capabilities.json> [--strict]              # Strict v0.8.0 IR contract verification
 webgraft approvals [--pending] / approve <id> / deny <id>     # Manage headless cryptographic tickets
 ```
 

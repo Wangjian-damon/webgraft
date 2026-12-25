@@ -356,7 +356,7 @@ export async function runDoctorChecks({
   return {
     ok: summary.error === 0,
     status,
-    schemaVersion: '0.7.0',
+    schemaVersion: '0.8.0',
     homeDir,
     summary,
     checks

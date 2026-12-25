@@ -334,7 +334,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const cacheOpts = { cacheDir: options.cacheDir || '', useDisk: options.useDiskCache !== false };
   const knownChunkHashes = options.knownChunkHashes && typeof options.knownChunkHashes === 'object' ? options.knownChunkHashes : null;
   const headers = {
-    'user-agent': 'webgraft/0.7 (+authorized-analyzer)',
+    'user-agent': 'webgraft/0.8 (+authorized-analyzer)',
     ...(options.headers || {})
   };
 
