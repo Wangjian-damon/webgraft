@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import {
   attachCdpBrowser,
   captureSessionViaCdp,
+  launchCdpBrowser,
   normalizeBrowserUrl,
   probeChromeAttach,
   readDevToolsActivePort,
@@ -715,5 +716,67 @@ test('Upgrade 3b: webgraft doctor CLI & validate --session E2E (exit codes 0/1/2
     }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('launchCdpBrowser teardown: kills orphan process tree, closes stderr pipe & removes userDataDir on error/early-exit/timeout', async () => {
+  // 1. Non-existent executable -> proc 'error' rejects cleanly
+  await assert.rejects(
+    () => launchCdpBrowser({ executablePath: path.join(os.tmpdir(), `missing-chrome-${Date.now()}`), launchTimeoutMs: 500 }),
+    /ENOENT|spawn/i
+  );
+
+  // 2. Early exit (passing Node itself with Chrome flags fails immediately with non-zero code)
+  await assert.rejects(
+    () => launchCdpBrowser({ executablePath: process.execPath, launchTimeoutMs: 1500 }),
+    /Chrome exited early/
+  );
+
+  // 3. POSIX timeout against a fast shell stub that ignores SIGTERM, spawns a grandchild holding stderr,
+  //    and records its own PID, grandchild PID, and the exact --user-data-dir path passed by launchCdpBrowser.
+  if (process.platform !== 'win32') {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'webgraft-mock-chrome-'));
+    const infoFile = path.join(tmpDir, 'proc-info.txt');
+    const mockExe = path.join(tmpDir, 'mock-chrome.sh');
+    await fs.writeFile(
+      mockExe,
+      `#!/bin/sh\n` +
+        `trap '' TERM\n` +
+        `UD=""\n` +
+        `for arg in "$@"; do\n` +
+        `  case "$arg" in --user-data-dir=*) UD="\${arg#--user-data-dir=}" ;; esac\n` +
+        `done\n` +
+        `sleep 30 &\n` +
+        `CHILD=$!\n` +
+        `printf '%s\\n%s\\n%s\\n' "$$" "$CHILD" "$UD" > ${JSON.stringify(infoFile)}\n` +
+        `wait "$CHILD"\n`,
+      { mode: 0o755 }
+    );
+
+    try {
+      await assert.rejects(
+        () => launchCdpBrowser({ executablePath: mockExe, launchTimeoutMs: 450 }),
+        /Timed out waiting for Chrome DevTools WS URL after 450ms/
+      );
+      const [parentPidStr, childPidStr, recordedUserDataDir] = (await fs.readFile(infoFile, 'utf8')).trim().split('\n');
+      const parentPid = Number(parentPidStr);
+      const childPid = Number(childPidStr);
+      assert.ok(parentPid > 0 && childPid > 0, `Expected valid PIDs, got ${parentPidStr}/${childPidStr}`);
+      assert.ok(recordedUserDataDir && recordedUserDataDir.includes('webgraft-chrome-'), 'Expected recorded userDataDir');
+
+      const isPidAlive = (pid) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      assert.equal(isPidAlive(parentPid), false, 'Timed-out Chrome parent PID must be killed');
+      assert.equal(isPidAlive(childPid), false, 'Timed-out Chrome grandchild PID must also be killed via process group');
+      await assert.rejects(() => fs.access(recordedUserDataDir), 'Timed-out Chrome userDataDir must be removed');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 });

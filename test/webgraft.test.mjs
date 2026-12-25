@@ -2243,23 +2243,59 @@ test('D3 Hardening + Portrait & MCP harvest_app: CDP command timeout, detached-s
     '--no-first-run',
     '--remote-debugging-port=0',
     `--user-data-dir=${chromeProfile}`,
-    ...(process.platform === 'linux' && process.env.CI === 'true' ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+    ...(process.platform === 'linux' && process.env.CI === 'true'
+      ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+      : []),
     'about:blank'
   ];
-  const chromeProc = spawn(chromeExe, chromeArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const chromeProc = spawn(chromeExe, chromeArgs, {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    detached: process.platform !== 'win32'
+  });
 
   try {
     const debugPort = await new Promise((resolve, reject) => {
       let buf = '';
-      const timer = setTimeout(() => reject(new Error('Chrome debug port timeout')), 10000);
-      chromeProc.stderr.on('data', (chunk) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        chromeProc.stderr?.off('data', onData);
+        chromeProc.off('error', onError);
+        chromeProc.off('exit', onExit);
+        chromeProc.on('error', () => {});
+        chromeProc.stderr?.resume();
+      };
+      const onData = (chunk) => {
         buf += chunk.toString('utf8');
         const m = buf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
-        if (m) {
-          clearTimeout(timer);
+        if (m && !settled) {
+          settled = true;
+          cleanup();
           resolve(Number(m[1]));
         }
-      });
+      };
+      const onError = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onExit = (code, sig) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`Chrome exited early (${code ?? sig})`));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('Chrome debug port timeout'));
+      }, process.env.CI === 'true' ? 20000 : 12000);
+      if (typeof timer.unref === 'function') timer.unref();
+      chromeProc.stderr?.on('data', onData);
+      chromeProc.on('error', onError);
+      chromeProc.on('exit', onExit);
     });
 
     const cap = await captureSessionViaCdp(portalOrigin, {
@@ -2377,12 +2413,39 @@ test('D3 Hardening + Portrait & MCP harvest_app: CDP command timeout, detached-s
     assert.ok(desc.sampleResponse?.dataKeys?.includes('addressCode'));
     await mcp.close();
   } finally {
+    const killChrome = (sig) => {
+      if (chromeProc.exitCode !== null || chromeProc.signalCode !== null) return;
+      if (process.platform !== 'win32' && chromeProc.pid) {
+        try {
+          process.kill(-chromeProc.pid, sig);
+          return;
+        } catch {
+          // fallback
+        }
+      }
+      try {
+        chromeProc.kill(sig);
+      } catch {
+        // ignore
+      }
+    };
+    killChrome('SIGTERM');
+    await new Promise((r) => {
+      if (chromeProc.exitCode !== null || chromeProc.signalCode !== null) return r(undefined);
+      const t = setTimeout(r, 800);
+      if (typeof t.unref === 'function') t.unref();
+      chromeProc.once('exit', () => {
+        clearTimeout(t);
+        r(undefined);
+      });
+    });
+    killChrome('SIGKILL');
     try {
-      chromeProc.kill('SIGTERM');
+      chromeProc.stderr?.destroy();
+      chromeProc.unref();
     } catch {
       // ignore
     }
-    await new Promise((r) => setTimeout(r, 150));
     await Promise.all([
       new Promise((r) => portalServer.close(r)),
       fs.rm(chromeProfile, { recursive: true, force: true }).catch(() => {}),

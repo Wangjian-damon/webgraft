@@ -568,6 +568,62 @@ export async function attachCdpBrowser({
   };
 }
 
+async function terminateChromeProc(proc, { graceful = true } = {}) {
+  if (!proc) return;
+  const isAlive = () => proc.exitCode === null && proc.signalCode === null;
+  const killTree = (signal) => {
+    if (!isAlive()) return;
+    if (process.platform !== 'win32' && proc.pid) {
+      try {
+        process.kill(-proc.pid, signal);
+        return;
+      } catch {
+        // fallback to direct PID
+      }
+    }
+    try {
+      proc.kill(signal);
+    } catch {
+      // ignore
+    }
+  };
+  const waitForExit = (timeoutMs) => {
+    if (!isAlive()) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        proc.off('exit', finish);
+        resolve(undefined);
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      proc.once('exit', finish);
+    });
+  };
+
+  if (graceful && isAlive()) {
+    killTree('SIGTERM');
+    await waitForExit(1200);
+  }
+  if (isAlive()) {
+    killTree('SIGKILL');
+    await waitForExit(500);
+  }
+  try {
+    proc.stderr?.destroy();
+  } catch {
+    // ignore
+  }
+  try {
+    proc.unref();
+  } catch {
+    // ignore
+  }
+}
+
 export async function launchCdpBrowser(options = {}) {
   const executablePath = options.executablePath || (await discoverBrowserExecutable());
   if (!executablePath) {
@@ -579,7 +635,7 @@ export async function launchCdpBrowser(options = {}) {
     process.platform === 'linux' && (process.env.CI === 'true' || process.env.WEBGRAFT_NO_SANDBOX === '1' || process.getuid?.() === 0);
   const args = [
     ...(options.headed ? [] : ['--headless=new']),
-    ...(needsLinuxCiNoSandbox ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+    ...(needsLinuxCiNoSandbox ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] : []),
     '--disable-gpu',
     '--no-first-run',
     '--no-default-browser-check',
@@ -590,128 +646,161 @@ export async function launchCdpBrowser(options = {}) {
     'about:blank'
   ];
 
-  const proc = spawn(executablePath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const launchTimeoutMs = options.launchTimeoutMs ?? (process.env.CI === 'true' ? 20000 : 12000);
+  let proc = null;
+  let cdp = null;
 
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderrBuf = '';
-    const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for Chrome DevTools WS URL. stderr=${stderrBuf.slice(0, 300)}`));
-    }, 10000);
-
-    proc.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf8');
-      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) {
-        clearTimeout(timer);
-        resolve(m[1]);
-      }
-    });
-    proc.on('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited early (${code}). stderr=${stderrBuf.slice(0, 300)}`));
-    });
-  });
-
-  const cdp = await connectWebSocket(wsUrl);
-  const waitForDebuggerOnStart = Boolean(options.waitForDebuggerOnStart);
-  const attachedSessions = new Set();
-  const attachedTargetIds = new Map();
-  const attachingTargetIds = new Set();
-  wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, attachingTargetIds, { waitForDebuggerOnStart });
-
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
-  attachingTargetIds.add(targetId);
-  let sessionId;
   try {
-    const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    sessionId = attached.sessionId;
-    attachedSessions.add(sessionId);
-    attachedTargetIds.set(targetId, sessionId);
-  } finally {
-    attachingTargetIds.delete(targetId);
-  }
+    proc = spawn(executablePath, args, {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      detached: process.platform !== 'win32'
+    });
 
-  await cdp.send('Page.enable', {}, sessionId, { timeoutMs: 3000 });
-  await cdp.send('Network.enable', {}, sessionId, { timeoutMs: 3000 });
-  await sendAutoAttach(cdp, sessionId, { scope: 'page', waitForDebuggerOnStart });
-  await sendAutoAttach(cdp, undefined, { scope: 'browser', waitForDebuggerOnStart });
+    const wsUrl = await new Promise((resolve, reject) => {
+      let stderrBuf = '';
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        proc.stderr?.off('data', onData);
+        proc.off('error', onError);
+        proc.off('exit', onExit);
+        proc.on('error', () => {});
+        proc.stderr?.resume();
+      };
+      const settle = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
+      const onData = (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+        if (stderrBuf.length > 16384) stderrBuf = stderrBuf.slice(-8192);
+        const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) settle(resolve, m[1]);
+      };
+      const onError = (err) => settle(reject, err);
+      const onExit = (code, signal) =>
+        settle(reject, new Error(`Chrome exited early (${code ?? signal}). stderr=${stderrBuf.slice(0, 300)}`));
 
-  return {
-    cdp,
-    sessionId,
-    attachedSessions,
-    targetId,
-    proc,
-    executablePath,
-    attached: false,
-    browserLevel: true,
-    async navigate(url) {
-      let handler;
-      let timer;
-      const loaded = new Promise((resolve) => {
-        handler = (_, sid) => {
-          if (sid === sessionId) {
-            cdp.off('Page.loadEventFired', handler);
-            if (timer) clearTimeout(timer);
-            resolve();
-          }
-        };
-        cdp.on('Page.loadEventFired', handler);
-      });
-      await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: 5000 });
-      await Promise.race([
-        loaded,
-        new Promise((r) => {
-          timer = setTimeout(() => {
-            if (handler) cdp.off('Page.loadEventFired', handler);
-            r();
-          }, 8000);
-          if (typeof timer.unref === 'function') timer.unref();
-        })
-      ]);
-    },
-    async evaluate(expression, { timeoutMs = 4000 } = {}) {
-      const res = await cdp.send(
-        'Runtime.evaluate',
-        { expression, awaitPromise: true, returnByValue: true },
-        sessionId,
-        { timeoutMs }
-      );
-      if (res.exceptionDetails) {
-        throw new Error(`Browser eval error: ${res.exceptionDetails.text}`);
-      }
-      return res.result?.value;
-    },
-    async setCookies(cookies, origin) {
-      for (const c of cookies || []) {
-        await cdp.send(
-          'Network.setCookie',
-          {
-            name: c.name,
-            value: c.value,
-            url: origin,
-            path: c.path || '/'
-          },
-          sessionId,
-          { timeoutMs: 3000 }
+      const timer = setTimeout(() => {
+        settle(
+          reject,
+          new Error(`Timed out waiting for Chrome DevTools WS URL after ${launchTimeoutMs}ms. stderr=${stderrBuf.slice(0, 300)}`)
         );
-      }
-    },
-    async getCookies(urls, { timeoutMs = 4000 } = {}) {
-      const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, sessionId, { timeoutMs });
-      return cookies || [];
-    },
-    async close() {
-      cdp.close();
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      await new Promise((r) => setTimeout(r, 100));
-      await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+      }, launchTimeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      proc.stderr?.on('data', onData);
+      proc.on('error', onError);
+      proc.on('exit', onExit);
+    });
+
+    cdp = await connectWebSocket(wsUrl);
+    const waitForDebuggerOnStart = Boolean(options.waitForDebuggerOnStart);
+    const attachedSessions = new Set();
+    const attachedTargetIds = new Map();
+    const attachingTargetIds = new Set();
+    wireTargetLifecycle(cdp, attachedSessions, attachedTargetIds, attachingTargetIds, { waitForDebuggerOnStart });
+
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    attachingTargetIds.add(targetId);
+    let sessionId;
+    try {
+      const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+      sessionId = attached.sessionId;
+      attachedSessions.add(sessionId);
+      attachedTargetIds.set(targetId, sessionId);
+    } finally {
+      attachingTargetIds.delete(targetId);
     }
-  };
+
+    await cdp.send('Page.enable', {}, sessionId, { timeoutMs: 3000 });
+    await cdp.send('Network.enable', {}, sessionId, { timeoutMs: 3000 });
+    await sendAutoAttach(cdp, sessionId, { scope: 'page', waitForDebuggerOnStart });
+    await sendAutoAttach(cdp, undefined, { scope: 'browser', waitForDebuggerOnStart });
+
+    return {
+      cdp,
+      sessionId,
+      attachedSessions,
+      targetId,
+      proc,
+      executablePath,
+      attached: false,
+      browserLevel: true,
+      async navigate(url) {
+        let handler;
+        let timer;
+        const loaded = new Promise((resolve) => {
+          handler = (_, sid) => {
+            if (sid === sessionId) {
+              cdp.off('Page.loadEventFired', handler);
+              if (timer) clearTimeout(timer);
+              resolve();
+            }
+          };
+          cdp.on('Page.loadEventFired', handler);
+        });
+        await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: 5000 });
+        await Promise.race([
+          loaded,
+          new Promise((r) => {
+            timer = setTimeout(() => {
+              if (handler) cdp.off('Page.loadEventFired', handler);
+              r();
+            }, 8000);
+            if (typeof timer.unref === 'function') timer.unref();
+          })
+        ]);
+      },
+      async evaluate(expression, { timeoutMs = 4000 } = {}) {
+        const res = await cdp.send(
+          'Runtime.evaluate',
+          { expression, awaitPromise: true, returnByValue: true },
+          sessionId,
+          { timeoutMs }
+        );
+        if (res.exceptionDetails) {
+          throw new Error(`Browser eval error: ${res.exceptionDetails.text}`);
+        }
+        return res.result?.value;
+      },
+      async setCookies(cookies, origin) {
+        for (const c of cookies || []) {
+          await cdp.send(
+            'Network.setCookie',
+            {
+              name: c.name,
+              value: c.value,
+              url: origin,
+              path: c.path || '/'
+            },
+            sessionId,
+            { timeoutMs: 3000 }
+          );
+        }
+      },
+      async getCookies(urls, { timeoutMs = 4000 } = {}) {
+        const { cookies } = await cdp.send('Network.getCookies', urls ? { urls } : {}, sessionId, { timeoutMs });
+        return cookies || [];
+      },
+      async close() {
+        cdp.close();
+        await terminateChromeProc(proc, { graceful: true });
+        await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+  } catch (err) {
+    try {
+      cdp?.close();
+    } catch {
+      // ignore
+    }
+    await terminateChromeProc(proc, { graceful: false });
+    await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 const BLOCKED_TELEMETRY_HOSTS =

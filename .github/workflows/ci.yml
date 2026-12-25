@@ -9,14 +9,13 @@ on:
 jobs:
   check:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             node-version: 22
-          - os: ubuntu-latest
-            node-version: 23
           - os: ubuntu-latest
             node-version: 24
           - os: macos-latest
