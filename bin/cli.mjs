@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { extractSessionSecretValues, isMutatingSafety, mergeCapabilities, validateIrContract } from '../src/ir/schema.mjs';
 import { captureSessionViaCdp } from '../src/cdp/browser.mjs';
 import { runDoctorChecks } from '../src/runtime/doctor.mjs';
+import { runStandaloneDemo } from '../src/runtime/demo.mjs';
 import { loadSession, mergeSessions, saveSession, redactSession } from '../src/runtime/session-store.mjs';
 import { executeCapability, verifyReadCapabilities } from '../src/runtime/executor.mjs';
 import { executeWorkflow } from '../src/runtime/workflow-runner.mjs';
@@ -185,6 +186,7 @@ function usage() {
   console.log(`webgraft (v0.7.0) — Zero-UI Pure-HTTP Bridge, Capability Portrait & Discovery Compiler for Any Web App
 
 Usage:
+  webgraft demo [--json]
   webgraft mcp [--strict-tickets] [--trust-host-prompt] [--interactive-reauth] [--home ~/.webgraft] [--ir capabilities.json]
   webgraft init [--dir .] [--strict-tickets]
   webgraft doctor [--home ~/.webgraft] [--attach [9222|auto]] [--browser-url <http://host:port>] [--site profile.json] [--url <url>] [--app <appId>] [--json]
@@ -234,6 +236,11 @@ async function main() {
   const { positional, flags } = parseFlags(rest);
   const homeDir = resolveWebGraftHome(flags.home ? String(flags.home) : '');
   const approvalStoreDir = path.resolve(String(flags['approvals-dir'] || path.join(homeDir, 'approvals')));
+
+  if (cmd === 'demo') {
+    await runStandaloneDemo({ json: Boolean(flags.json) });
+    return;
+  }
 
   if (cmd === 'doctor') {
     const report = await runDoctorChecks({

@@ -83,6 +83,7 @@ test('CLI Black-Box Subprocess E2E: --help, analyze, validate, --site, connect -
     // 1. --help
     const helpRes = await runCli(['--help']);
     assert.match(helpRes.stdout, /webgraft \(v0\.7\.0\)/);
+    assert.match(helpRes.stdout, /webgraft demo \[--json\]/);
     assert.match(helpRes.stdout, /import har/);
     assert.match(helpRes.stdout, /--site/);
     assert.match(helpRes.stdout, /validate <capabilities\.json>/);
@@ -355,4 +356,36 @@ test('CLI Black-Box Subprocess E2E: --help, analyze, validate, --site, connect -
       fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
     ]);
   }
+});
+
+test('CLI Black-Box Subprocess E2E: standalone zero-Chrome `webgraft demo` (human + --json)', async () => {
+  const jsonRes = await runCli(['demo', '--json']);
+  const payload = JSON.parse(jsonRes.stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.mode, 'standalone-zero-chrome-sandbox');
+  assert.ok(payload.compile.chunksScanned >= 3);
+  assert.ok(payload.compile.capabilitiesDiscovered >= 6);
+  assert.equal(payload.pureHttpRead.chromeRamMb, 0);
+  assert.equal(payload.pureHttpRead.pendingOrdersCount, 2);
+  assert.equal(payload.pureHttpRead.enterpriseCustomersCount, 2);
+  assert.equal(payload.rbacBoundary.verdict, 'BLOCKED_PERMISSION');
+  assert.equal(payload.safetyGates.readToolBlockedWrite, true);
+  assert.equal(payload.safetyGates.failClosedTicketIssued, true);
+  assert.equal(payload.safetyGates.writeOk, true);
+  assert.equal(payload.safetyGates.postWriteVerified, true);
+  assert.ok(
+    Array.isArray(payload.safetyGates.beforeAfterChanges) &&
+      payload.safetyGates.beforeAfterChanges.some((c) => c.field === 'status' && c.before === 'pending' && c.after === 'approved'),
+    'Post-Write Read-Back must record status pending -> approved'
+  );
+  assert.equal(payload.selfHeal.ok, true);
+  assert.equal(payload.selfHeal.oldPath, '/api/v1/orders');
+  assert.equal(payload.selfHeal.newPath, '/api/v2/orders');
+  assert.equal(payload.selfHeal.paramRenames.keyword, 'searchTerm');
+  assert.equal(payload.selfHeal.recoveredOrderId, 'ORD-1003');
+
+  const humanRes = await runCli(['demo']);
+  assert.match(humanRes.stdout, /WebGraft Live Sandbox Demo/);
+  assert.match(humanRes.stdout, /ORD-1001 status pending -> approved/);
+  assert.match(humanRes.stdout, /\/api\/v1\/orders -> \/api\/v2\/orders/);
 });

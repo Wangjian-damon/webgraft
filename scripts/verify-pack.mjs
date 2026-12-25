@@ -98,6 +98,19 @@ async function main() {
       throw new Error(`Packed CLI IR failed strict contract validation:\n${valOut}`);
     }
 
+    // 3b. Packed CLI standalone zero-Chrome demo (must work with zero fixtures/ outside tarball)
+    const { stdout: demoOut } = await execFileAsync(process.execPath, [cliBin, 'demo', '--json']);
+    const parsedDemo = JSON.parse(demoOut);
+    if (
+      !parsedDemo.ok ||
+      parsedDemo.rbacBoundary?.verdict !== 'BLOCKED_PERMISSION' ||
+      !parsedDemo.safetyGates?.readToolBlockedWrite ||
+      !parsedDemo.safetyGates?.postWriteVerified ||
+      !parsedDemo.selfHeal?.ok
+    ) {
+      throw new Error(`Packed CLI demo failed:\n${demoOut.slice(0, 500)}`);
+    }
+
     // 4. Verify README.md & README.zh-CN.md in tarball mention v0.6.0 features
     const readme = await fs.readFile(path.join(pkgDir, 'README.md'), 'utf8');
     const readmeZh = await fs.readFile(path.join(pkgDir, 'README.zh-CN.md'), 'utf8');
