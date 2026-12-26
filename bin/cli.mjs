@@ -223,7 +223,7 @@ function runAnalyzePipeline(target, flags) {
     prefixes: flags.prefix ? String(flags.prefix) : '',
     expectedPermissions: flags['check-permissions'] ? String(flags['check-permissions']) : '',
     maxChunks: flags['max-chunks'] ? Number(flags['max-chunks']) : 100,
-    allowCrossOrigin: Boolean(flags['allow-cross-origin'])
+    allowCrossOrigin: flags['allow-cross-origin'] === undefined ? undefined : Boolean(flags['allow-cross-origin'])
   });
 }
 
@@ -312,7 +312,7 @@ async function main() {
       browserUrl: requiredStringFlag(flags['browser-url'], '--browser-url'),
       waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : undefined,
       forcePageLevel: Boolean(flags['page-level']),
-      allowCrossOrigin: Boolean(flags['allow-cross-origin']),
+      allowCrossOrigin: flags['allow-cross-origin'] === undefined ? undefined : Boolean(flags['allow-cross-origin']),
       allowCrossOriginCapture: Boolean(flags['allow-cross-origin']),
       verify: flags.verify !== false && flags.verify !== 'false' && !flags['no-verify'],
       maxChunks: flags['max-chunks'] ? Number(flags['max-chunks']) : 100
@@ -892,7 +892,7 @@ async function main() {
       prefixes: flags.prefix ? String(flags.prefix) : '',
       expectedPermissions: flags['check-permissions'] ? String(flags['check-permissions']) : '',
       maxChunks: flags['max-chunks'] ? Number(flags['max-chunks']) : 100,
-      allowCrossOrigin: Boolean(flags['allow-cross-origin']),
+      allowCrossOrigin: flags['allow-cross-origin'] === undefined ? undefined : Boolean(flags['allow-cross-origin']),
       diffFromPath: flags.diff ? String(flags.diff) : '',
       outPath,
       playbookPath,

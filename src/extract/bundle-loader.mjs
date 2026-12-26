@@ -117,6 +117,32 @@ const SOURCE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue
 const TEST_OR_MOCK_PATH_RE =
   /(?:^|\/)(?:__tests__|__mocks__|cypress|playwright)(?:\/|$)|\.(?:test|spec|stories)\.[a-z]+$/i;
 
+const BLOCKED_ASSET_CDN_HOST_RE =
+  /(^|\.)(google-analytics\.com|googletagmanager\.com|googlesyndication\.com|doubleclick\.net|sentry\.io|sentry-cdn\.com|datadoghq\.com|datadoghq-browser-agent\.com|segment\.io|segment\.com|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|cdn\.jsdelivr\.net|unpkg\.com|unpkg\.byted-static\.com|cdnjs\.cloudflare\.com|esm\.sh|skypack\.dev|dubcdn\.com|framer\.com|framerusercontent\.com|hm\.baidu\.com|cnzz\.com|cloudflareinsights\.com|recaptcha\.net|hcaptcha\.com|js\.stripe\.com|intercom\.io|intercomcdn\.com|zendesk\.com|crisp\.chat)$/i;
+
+const BLOCKED_ASSET_PATH_RE =
+  /(^|\/)(collect-autotrack|autotrack|analytics|telemetry|gtag|gtm|pixel|beacon|sentry|rum|datadog|clarity|hotjar|matomo|plausible)(\.|\/|$)/i;
+
+const SAFE_CROSS_ORIGIN_STATIC_HEADERS = new Set(['user-agent', 'accept', 'accept-language']);
+
+function isBlockedThirdPartyAssetUrl(parsedUrl) {
+  if (!parsedUrl) return true;
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return true;
+  if (BLOCKED_ASSET_CDN_HOST_RE.test(parsedUrl.hostname)) return true;
+  if (BLOCKED_ASSET_PATH_RE.test(parsedUrl.pathname)) return true;
+  return false;
+}
+
+function buildCrossOriginStaticHeaders(headers = {}) {
+  const safe = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (SAFE_CROSS_ORIGIN_STATIC_HEADERS.has(k.toLowerCase())) {
+      safe[k] = v;
+    }
+  }
+  return safe;
+}
+
 export function isVendorFilename(filePath) {
   const base = path.basename(filePath);
   return VENDOR_FILENAME_PATTERN.test(base);
@@ -352,6 +378,32 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   const html = await htmlRes.text();
 
   const queue = extractScriptUrlsFromHtml(html, finalPageUrl);
+  // First-party static asset CDN origins explicitly referenced by entry HTML <script>/<link modulepreload>
+  // (e.g. grafana-assets.grafana.net, lf-cdn-tos.bytescm.com) are allowed for ZERO-AUTH static JS fetch
+  // unless caller explicitly opted out with `allowCrossOrigin: false`.
+  const allowFirstPartyAssetCdns = options.allowCrossOrigin !== false;
+  const trustedAssetOrigins = new Set([pageOrigin]);
+  if (allowFirstPartyAssetCdns) {
+    for (const entryScriptUrl of queue) {
+      try {
+        const u = new URL(entryScriptUrl);
+        if (u.origin !== pageOrigin && !isBlockedThirdPartyAssetUrl(u) && !isVendorFilename(u.pathname)) {
+          trustedAssetOrigins.add(u.origin);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const isAllowedScriptUrl = (parsedUrl) => {
+    if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')) return false;
+    if (parsedUrl.origin === pageOrigin) return true;
+    if (isBlockedThirdPartyAssetUrl(parsedUrl)) return false;
+    if (options.allowCrossOrigin === true) return true;
+    if (options.allowCrossOrigin === false) return false;
+    return trustedAssetOrigins.has(parsedUrl.origin);
+  };
+  const crossOriginHeaders = buildCrossOriginStaticHeaders(headers);
   const visited = new Set();
   const capabilities = [];
   const unresolved = [];
@@ -372,9 +424,20 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
   let httpSkippedCacheHits = 0;
 
   const enqueueDiscoveredChunks = (relChunks, baseForRelFallback) => {
+    let fallbackOrigin = pageOrigin;
+    try {
+      fallbackOrigin = new URL(baseForRelFallback).origin;
+    } catch {
+      // ignore
+    }
+    const isFromAssetCdn = fallbackOrigin !== pageOrigin;
     for (const relChunk of relChunks || []) {
       try {
-        const baseForRel = relChunk.startsWith('./') || relChunk.startsWith('../') ? baseForRelFallback : finalPageUrl;
+        const useScriptDir =
+          relChunk.startsWith('./') ||
+          relChunk.startsWith('../') ||
+          (isFromAssetCdn && !relChunk.startsWith('/') && !/^https?:\/\//i.test(relChunk));
+        const baseForRel = useScriptDir ? baseForRelFallback : finalPageUrl;
         const nextUrl = new URL(relChunk, baseForRel).toString();
         if (!visited.has(nextUrl)) queue.push(nextUrl);
       } catch {
@@ -418,7 +481,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     } catch {
       return;
     }
-    if (!options.allowCrossOrigin && parsedScript.origin !== pageOrigin) return;
+    if (!isAllowedScriptUrl(parsedScript)) return;
     if (isVendorFilename(parsedScript.pathname)) {
       skippedVendor += 1;
       return;
@@ -446,20 +509,53 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     }
 
     let res;
+    let currentUrl = scriptUrl;
+    let currentParsed = parsedScript;
     try {
-      res = await fetch(scriptUrl, { headers, signal: AbortSignal.timeout(options.chunkTimeoutMs ?? options.timeoutMs ?? 8000) });
+      const timeoutMs = options.chunkTimeoutMs ?? options.timeoutMs ?? 8000;
+      for (let hop = 0; hop <= 5; hop++) {
+        const hopHeaders = currentParsed.origin === pageOrigin ? headers : crossOriginHeaders;
+        res = await fetch(currentUrl, {
+          headers: hopHeaders,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (res.status >= 300 && res.status < 400) {
+          res.body?.cancel?.().catch(() => {});
+          const loc = res.headers.get('location');
+          if (!loc || hop === 5) return;
+          let nextParsed;
+          try {
+            nextParsed = new URL(loc, currentUrl);
+          } catch {
+            return;
+          }
+          if (!isAllowedScriptUrl(nextParsed) || isVendorFilename(nextParsed.pathname)) return;
+          const nextUrlStr = nextParsed.toString();
+          if (nextUrlStr !== currentUrl && visited.has(nextUrlStr)) return;
+          visited.add(nextUrlStr);
+          currentUrl = nextUrlStr;
+          currentParsed = nextParsed;
+          continue;
+        }
+        break;
+      }
     } catch {
       return;
     }
-    if (!res.ok) return;
+    if (!res || !res.ok) {
+      res?.body?.cancel?.().catch(() => {});
+      return;
+    }
 
     const code = await res.text();
     if (Buffer.byteLength(code, 'utf8') > maxChunkBytes) return;
 
+    const finalShortName = currentParsed.pathname.replace(/^\/+/, '') || shortName;
     const chunkHash = sha256(code);
-    hashParts.push(`${shortName}:${chunkHash}`);
-    chunkHashes[shortName] = chunkHash;
-    analyzedUrls.push(scriptUrl);
+    hashParts.push(`${finalShortName}:${chunkHash}`);
+    chunkHashes[finalShortName] = chunkHash;
+    analyzedUrls.push(currentUrl);
 
     let hasRelImports = RELATIVE_IMPORT_SCAN_RE.test(code);
     let hasExports = EXPORT_DECL_SCAN_RE.test(code);
@@ -467,16 +563,16 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     if (useChunkCache && !hasRelImports && !hasExports) {
       const cached = await getCachedChunkExtraction(chunkHash, cacheOpts);
       if (cached && !cached.hasRelativeImports && !cached.hasExports) {
-        cachedExtractions.push({ filename: shortName, extracted: cached.extracted });
+        cachedExtractions.push({ filename: finalShortName, extracted: cached.extracted });
         cacheHits += 1;
-        enqueueDiscoveredChunks(cached.chunkImports, scriptUrl);
+        enqueueDiscoveredChunks(cached.chunkImports, currentUrl);
         return;
       }
     }
 
     let chunkProgram = null;
     try {
-      chunkProgram = parseSync(shortName, code, { sourceType: 'unambiguous' }).program;
+      chunkProgram = parseSync(finalShortName, code, { sourceType: 'unambiguous' }).program;
     } catch {
       chunkProgram = null;
     }
@@ -494,7 +590,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     }
     const discoveredImports = extractChunkImportsFromProgram(chunkProgram);
     fetchedChunks.push({
-      filename: shortName,
+      filename: finalShortName,
       code,
       parsedProgram: chunkProgram,
       evidenceTag: 'bundle',
@@ -504,7 +600,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
       hasExports,
       discoveredImports
     });
-    enqueueDiscoveredChunks(discoveredImports, scriptUrl);
+    enqueueDiscoveredChunks(discoveredImports, currentUrl);
   }
 
   // Continuous work-stealing worker pool (eliminates head-of-line wave-barrier blocking!)
@@ -520,7 +616,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
       visited.add(next);
       try {
         const u = new URL(next);
-        if (!options.allowCrossOrigin && u.origin !== pageOrigin) continue;
+        if (!isAllowedScriptUrl(u)) continue;
         if (isVendorFilename(u.pathname)) {
           skippedVendor += 1;
           continue;
@@ -597,7 +693,7 @@ export async function analyzeLiveUrl(targetUrl, options = {}) {
     if (!rem || visited.has(rem) || truncatedSet.has(rem)) continue;
     try {
       const u = new URL(rem);
-      if (!options.allowCrossOrigin && u.origin !== pageOrigin) continue;
+      if (!isAllowedScriptUrl(u)) continue;
       if (isVendorFilename(u.pathname)) continue;
       truncatedSet.add(rem);
     } catch {

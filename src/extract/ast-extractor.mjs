@@ -574,9 +574,38 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     return names;
   }
 
+  const scopeDeclaredVars = new Map(); // scopeKey -> Set<varName> (all local vars declared in scope, for lexical shadowing)
+
+  function recordDeclaredVar(scopeKey, name) {
+    if (!scopeKey || !name) return;
+    if (!scopeDeclaredVars.has(scopeKey)) scopeDeclaredVars.set(scopeKey, new Set());
+    scopeDeclaredVars.get(scopeKey).add(name);
+  }
+
+  function recordDeclaredPattern(scopeKey, pat) {
+    if (!pat) return;
+    if (pat.type === 'Identifier') {
+      recordDeclaredVar(scopeKey, pat.name);
+    } else if (pat.type === 'AssignmentPattern') {
+      recordDeclaredPattern(scopeKey, pat.left);
+    } else if (pat.type === 'RestElement') {
+      recordDeclaredPattern(scopeKey, pat.argument);
+    } else if (pat.type === 'ObjectPattern') {
+      for (const prop of pat.properties || []) {
+        recordDeclaredPattern(scopeKey, prop.type === 'RestElement' ? prop.argument : prop.value);
+      }
+    } else if (pat.type === 'ArrayPattern') {
+      for (const el of pat.elements || []) {
+        recordDeclaredPattern(scopeKey, el);
+      }
+    }
+  }
+
   function recordScopedStringConst(scopeKey, name, val) {
     if (!scopeStringConsts.has(scopeKey)) scopeStringConsts.set(scopeKey, new Map());
     scopeStringConsts.get(scopeKey).set(name, val);
+    // Never leak short 1-2 char minified function-local variables into the global fallback map!
+    if (scopeKey !== 'program' && name.length <= 2) return;
     if (stringConsts.has(name) && stringConsts.get(name) !== val) {
       collidingStringConsts.add(name);
       stringConsts.delete(name);
@@ -588,7 +617,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   function recordScopedDynamicConst(scopeKey, name, val) {
     if (!scopeDynamicStringConsts.has(scopeKey)) scopeDynamicStringConsts.set(scopeKey, new Map());
     scopeDynamicStringConsts.get(scopeKey).set(name, val);
-    if (!collidingStringConsts.has(name)) {
+    // Function-local dynamic URL templates MUST stay strictly lexically scoped (never leak across sibling functions!)
+    if (scopeKey !== 'program') return;
+    if (dynamicStringConsts.has(name) && dynamicStringConsts.get(name)?.value !== val?.value) {
+      collidingStringConsts.add(name);
+      dynamicStringConsts.delete(name);
+    } else if (!collidingStringConsts.has(name)) {
       dynamicStringConsts.set(name, val);
     }
   }
@@ -620,7 +654,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           if (trackUsage) usedStringConsts.add(node.name);
           return { ...localDyn };
         }
-        if (getFnParamNames(fn).has(node.name)) {
+        if (getFnParamNames(fn).has(node.name) || scopeDeclaredVars.get(fn)?.has(node.name)) {
           shadowedByParam = true;
           break;
         }
@@ -669,7 +703,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             if (trackUsage) usedObjectConstKeys.add(`${objName}.${propName}`);
             return { value: localObj.get(propName), leadingDynamic: false };
           }
-          if (getFnParamNames(fn).has(objName)) {
+          if (getFnParamNames(fn).has(objName) || scopeDeclaredVars.get(fn)?.has(objName)) {
             shadowedObj = true;
             break;
           }
@@ -900,6 +934,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   // Pass 1 walk: constants, enums, TS interfaces/type aliases, lazy chunks, baseURLs, static auth hints
   walkAst(program, (node, ctx) => {
     const scopeKey = ctx.fnStack?.[ctx.fnStack.length - 1] || 'program';
+    if (node.type === 'VariableDeclarator' && node.id) {
+      recordDeclaredPattern(scopeKey, node.id);
+    }
     if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.init) {
       const name = node.id.name;
       const init = unwrapExpr(node.init);
@@ -2622,7 +2659,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     } else if (t === 'ObjectExpression') {
       visitPass2b(node, ctx);
       permGateCollector.visit(node, ctx);
-    } else if (t === 'JSXOpeningElement' || (t === 'MemberExpression' && node.computed)) {
+    } else if (t === 'JSXOpeningElement' || t === 'VariableDeclarator' || (t === 'MemberExpression' && node.computed)) {
       permGateCollector.visit(node, ctx);
     }
   });

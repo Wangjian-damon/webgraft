@@ -1,4 +1,4 @@
-# WebGraft Live Production Field Validation Report (7 Public Portals)
+# WebGraft Live Production Field Validation Report (Round 1 + Round 2)
 
 > **Date**: 2026-12-01  
 > **Mode**: Cold static bundle compilation (`node scripts/blind-test.mjs`, zero backend source code, zero manual UI clicking, zero hardcoded site adapters)  
@@ -45,6 +45,7 @@
 ## Reproducing This Report
 
 ```bash
+# Round 1 (7 portals) + Round 2 (Grafana Play & Gitea)
 node scripts/blind-test.mjs \
   https://preview.pro.ant.design/ \
   https://panjiachen.github.io/vue-element-admin/ \
@@ -52,5 +53,20 @@ node scripts/blind-test.mjs \
   https://app.cal.com/auth/login \
   https://vue.ruoyi.vip/ \
   https://demo.gin-vue-admin.com/ \
-  https://pro.arco.design/
+  https://pro.arco.design/ \
+  https://play.grafana.org/ \
+  https://demo.gitea.com/
 ```
+
+---
+
+## Round 2 Live Field Hardening (2026-12-25 · Grafana Play, RuoYi, Gitea & Arco)
+
+Running cold + pure-HTTP live field probes against additional heterogeneous production stacks exposed 4 real-world compiler/safety gaps that were fixed and locked with regression tests (`test/real-world-field-v08.test.mjs`):
+
+| Live Target | Before Fix | After Fix | Real-World Root Cause Fixed |
+|---|---|---|---|
+| `https://play.grafana.org/` | `0` CDN chunks · **`2` APIs** · `POST /access-control/roles` & `POST /api/user/auth-tokens/rotate` misclassified as `READ_POST` | **`100` chunks · `732` real APIs** · `18` perm gates · `POST /access-control/roles → WRITE`, `POST /admin/ldap/reload → WRITE`, `POST /api/user/auth-tokens/rotate → DANGEROUS_WRITE` · **5/5 public READ endpoints executed live via pure HTTP** (`283–649ms` WAN, `0MB` Chrome; `/api/org/invites` cleanly flagged `401/403`) | First-party static asset CDN auto-discovery (`grafana-assets.grafana.net`, strict zero-auth header stripping, telemetry/vendor CDNs still blocked); RTK Query `builder.mutation({ query: ... })` generic callback name no longer downgrades mutating `POST`s to `READ_POST`; added `rotate`, `reload`, `provision`, `regenerate`, `suspend`, `impersonate`, etc. |
+| `https://vue.ruoyi.vip/` | `67` chunks · `133` APIs · **`5` permission gates** | `67` chunks · `133` APIs · **`89` live permission gates** (`1.77s`, zero source code) | Minified Vue 2 render calls (`a("el-button", { directives: [{ name: "hasPermi", value: [...] }] })`) and minified Vue 3 `resolveDirective`/`withDirectives` bindings |
+| `https://demo.gitea.com/` | `13` corrupted unresolved paths (e.g. `/:param0/commits/:param1:h5/repo/search`) | **`2` clean dynamic unresolved paths** (`0` cross-function corruptions) | Function-local dynamic URL templates and 1–2 char minified variables (`e`, `r`, `n`) no longer bleed across sibling functions |
+| `https://pro.arco.design/` | `0` chunks (CDN blocked) | **`1` first-party CDN bundle** (`lf-cdn-tos.bytescm.com`), `1` static API + `5` honest unresolved paths (`0.96s`) | First-party CDN discovery skips `unpkg.byted-static.com` and `collect-autotrack.js` telemetry while compiling the app's own CDN entry bundle |

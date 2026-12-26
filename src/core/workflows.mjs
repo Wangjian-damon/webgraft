@@ -161,7 +161,7 @@ export async function runStaticAnalysisPipeline({
   prefixes = null,
   expectedPermissions = null,
   maxChunks = 100,
-  allowCrossOrigin = false
+  allowCrossOrigin = undefined
 } = {}) {
   const cleanTarget = String(target || '').trim();
   const absSitePath = siteProfilePath ? path.resolve(String(siteProfilePath)) : '';
@@ -293,7 +293,7 @@ export async function runAnalyzeWorkflow({
   prefixes = null,
   expectedPermissions = null,
   maxChunks = 100,
-  allowCrossOrigin = false,
+  allowCrossOrigin = undefined,
   diffFromPath = '',
   outPath = '',
   playbookPath = '',
@@ -356,7 +356,7 @@ export async function runConnectWorkflow({
   browserUrl = '',
   waitMs = undefined,
   forcePageLevel = false,
-  allowCrossOrigin = true,
+  allowCrossOrigin = undefined,
   allowCrossOriginCapture = false,
   verify = true,
   maxChunks = 100,

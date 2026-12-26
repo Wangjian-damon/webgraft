@@ -135,7 +135,83 @@ export function createPermissionGateCollector({ code = '', filename, gateSource 
     return '';
   };
 
+  // Lexically scoped Vue 3 directive bindings: scopeKey -> Map<varName, directiveName | null (shadowed)>
+  const scopedDirectiveVars = new Map();
+  const collectPatternNames = (pat, out = new Set()) => {
+    if (!pat || typeof pat !== 'object') return out;
+    if (pat.type === 'Identifier' && pat.name) {
+      out.add(pat.name);
+    } else if (pat.type === 'AssignmentPattern') {
+      collectPatternNames(pat.left, out);
+    } else if (pat.type === 'RestElement') {
+      collectPatternNames(pat.argument, out);
+    } else if (pat.type === 'ArrayPattern') {
+      for (const el of pat.elements || []) collectPatternNames(el, out);
+    } else if (pat.type === 'ObjectPattern') {
+      for (const prop of pat.properties || []) {
+        if (prop.type === 'RestElement') collectPatternNames(prop.argument, out);
+        else if (prop.type === 'Property') collectPatternNames(prop.value, out);
+      }
+    }
+    return out;
+  };
+  const fnParamNameCache = new WeakMap();
+  const getFnParamNameSet = (fn) => {
+    if (!fn || typeof fn !== 'object') return null;
+    if (fnParamNameCache.has(fn)) return fnParamNameCache.get(fn);
+    const names = new Set();
+    for (const p of fn.params || []) collectPatternNames(p, names);
+    fnParamNameCache.set(fn, names);
+    return names;
+  };
+  const recordScopedDirectiveVar = (scopeKey, varName, dirNameOrNull) => {
+    if (!scopeKey || !varName) return;
+    if (!scopedDirectiveVars.has(scopeKey)) scopedDirectiveVars.set(scopeKey, new Map());
+    scopedDirectiveVars.get(scopeKey).set(varName, dirNameOrNull);
+  };
+  const lookupScopedDirectiveVar = (ctx, varName) => {
+    const fnStack = ctx?.fnStack || [];
+    for (let i = fnStack.length - 1; i >= 0; i--) {
+      const fn = fnStack[i];
+      const map = scopedDirectiveVars.get(fn);
+      if (map && map.has(varName)) return map.get(varName);
+      if (getFnParamNameSet(fn)?.has(varName)) return null;
+    }
+    const progMap = scopedDirectiveVars.get('program');
+    return progMap && progMap.has(varName) ? progMap.get(varName) : undefined;
+  };
+
+  const VUE_RESOLVE_DIRECTIVE_RE = /^_?resolveDirective(?:\$\d+)?$/;
+  const VUE_WITH_DIRECTIVES_RE = /^_?withDirectives(?:\$\d+)?$/;
+
   const visit = (node, ctx) => {
+    // Track lexically scoped Vue 3 directive bindings: const r = resolveDirective('hasPermi') / _resolveDirective('hasPermi') / const r = e('hasPermi')
+    // Any other local declaration (including destructured/rest patterns) records `null` to shadow outer bindings cleanly.
+    if (node.type === 'VariableDeclarator' && node.id) {
+      const scopeKey = ctx?.fnStack?.[ctx.fnStack.length - 1] || 'program';
+      if (node.id.type === 'Identifier') {
+        let matchedDir = null;
+        if (node.init) {
+          const init = unwrapExpr(node.init);
+          if (init?.type === 'CallExpression' && (init.arguments || []).length === 1) {
+            const argStr = getStaticString(init.arguments[0]);
+            const cleanDir = argStr ? argStr.replace(/^v-/, '').split(/[.:]/)[0] : '';
+            if (cleanDir && PERMISSION_DIRECTIVE_RE.test(cleanDir)) {
+              const calleeName = getCalleeTerminalName(init.callee) || '';
+              if (calleeName && (VUE_RESOLVE_DIRECTIVE_RE.test(calleeName) || calleeName.length <= 2)) {
+                matchedDir = cleanDir;
+              }
+            }
+          }
+        }
+        recordScopedDirectiveVar(scopeKey, node.id.name, matchedDir);
+      } else {
+        for (const name of collectPatternNames(node.id)) {
+          recordScopedDirectiveVar(scopeKey, name, null);
+        }
+      }
+    }
+
     // 1. Permission check CallExpressions: hasPermission('...'), (0, a.hasPermission)('...'), checkAuth([...]), permissions.includes('...'), withDirectives(...)
     if (node.type === 'CallExpression') {
       const callee = unwrapCallee(node.callee);
@@ -217,45 +293,33 @@ export function createPermissionGateCollector({ code = '', filename, gateSource 
               });
             }
           }
-          // Vue 2 render function directives: { directives: [{ name: 'permission', value: 'KEY' }] }
-          if (pk === 'directives' && prop.value?.type === 'ArrayExpression') {
-            for (const dirEl of prop.value.elements || []) {
-              if (dirEl?.type !== 'ObjectExpression') continue;
-              let dirName = '';
-              let dirValNode = null;
-              for (const dp of dirEl.properties || []) {
-                if (dp.type !== 'Property') continue;
-                const dpk = getPropertyKeyName(dp.key);
-                if (dpk === 'name' || dpk === 'rawName') dirName = getStaticString(dp.value) || '';
-                if (dpk === 'value') dirValNode = dp.value;
-              }
-              if (dirName && PERMISSION_DIRECTIVE_RE.test(dirName.replace(/^v-/, '')) && dirValNode) {
-                for (const v of resolvePermValueNodes(dirValNode)) {
-                  pushPermissionGate({
-                    code: v.code,
-                    kind: 'directive',
-                    element: compName || ctx.fnName || '',
-                    callee: dirName,
-                    astNode: dirEl
-                  });
-                }
-              }
-            }
-          }
         }
       }
 
-      // Vue 3 compiled withDirectives(vnode, [[resolveDirective('permission'), 'KEY']])
-      if (terminal === 'withDirectives' && args[1]?.type === 'ArrayExpression') {
+      // Vue 3 compiled withDirectives/_withDirectives(vnode, [[resolveDirective('permission'), 'KEY']]) — including minified callee names
+      if (
+        args.length >= 2 &&
+        args[1]?.type === 'ArrayExpression' &&
+        terminal &&
+        (VUE_WITH_DIRECTIVES_RE.test(terminal) || terminal.length <= 2)
+      ) {
         for (const tuple of args[1].elements || []) {
           if (tuple?.type !== 'ArrayExpression' || (tuple.elements || []).length < 2) continue;
           const dirExpr = tuple.elements[0];
           const dirVal = tuple.elements[1];
           let dirName = '';
-          if (dirExpr?.type === 'CallExpression' && getCalleeTerminalName(dirExpr.callee) === 'resolveDirective') {
-            dirName = getStaticString(dirExpr.arguments?.[0]) || '';
+          if (dirExpr?.type === 'CallExpression' && (dirExpr.arguments || []).length === 1) {
+            const dirCallee = getCalleeTerminalName(dirExpr.callee) || '';
+            if (dirCallee && (VUE_RESOLVE_DIRECTIVE_RE.test(dirCallee) || dirCallee.length <= 2)) {
+              dirName = (getStaticString(dirExpr.arguments[0]) || '').replace(/^v-/, '').split(/[.:]/)[0];
+            }
           } else if (dirExpr?.type === 'Identifier') {
-            dirName = dirExpr.name.replace(/^_?directive_?/i, '');
+            const scopedDir = lookupScopedDirectiveVar(ctx, dirExpr.name);
+            if (typeof scopedDir === 'string') {
+              dirName = scopedDir;
+            } else if (scopedDir === undefined && /^_?directive_/i.test(dirExpr.name)) {
+              dirName = dirExpr.name.replace(/^_?directive_?/i, '');
+            }
           }
           if (dirName && PERMISSION_DIRECTIVE_RE.test(dirName)) {
             for (const v of resolvePermValueNodes(dirVal)) {
@@ -265,6 +329,47 @@ export function createPermissionGateCollector({ code = '', filename, gateSource 
                 element: ctx.fnName || '',
                 callee: `v-${dirName}`,
                 astNode: tuple
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 1b. Compiled Vue 2 render directives on ANY ObjectExpression (works even when _c is minified to a/t/e):
+    // e.g. a("el-button", { directives: [{ name: "hasPermi", rawName: "v-hasPermi.any", value: ["monitor:job:add"] }] })
+    if (node.type === 'ObjectExpression') {
+      for (const prop of node.properties || []) {
+        if (prop.type !== 'Property') continue;
+        if (getPropertyKeyName(prop.key) !== 'directives' || prop.value?.type !== 'ArrayExpression') continue;
+        for (const dirEl of prop.value.elements || []) {
+          if (dirEl?.type !== 'ObjectExpression') continue;
+          let dirPrimaryName = '';
+          let dirRawName = '';
+          let dirValNode = null;
+          for (const dp of dirEl.properties || []) {
+            if (dp.type !== 'Property') continue;
+            const dpk = getPropertyKeyName(dp.key);
+            if (dpk === 'name') {
+              const s = getStaticString(dp.value);
+              if (s) dirPrimaryName = s;
+            } else if (dpk === 'rawName') {
+              const s = getStaticString(dp.value);
+              if (s) dirRawName = s;
+            } else if (dpk === 'value') {
+              dirValNode = dp.value;
+            }
+          }
+          const rawCandidate = dirPrimaryName || dirRawName;
+          const cleanDirName = rawCandidate.replace(/^v-/, '').split(/[.:]/)[0];
+          if (cleanDirName && PERMISSION_DIRECTIVE_RE.test(cleanDirName) && dirValNode) {
+            for (const v of resolvePermValueNodes(dirValNode)) {
+              pushPermissionGate({
+                code: v.code,
+                kind: 'directive',
+                element: ctx.fnName || '',
+                callee: dirRawName || dirPrimaryName,
+                astNode: dirEl
               });
             }
           }

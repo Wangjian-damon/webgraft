@@ -13,7 +13,9 @@ const READ_NOUNS = new Set([
 const DANGEROUS_VERBS = new Set([
   'delete', 'del', 'remove', 'rm', 'drop', 'purge', 'destroy', 'wipe', 'truncate',
   'refund', 'pay', 'charge', 'transfer', 'payout', 'withdraw',
-  'ban', 'revoke', 'reset', 'kill', 'terminate', 'force'
+  'ban', 'revoke', 'reset', 'kill', 'terminate', 'force',
+  'rotate', 'regenerate', 'invalidate', 'suspend', 'impersonate',
+  'deactivate', 'decommission', 'flush'
 ]);
 
 const WRITE_VERBS = new Set([
@@ -21,11 +23,20 @@ const WRITE_VERBS = new Set([
   'put', 'patch', 'upsert', 'approve', 'reject', 'cancel', 'submit', 'commit',
   'publish', 'unpublish', 'archive', 'unarchive', 'sync', 'import', 'upload',
   'assign', 'unassign', 'enable', 'disable', 'toggle', 'bind', 'unbind',
-  'start', 'stop', 'pause', 'resume', 'restart', 'send', 'notify', 'push',
-  'dispatch', 'trigger', 'exec', 'execute', 'run', 'invoke', 'dial', 'hangup',
-  'login', 'logout', 'signin', 'signout', 'register', 'grant', 'close', 'open',
-  'lock', 'unlock', 'move', 'copy', 'clone', 'merge', 'split', 'retry', 'redo',
-  'rollback'
+  'start', 'stop', 'pause', 'resume', 'restart', 'reload', 'provision', 'reconcile',
+  'send', 'notify', 'push', 'dispatch', 'trigger', 'exec', 'execute', 'run',
+  'invoke', 'dial', 'hangup', 'login', 'logout', 'signin', 'signout', 'register',
+  'grant', 'close', 'open', 'reopen', 'lock', 'unlock', 'move', 'copy', 'clone',
+  'merge', 'split', 'retry', 'redo', 'rollback', 'restore', 'migrate', 'promote',
+  'mint', 'enroll', 'fork', 'rebase', 'acknowledge', 'resolve', 'escalate'
+]);
+
+// Generic framework callback names (e.g. RTK Query `builder.mutation({ query: ... })`)
+// must NEVER downgrade a mutating POST to READ_POST based on callback name alone.
+const GENERIC_CALLBACK_SYMBOLS = new Set([
+  'query', 'queryfn', 'fetcher', 'fetch', 'loader', 'load', 'get',
+  'handler', 'request', 'req', 'fn', 'func', 'call', 'default',
+  'anonymous', 'action'
 ]);
 
 // Verbs that strongly signal mutation when found on a GET/HEAD/OPTIONS endpoint
@@ -125,10 +136,15 @@ export function classifySafetyDetailed({
   const allTokens = [...pathTokens, ...symbolTokens];
   const staticOnly = !evidence.includes('runtime') && !evidence.includes('openapi');
 
+  const symClean = String(symbolName || '').trim().toLowerCase();
+  const effectiveSymbolForRead = GENERIC_CALLBACK_SYMBOLS.has(symClean) ? '' : symbolName;
+  const readSymbolWords = splitIdentifierWords(`${effectiveSymbolForRead} ${operationName} ${actionVal}`);
+  const readWords = [...pathWords, ...readSymbolWords];
+
   const unique = (arr) => [...new Set(arr)];
-  const readVerbs = unique(words.filter((w) => READ_VERBS.has(w)));
-  const readNouns = unique(words.filter((w) => READ_NOUNS.has(w)));
-  const verifyVerbs = unique(words.filter((w) => VERIFY_READ_VERBS.has(w)));
+  const readVerbs = unique(readWords.filter((w) => READ_VERBS.has(w)));
+  const readNouns = unique(readWords.filter((w) => READ_NOUNS.has(w)));
+  const verifyVerbs = unique(readWords.filter((w) => VERIFY_READ_VERBS.has(w)));
 
   // Context-aware dangerous verb extraction: "pay" modifying "pwd"/"info"/"status" or preceded by "verify/check"
   // (e.g. verify_pay_pwd) is a qualifier noun, NOT a payment-execution mutation verb!
