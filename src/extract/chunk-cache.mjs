@@ -12,7 +12,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-export const CHUNK_CACHE_SCHEMA_VERSION = 'v1-0.8.0';
+export const CHUNK_CACHE_SCHEMA_VERSION = 'v1-0.8.1';
 const MAX_MEMORY_ENTRIES = 512;
 
 /** @type {Map<string, any>} */

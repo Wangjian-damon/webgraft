@@ -1,6 +1,6 @@
 {
   "name": "webgraft",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "No API? No WebMCP? Compile any web app's live JS bundle into a pure-HTTP MCP server for Claude Code, Cursor & AI Agents — 0MB runtime Chrome, fail-closed OS confirmation, and millisecond Bundle-Diff self-healing.",
   "type": "module",
   "license": "MIT",

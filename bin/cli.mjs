@@ -183,7 +183,7 @@ function resolveIrAndSessionPaths(flags, homeDir) {
 }
 
 function usage() {
-  console.log(`webgraft (v0.8.0) — Zero-UI Pure-HTTP Bridge, Capability Portrait & Discovery Compiler for Any Web App
+  console.log(`webgraft (v0.8.1) — Zero-UI Pure-HTTP Bridge, Capability Portrait & Discovery Compiler for Any Web App
 
 Usage:
   webgraft demo [--json]

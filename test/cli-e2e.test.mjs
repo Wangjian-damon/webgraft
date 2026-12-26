@@ -82,7 +82,7 @@ test('CLI Black-Box Subprocess E2E: --help, analyze, validate, --site, connect -
   try {
     // 1. --help
     const helpRes = await runCli(['--help']);
-    assert.match(helpRes.stdout, /webgraft \(v0\.8\.0\)/);
+    assert.match(helpRes.stdout, /webgraft \(v0\.8\.1\)/);
     assert.match(helpRes.stdout, /webgraft demo \[--json\]/);
     assert.match(helpRes.stdout, /import har/);
     assert.match(helpRes.stdout, /--site/);
@@ -106,7 +106,7 @@ test('CLI Black-Box Subprocess E2E: --help, analyze, validate, --site, connect -
     ]);
     const analyzeJson = JSON.parse(analyzeRes.stdout);
     assert.equal(analyzeJson.ok, true);
-    assert.equal(analyzeJson.schemaVersion, '0.8.0');
+    assert.equal(analyzeJson.schemaVersion, '0.8.1');
     assert.equal(typeof analyzeJson.runManifest.elapsedMs, 'number');
     assert.equal(analyzeJson.permissionAudit.normalizedMatchedCount, 1);
     assert.ok(analyzeJson.permissionAudit.missed.includes('NEVER_FOUND'));
@@ -314,7 +314,7 @@ test('CLI Black-Box Subprocess E2E: --help, analyze, validate, --site, connect -
     );
     const compileJson = JSON.parse(compileIsoOut);
     assert.equal(compileJson.ok, true);
-    assert.equal(compileJson.schemaVersion, '0.8.0');
+    assert.equal(compileJson.schemaVersion, '0.8.1');
     assert.equal(compileJson.authHints.authCaptured, false, 'compile must NOT leak CWD session from a different origin');
     assert.equal(compileJson.runManifest.principalUsername, undefined);
     assert.equal(typeof compileJson.runManifest.elapsedMs, 'number');

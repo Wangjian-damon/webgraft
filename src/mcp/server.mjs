@@ -529,7 +529,7 @@ export function createMcpHandler({
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {}, resources: {}, prompts: {} },
-          serverInfo: { name: 'webgraft', version: '0.8.0' }
+          serverInfo: { name: 'webgraft', version: '0.8.1' }
         }
       };
     }

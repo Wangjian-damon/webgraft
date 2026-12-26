@@ -4,6 +4,24 @@ All notable changes to `webgraft` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.1] - 2026-12-26
+
+Real-world production field hardening validated across Grafana Play, Immich, Vikunja, Gin-Vue-Admin, RuoYi, Gitea, Arco Design Pro, and Vben Admin 5.8 (see [docs/field-validation.md](./docs/field-validation.md)).
+
+### Added
+- **Zero-Auth First-Party Static Asset CDN Discovery (`src/extract/bundle-loader.mjs`, `src/core/workflows.mjs`, `bin/cli.mjs`)**: Automatically follows first-party CDN bundle origins declared in entry HTML (`grafana-assets.grafana.net`, `lf-cdn-tos.bytescm.com`) by default (opt-out via `--allow-cross-origin=false`), with strict safe-header allowlisting (`user-agent`, `accept`, `accept-language`), telemetry/public-CDN blocking, bounded 5-hop manual redirect validation, and post-redirect relative chunk & ESM module resolution (`play.grafana.org`: `2 → 732` APIs).
+- **`oazapfts` OpenAPI SDK & SvelteKit Support (`src/extract/ast-extractor.mjs`)**: Extracts `fetchJson`/`fetchText`/`fetchBlob` calls, unwraps `o.json`/`o.form`/`o.multipart` option builders, binds lexically scoped `baseUrl` clients, extracts query schemas from template-literal query-string helpers, and discovers SvelteKit `/_app/immutable/` and Next.js `/_next/static/chunks/` preload arrays (`demo.immich.app`: `0 → 365` APIs, `170` with schemas).
+- **OpenAPI `{param}` Path Normalization**: Normalizes `/{id}` / `/{bot}` placeholders in `@hey-api/openapi-ts` and `openapi-fetch` bundles into `:id` / `:bot` path parameters without altering query strings (`try.vikunja.io`: `102 → 208` APIs).
+- **Lexical, Webpack & Cross-Chunk Call-Site + Form/Rules Schema Recovery (`src/extract/callsite-schema.mjs`, `src/extract/module-linker.mjs`)**: Recovers body/query/path schemas and `required` flags from direct object literals, spread-config wrappers (`{ url, ...e }`), destructured DTO params, Vue 2 Options API `data()`/`rules` (`required: !0`), Vue 3 `ref()`/`reactive()` + `rules`, React `useState()`, Webpack 4/5 intra-chunk exports (including Terser `SequenceExpression` requires & numeric module IDs), and cross-chunk ESM call sites keyed by exact `Function` AST node (`demo.gin-vue-admin.com`: `4 → 76` schemas; `try.vikunja.io`: `0 → 139` schemas; `vue.ruoyi.vip`: `52 → 68` schemas).
+- **Minified Vue 2 & Vue 3 Permission Directives (`src/extract/permission-gates.mjs`)**: Extracts compiled Vue 2 `{ directives: [{ name, rawName, value }] }` (including modifiers) and lexically scoped Vue 3 `resolveDirective`/`_resolveDirective`/`withDirectives` (including Rollup `$1` suffixes and inline minified calls; `vue.ruoyi.vip`: `5 → 89` live permission gates).
+
+### Fixed
+- **RTK Query & Generic Callback Safety Classification (`src/ir/safety.mjs`)**: Prevents generic callback symbol names (`query`, `fetcher`, `handler`) from downgrading mutating `POST`s to `READ_POST` or suppressing GET write conflicts / `pay*` RPC actions; expands unambiguous write/dangerous verbs (`rotate`, `reload`, `provision`, `regenerate`, `suspend`, `impersonate`, etc.) without false-positive noun collisions.
+- **Minified Lexical Scope & Prototype-Key Safety (`src/extract/ast-extractor.mjs`, `src/extract/callsite-schema.mjs`)**: Eliminates cross-function bleed of minified local variables, dynamic URL templates, `CatchClause` params, and `clientBaseUrls` (`demo.gitea.com`: `13` corrupted unresolved paths → `2` clean); guards against `__proto__`/`prototype`/`constructor` keys and computed non-literal keys; excludes search/query/filter objects from edit-form validation `rules` so optional `GET` filters pass `validatePreFlight`.
+- **Hex-Prefixed Vendor Filtering & Smart Chunk Priority (`src/extract/bundle-loader.mjs`)**: Strips leading Vite/GVA build-hash prefixes when classifying vendor/high-priority chunks and deprioritizes utility/i18n/icon chunks (`www.vben.pro`: `42` APIs in 100 chunks).
+- **CDP Teardown & CI Stability (`src/cdp/browser.mjs`, `.github/workflows/ci.yml`, `test/`)**: Kills orphaned Chrome process trees & closes stdio pipes on launch timeout/early-exit, adds CI job timeouts, and scales CI-only performance test budgets.
+- **Chunk Cache Invalidation (`src/extract/chunk-cache.mjs`)**: Bumps `CHUNK_CACHE_SCHEMA_VERSION` to `v1-0.8.1` so upgrading automatically invalidates stale `v0.8.0` cached AST extractions while `validateIrContract` remains backward-compatible with `0.8.0` IR files.
+
 ## [0.8.0] - 2026-12-25
 
 ### Added

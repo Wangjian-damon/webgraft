@@ -1759,10 +1759,10 @@ export function mergeCapabilities(candidates, meta = {}) {
     meta.captureMode || (authHints.authCaptured ? 'authenticated' : hasRuntimeCaps ? 'runtime-unauthenticated' : 'cold-static');
 
   return {
-    schemaVersion: '0.8.0',
+    schemaVersion: '0.8.1',
     generatedAt,
     runManifest: {
-      schemaVersion: '0.8.0',
+      schemaVersion: '0.8.1',
       generatedAt,
       elapsedMs: typeof meta.elapsedMs === 'number' && Number.isFinite(meta.elapsedMs) ? Math.round(meta.elapsedMs) : undefined,
       mode: inferredRunMode,
