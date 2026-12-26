@@ -110,7 +110,13 @@ const VENDOR_FILENAME_PATTERN =
   /(^|[/_.-])(vendor|vendors|node_modules|chunk-libs|chunk-elementUI|chunk-vendors|echarts|zrender|antd|ant-design|element-plus|element-ui|lodash|moment|dayjs|monaco|xlsx|pdfjs|codemirror|three|d3|highlight|prism|react-dom|vue\.runtime|vue-router|runtime-dom|runtime-core|shared\.esm-bundler|rolldown-runtime|preload-helper|objectSpread2|objectWithoutProperties|asyncToGenerator|createLucideIcon|pinia|vuex|axios|core-js|babel|polyfill|tinymce|quill|chart\.js|mermaid|katex|lucide|fontawesome|carbon|gtag)([/_.-]|\d|$)/i;
 
 const HIGH_PRIORITY_CHUNK_PATTERN =
-  /(^|[/_.-])(app|umi|bootstrap|api|useApi|service|services|request|http|auth|login|user|users|order|orders|customer|customers|account|admin|system|dashboard|table|list|form|menu|role|dept|profile|settings|article|transaction|src_pages|src_services)([/_.-]|\d|$)/i;
+  /(^|[/_.-])(app|umi|bootstrap|api|useApi|sdk|client|endpoint|endpoints|service|services|request|http|auth|login|user|users|order|orders|customer|customers|account|admin|system|dashboard|table|list|form|menu|role|dept|profile|settings|article|transaction|core|routes?|src_pages|src_services)([/_.-]|\d|$)/i;
+
+const LOW_PRIORITY_CHUNK_PATTERN =
+  /(^|[/_.-])(i18n|locale|locales|lang|icons?|svg|theme|color|datepicker|calendar|defu|inference|merge|css|style|font|emoji|markdown|editor|cropper)([/_.-]|\d|$)/i;
+
+// Strip Vite/GVA build-hash prefixes glued directly onto a lowercase module name (e.g. `087AC4D233B64EB0vue-router.Bk02opT1.js`)
+const LEADING_UPPER_HEX_PREFIX_RE = /^[0-9A-F]{12,32}(?=[a-z_])/;
 
 const SOURCE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue']);
 
@@ -145,7 +151,8 @@ function buildCrossOriginStaticHeaders(headers = {}) {
 
 export function isVendorFilename(filePath) {
   const base = path.basename(filePath);
-  return VENDOR_FILENAME_PATTERN.test(base);
+  const norm = base.replace(LEADING_UPPER_HEX_PREFIX_RE, '');
+  return VENDOR_FILENAME_PATTERN.test(base) || (norm !== base && VENDOR_FILENAME_PATTERN.test(norm));
 }
 
 export function isTestOrMockFilename(filePath) {
@@ -153,11 +160,13 @@ export function isTestOrMockFilename(filePath) {
   return TEST_OR_MOCK_PATH_RE.test(norm);
 }
 
-function chunkPriorityScore(urlOrPath) {
+export function chunkPriorityScore(urlOrPath) {
   const base = path.basename(urlOrPath);
-  if (HIGH_PRIORITY_CHUNK_PATTERN.test(base)) return 100;
+  const norm = base.replace(LEADING_UPPER_HEX_PREFIX_RE, '');
+  if (HIGH_PRIORITY_CHUNK_PATTERN.test(base) || (norm !== base && HIGH_PRIORITY_CHUNK_PATTERN.test(norm))) return 100;
   if (/^_[0-9a-f]+\.[0-9a-f]+\.async\.js$/i.test(base)) return 60;
   if (/^chunk-[0-9a-f]+\.[0-9a-f]+\.js$/i.test(base)) return 55;
+  if (LOW_PRIORITY_CHUNK_PATTERN.test(base) || (norm !== base && LOW_PRIORITY_CHUNK_PATTERN.test(norm))) return 2;
   return 10;
 }
 

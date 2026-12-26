@@ -748,7 +748,8 @@ test('launchCdpBrowser teardown: kills orphan process tree, closes stderr pipe &
         `done\n` +
         `sleep 30 &\n` +
         `CHILD=$!\n` +
-        `printf '%s\\n%s\\n%s\\n' "$$" "$CHILD" "$UD" > ${JSON.stringify(infoFile)}\n` +
+        `printf '%s\\n%s\\n%s\\n' "$$" "$CHILD" "$UD" > ${JSON.stringify(`${infoFile}.tmp`)}\n` +
+        `mv ${JSON.stringify(`${infoFile}.tmp`)} ${JSON.stringify(infoFile)}\n` +
         `wait "$CHILD"\n`,
       { mode: 0o755 }
     );
@@ -756,12 +757,12 @@ test('launchCdpBrowser teardown: kills orphan process tree, closes stderr pipe &
     try {
       let caughtErr = null;
       try {
-        await launchCdpBrowser({ executablePath: mockExe, launchTimeoutMs: 1200 });
+        await launchCdpBrowser({ executablePath: mockExe, launchTimeoutMs: 2500 });
       } catch (err) {
         caughtErr = err;
       }
       assert.ok(caughtErr, 'launchCdpBrowser must reject on timeout');
-      assert.match(String(caughtErr.message), /Timed out waiting for Chrome DevTools WS URL after 1200ms/);
+      assert.match(String(caughtErr.message), /Timed out waiting for Chrome DevTools WS URL after 2500ms/);
       let infoRaw = '';
       try {
         infoRaw = await fs.readFile(infoFile, 'utf8');

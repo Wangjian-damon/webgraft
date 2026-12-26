@@ -10,6 +10,7 @@ import {
   parseGraphqlString,
   isValidBasePrefix
 } from './ast-extractor.mjs';
+import { collectProgramCallSiteSchemas, mergeCallArgShape } from './callsite-schema.mjs';
 
 const BASE_URL_PROP_KEYS = new Set(['baseURL', 'baseUrl', 'prefix', 'apiPrefix', 'gatewayPrefix', 'urlPrefix']);
 const CLIENT_FACTORY_RE = /^(create|createRequest|createHttp|createClient|HttpClient|Axios)$/i;
@@ -196,8 +197,22 @@ function indexProgramExports(program, code, fileKey) {
           const rec = { kind: 'client', value: client };
           locals.set(name, rec);
           if (isExported) exports.set(name, rec);
+          continue;
+        }
+        const initFn = unwrapExpr(d.init);
+        if (initFn?.type === 'ArrowFunctionExpression' || initFn?.type === 'FunctionExpression') {
+          const rec = { kind: 'fn', localName: name, fnNode: initFn };
+          locals.set(name, rec);
+          if (isExported) exports.set(name, rec);
         }
       }
+      return;
+    }
+
+    if (decl.type === 'FunctionDeclaration' && decl.id?.name) {
+      const rec = { kind: 'fn', localName: decl.id.name, fnNode: decl };
+      locals.set(decl.id.name, rec);
+      if (isExported) exports.set(decl.id.name, rec);
       return;
     }
 
@@ -294,6 +309,12 @@ function indexProgramExports(program, code, fileKey) {
       const d = unwrapExpr(stmt.declaration);
       if (d?.type === 'Identifier' && locals.has(d.name)) {
         defaultExport = locals.get(d.name);
+      } else if (
+        d?.type === 'FunctionDeclaration' ||
+        d?.type === 'FunctionExpression' ||
+        d?.type === 'ArrowFunctionExpression'
+      ) {
+        defaultExport = { kind: 'fn', localName: d.id?.name || 'default', fnNode: d };
       } else {
         const client = extractClientFromExpr(d, localStrings);
         if (client) defaultExport = { kind: 'client', value: client };
@@ -524,9 +545,56 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
     }
   }
 
+  // Pre-resolve intra-file & cross-chunk ESM call-site argument shapes in ONE pass per file
+  // (reusing precomputed `fnNodeCallSites` in Phase 2 to avoid redundant AST walks, and keying
+  // cross-chunk call sites strictly by exact exported `fnNode` AST reference to eliminate name collisions!)
+  /** @type {Map<string, Map<any, Array<{ fields: Record<string, any>, nested: Record<string, any> }>>>} */
+  const crossFileCallSiteArgs = new Map(); // ownerFile -> Map<fnNode, Array<shape>>
+  /** @type {Map<string, Map<any, Array<{ fields: Record<string, any>, nested: Record<string, any> }>>>} */
+  const precomputedFnNodeCallSitesByFile = new Map();
+  for (const entry of normalizedEntries) {
+    if (!entry.parsedProgram) continue;
+    const mod = moduleIndex.get(entry.fileKey);
+    /** @type {Map<string, { targetKey: string, imported: string }>} */
+    const localImportTargets = new Map();
+    if (mod && mod.imports.length > 0) {
+      for (const imp of mod.imports) {
+        const targetKey = resolveModuleSpecifier(entry.fileKey, imp.source, moduleKeys);
+        if (!targetKey) continue;
+        for (const sp of imp.specifiers) {
+          if (sp.kind !== 'namespace') {
+            localImportTargets.set(sp.local, { targetKey, imported: sp.imported });
+          }
+        }
+      }
+    }
+
+    const { fnNodeCallSites, importedCallSites } = collectProgramCallSiteSchemas(entry.parsedProgram, {
+      importedFnNames: localImportTargets.size > 0 ? new Set(localImportTargets.keys()) : null
+    });
+    precomputedFnNodeCallSitesByFile.set(entry.fileKey, fnNodeCallSites);
+
+    for (const [localName, argShapes] of importedCallSites.entries()) {
+      const targetInfo = localImportTargets.get(localName);
+      if (!targetInfo) continue;
+      const resolved = resolveExport(targetInfo.targetKey, targetInfo.imported);
+      if (!resolved || resolved.record?.kind !== 'fn' || !resolved.record.fnNode) continue;
+      const ownerFile = resolved.ownerFile;
+      const targetFnNode = resolved.record.fnNode;
+      if (!crossFileCallSiteArgs.has(ownerFile)) crossFileCallSiteArgs.set(ownerFile, new Map());
+      const ownerMap = crossFileCallSiteArgs.get(ownerFile);
+      if (!ownerMap.has(targetFnNode)) ownerMap.set(targetFnNode, []);
+      const arr = ownerMap.get(targetFnNode);
+      for (let i = 0; i < argShapes.length; i++) {
+        if (argShapes[i]) arr[i] = mergeCallArgShape(arr[i], argShapes[i]);
+      }
+    }
+  }
+
   function buildExternalBindingsForFile(fileKey) {
     const mod = moduleIndex.get(fileKey);
-    if (!mod || (mod.imports.length === 0 && resolvedAmbientFields.size === 0)) return null;
+    const callSiteArgs = crossFileCallSiteArgs.get(fileKey) || null;
+    if (!mod || (mod.imports.length === 0 && resolvedAmbientFields.size === 0 && !callSiteArgs)) return null;
 
     const stringConsts = new Map();
     const objectConsts = new Map();
@@ -567,12 +635,13 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
       objectConsts.size === 0 &&
       clientBaseUrls.size === 0 &&
       tsResolvedFields.size === 0 &&
-      gqlStrings.size === 0
+      gqlStrings.size === 0 &&
+      !callSiteArgs
     ) {
       return null;
     }
 
-    return { stringConsts, objectConsts, clientBaseUrls, tsResolvedFields, gqlStrings };
+    return { stringConsts, objectConsts, clientBaseUrls, tsResolvedFields, gqlStrings, callSiteArgs: callSiteArgs || undefined };
   }
 
   // Phase 2: Extract capabilities per file with resolved cross-file externalBindings & cached ASTs
@@ -584,6 +653,7 @@ export function extractFromModuleGraph(fileEntries, options = {}) {
       gateSource: entry.gateSource,
       parsedProgram: entry.parsedProgram || undefined,
       externalBindings: externalBindings || undefined,
+      precomputedFnNodeCallSites: precomputedFnNodeCallSitesByFile.get(entry.fileKey) || undefined,
       skipChunkDiscovery: Boolean(entry.skipChunkDiscovery)
     });
     results.push({ filename: entry.filename, extracted });

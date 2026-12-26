@@ -1,6 +1,6 @@
-# WebGraft Live Production Field Validation Report (Round 1 + Round 2)
+# WebGraft Live Production Field Validation Report (Rounds 1–3)
 
-> **Date**: 2026-12-01  
+> **Date**: 2026-12-01 (Round 1) · Updated 2026-12-26 (Rounds 2–3)  
 > **Mode**: Cold static bundle compilation (`node scripts/blind-test.mjs`, zero backend source code, zero manual UI clicking, zero hardcoded site adapters)  
 > **Scope of "0 Endpoint False Positives"**: Refers strictly to separating real business API endpoints from vendor libraries, router objects, and static assets. Cold heuristic `safety` tiers remain advisory until authenticated session capture + read-only verification.
 
@@ -45,7 +45,7 @@
 ## Reproducing This Report
 
 ```bash
-# Round 1 (7 portals) + Round 2 (Grafana Play & Gitea)
+# Round 1 (7 portals) + Round 2 (Grafana Play & Gitea) + Round 3 (Immich & Vikunja)
 node scripts/blind-test.mjs \
   https://preview.pro.ant.design/ \
   https://panjiachen.github.io/vue-element-admin/ \
@@ -55,7 +55,9 @@ node scripts/blind-test.mjs \
   https://demo.gin-vue-admin.com/ \
   https://pro.arco.design/ \
   https://play.grafana.org/ \
-  https://demo.gitea.com/
+  https://demo.gitea.com/ \
+  https://demo.immich.app/ \
+  https://try.vikunja.io/
 ```
 
 ---
@@ -70,3 +72,17 @@ Running cold + pure-HTTP live field probes against additional heterogeneous prod
 | `https://vue.ruoyi.vip/` | `67` chunks · `133` APIs · **`5` permission gates** | `67` chunks · `133` APIs · **`89` live permission gates** (`1.77s`, zero source code) | Minified Vue 2 render calls (`a("el-button", { directives: [{ name: "hasPermi", value: [...] }] })`) and minified Vue 3 `resolveDirective`/`withDirectives` bindings |
 | `https://demo.gitea.com/` | `13` corrupted unresolved paths (e.g. `/:param0/commits/:param1:h5/repo/search`) | **`2` clean dynamic unresolved paths** (`0` cross-function corruptions) | Function-local dynamic URL templates and 1–2 char minified variables (`e`, `r`, `n`) no longer bleed across sibling functions |
 | `https://pro.arco.design/` | `0` chunks (CDN blocked) | **`1` first-party CDN bundle** (`lf-cdn-tos.bytescm.com`), `1` static API + `5` honest unresolved paths (`0.96s`) | First-party CDN discovery skips `unpkg.byted-static.com` and `collect-autotrack.js` telemetry while compiling the app's own CDN entry bundle |
+
+---
+
+## Round 3 Live Field Hardening (2026-12-26 · Immich, Vikunja, Gin-Vue-Admin, RuoYi & Vben 5.8)
+
+Targeting modern OpenAPI SDK bundles (`oazapfts`, `@hey-api/openapi-ts`) and the #1 real-world friction from Round 1 (**minified wrapper `schemaCompleteness: "none"`**), Round 3 added `oazapfts` HTTP/body/query-builder extraction, OpenAPI `{param}` path normalization, lexical/Webpack/cross-chunk call-site & Vue/React form+rules schema propagation, and hex-prefixed vendor filtering (`test/real-world-field-round3-v081.test.mjs`):
+
+| Live Target | Before Round 3 | After Round 3 | Real-World Root Cause Fixed |
+|---|---|---|---|
+| `https://demo.immich.app/` (SvelteKit + `oazapfts`) | `0` APIs · `0` schemas | **`365` real REST APIs** · **`170` with schemas** (`63` query, `122` path, cross-chunk DTO body e.g. `PUT /api/albums/assets [albumIds,assetIds]`) · live pure-HTTP `GET /api/server/config` (`200`, `343ms`) & `GET /api/server/features` (`200`, `425ms`), `GET /api/albums` cleanly returns `401` | Added `fetchJson`/`fetchText`/`fetchBlob`, `o.json`/`o.form`/`o.multipart` option unwrapping, minified `baseUrl` client binding, template trailing query-string helper extraction, and SvelteKit `/_app/immutable/` preload chunk discovery |
+| `https://try.vikunja.io/` (Vite + `@hey-api/openapi-ts`) | `102` APIs · **`0` schemas** (`102/102 none`) | **`208` real REST APIs (+104%)** · **`139` with schemas** (`35` body e.g. `POST /api/v2/login [username,password,totp_passcode,long_token]`, `34` query, `106` path) · live pure-HTTP `GET /api/v2/info` (`200`, `368ms`) | Normalized OpenAPI `{param}` path placeholders (`/{id}` → `/:id`) and added spread-config (`{ url, ...e }`) intra- & cross-chunk call-site `{ body, query, path }` schema propagation |
+| `https://demo.gin-vue-admin.com/` (Vite + Vue 3) | `65` APIs (60 chunks) · **`4` schemas** (`143/149 none` in Round 1) | **`150` APIs** (100 chunks; `84` in 60 chunks) · **`76` with schemas** (**`59` body schemas** e.g. `POST /authority/createAuthority [authorityId,authorityName,parentId]`, **`24` query schemas** — **12× increase**) | Cross-chunk ESM call-site propagation from Vue 3 `ref()`/`reactive()` forms + `rules`, plus hex-prefixed vendor filtering (`087AC4D233B64EB0vue-router...`) |
+| `https://vue.ruoyi.vip/` (Webpack 4 + Vue 2) | `133` APIs · `89` perm gates · `52` schemas (`7` query) | `133` APIs · `89` perm gates · **`68` schemas** (`11` body, **`16` query** e.g. `GET /monitor/job/list [pageNum,pageSize,jobName,jobGroup,status]`) | Webpack 4 intra-chunk `n.d` export linking + Terser `SequenceExpression` require unwrapping + Vue 2 `data()`/`rules` (`required: !0`) propagation |
+| `https://www.vben.pro/` (Vite 6 + Rolldown + Vben 5.8) | `1` API (under 60 chunks) | **`42` APIs** (`18` schemas) under default `100`-chunk budget | Deprioritized utility/i18n/icon/theme chunks (`score=2`) while boosting `sdk`/`client`/`core`/`routes` chunks (`score=100`) |

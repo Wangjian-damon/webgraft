@@ -65,7 +65,7 @@ export function getCalleeObjectName(callee) {
 // Pre-seeded ESTree + JSX + TypeScript child-key table (eliminates polymorphic `for..in` over metadata keys).
 // Any unseen future AST node type is discovered dynamically once and cached so zero syntax is ever skipped.
 /** @type {Record<string, string[]>} */
-const VISITOR_KEYS = Object.assign(Object.create(null), {
+export const VISITOR_KEYS = Object.assign(Object.create(null), {
   Program: ['body'],
   Literal: [],
   Identifier: [],
@@ -191,7 +191,7 @@ const NON_CHILD_KEYS = new Set([
   'hashbang'
 ]);
 
-function getChildKeys(node) {
+export function getChildKeys(node) {
   const keys = VISITOR_KEYS[node.type];
   if (keys !== undefined) return keys;
   // Cache all non-metadata keys (the walker loop safely skips null/primitive values),

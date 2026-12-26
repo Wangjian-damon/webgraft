@@ -121,7 +121,9 @@ export function classifySafetyDetailed({
   const pathWords = isExplicitRpcGatewayAction
     ? rawPathWords.filter((w) => !RPC_GATEWAY_PATH_VERBS.has(w))
     : rawPathWords;
-  const symbolWords = splitIdentifierWords(`${symbolName} ${operationName} ${actionVal}`);
+  const symClean = String(symbolName || '').trim().toLowerCase();
+  const effectiveSymbol = GENERIC_CALLBACK_SYMBOLS.has(symClean) ? '' : symbolName;
+  const symbolWords = splitIdentifierWords(`${effectiveSymbol} ${operationName} ${actionVal}`);
   // Include adjacent bigrams per stream (e.g. id_card -> idcard, verify_code -> verifycode, api_key -> apikey, pay_pwd -> paypwd)
   const withBigrams = (arr) => {
     const out = [...arr];
@@ -136,15 +138,10 @@ export function classifySafetyDetailed({
   const allTokens = [...pathTokens, ...symbolTokens];
   const staticOnly = !evidence.includes('runtime') && !evidence.includes('openapi');
 
-  const symClean = String(symbolName || '').trim().toLowerCase();
-  const effectiveSymbolForRead = GENERIC_CALLBACK_SYMBOLS.has(symClean) ? '' : symbolName;
-  const readSymbolWords = splitIdentifierWords(`${effectiveSymbolForRead} ${operationName} ${actionVal}`);
-  const readWords = [...pathWords, ...readSymbolWords];
-
   const unique = (arr) => [...new Set(arr)];
-  const readVerbs = unique(readWords.filter((w) => READ_VERBS.has(w)));
-  const readNouns = unique(readWords.filter((w) => READ_NOUNS.has(w)));
-  const verifyVerbs = unique(readWords.filter((w) => VERIFY_READ_VERBS.has(w)));
+  const readVerbs = unique(words.filter((w) => READ_VERBS.has(w)));
+  const readNouns = unique(words.filter((w) => READ_NOUNS.has(w)));
+  const verifyVerbs = unique(words.filter((w) => VERIFY_READ_VERBS.has(w)));
 
   // Context-aware dangerous verb extraction: "pay" modifying "pwd"/"info"/"status" or preceded by "verify/check"
   // (e.g. verify_pay_pwd) is a qualifier noun, NOT a payment-execution mutation verb!

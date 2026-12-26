@@ -3,6 +3,7 @@ import { normalizeMethod, splitIdentifierWords } from '../ir/schema.mjs';
 import { KNOWN_API_PREFIX_RE, STATIC_ASSET_EXT_RE, unwrapExpr, unwrapCallee, getStaticString, getPropertyKeyName, getCalleeName, getCalleeObjectName, walkAst, buildLineOffsets, spanFromNode, snippetFromNode } from './ast-utils.mjs';
 import { extractWebpackChunkMaps } from './chunk-discovery.mjs';
 import { createPermissionGateCollector } from './permission-gates.mjs';
+import { collectProgramCallSiteSchemas, mergeCallArgShape } from './callsite-schema.mjs';
 
 const NON_API_UI_RUNTIME_CALLEES = new Set([
   'createElement',
@@ -38,6 +39,74 @@ const NON_API_UI_RUNTIME_CALLEES = new Set([
 ]);
 
 const HTTP_METHOD_PROPS = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'request']);
+const FETCH_METHOD_PROPS = new Set(['fetchjson', 'fetchtext', 'fetchblob']);
+const PRELOAD_CHUNK_ARRAY_RE =
+  /^(?:\.?\/)?(?:assets|js|jse|chunks|static\/js|_app\/immutable\/(?:entry|chunks|nodes)|_next\/static\/chunks)\/[^"']+\.(js|mjs)$/i;
+const OAZAPFTS_CT_MAP = Object.assign(Object.create(null), {
+  json: 'application/json',
+  form: 'application/x-www-form-urlencoded',
+  multipart: 'multipart/form-data'
+});
+
+function unwrapOazapftsOptions(rawNode) {
+  const n = unwrapExpr(rawNode);
+  if (!n) return { obj: null, contentType: '' };
+  if (n.type === 'ObjectExpression') return { obj: n, contentType: '' };
+  if (n.type === 'CallExpression' && (n.arguments?.length || 0) >= 1) {
+    const c = unwrapCallee(n.callee);
+    const pName =
+      c?.type === 'MemberExpression' && !c.computed
+        ? (getPropertyKeyName(c.property) || '').toLowerCase()
+        : c?.type === 'Identifier'
+          ? c.name.toLowerCase()
+          : '';
+    const ct = OAZAPFTS_CT_MAP[pName];
+    if (ct) {
+      const inner = unwrapExpr(n.arguments[0]);
+      if (inner?.type === 'ObjectExpression') {
+        return { obj: inner, contentType: ct };
+      }
+    }
+  }
+  return { obj: null, contentType: '' };
+}
+
+function normalizeOpenApiBraces(rawUrl) {
+  if (!rawUrl || !rawUrl.includes('{')) return rawUrl;
+  const qIdx = rawUrl.indexOf('?');
+  const pathPart = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const qsPart = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+  const normPath = pathPart.replace(/\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g, ':$1');
+  return `${normPath}${qsPart}`;
+}
+
+function extractTrailingQueryObject(rawExpr) {
+  let cur = unwrapExpr(rawExpr);
+  if (!cur) return null;
+  let wrapped = false;
+  for (let depth = 0; depth < 3; depth++) {
+    if (
+      cur.type === 'NewExpression' &&
+      cur.callee?.type === 'Identifier' &&
+      cur.callee.name === 'URLSearchParams' &&
+      cur.arguments?.length === 1
+    ) {
+      cur = unwrapExpr(cur.arguments[0]);
+      wrapped = true;
+      continue;
+    }
+    if (cur.type === 'CallExpression' && (cur.arguments?.length || 0) === 1) {
+      cur = unwrapExpr(cur.arguments[0]);
+      wrapped = true;
+      continue;
+    }
+    break;
+  }
+  if (wrapped && cur?.type === 'ObjectExpression' && (cur.properties?.length || 0) > 0) {
+    return cur;
+  }
+  return null;
+}
 
 const IGNORED_EXTERNAL_HOSTS =
   /^https?:\/\/(www\.)?(w3\.org|echarts\.apache\.org|github\.com|npmjs\.com|mozilla\.org|developer\.mozilla\.org|reactjs\.org|vuejs\.org|fonts\.googleapis\.com|cdn\.jsdelivr\.net|unpkg\.com|schema\.org)/i;
@@ -100,7 +169,7 @@ const AUTH_HEADER_NAMES = new Set([
 ]);
 
 const KNOWN_HTTP_CALLEE_RE = /(?:^|_)(?:fetch|axios|http|https|request|req|api|client|service|ajax|send|callApi|doRequest|rpc)(?:$|_|\d)/i;
-const BARE_URL_HTTP_CALLEE_RE = /^(?:\$fetch|ofetch|ky|request|axios|http|https|httpRequest|apiRequest|doRequest|sendRequest|fetchJson|apiFetch|service)$/i;
+const BARE_URL_HTTP_CALLEE_RE = /^(?:\$fetch|ofetch|ky|request|axios|http|https|httpRequest|apiRequest|doRequest|sendRequest|fetchJson|fetchText|fetchBlob|apiFetch|service)$/i;
 const RELATIVE_DOWNLOAD_PATH_RE = /^[a-zA-Z][a-zA-Z0-9_-]*(?:\/[a-zA-Z0-9_.:-]+)+$/;
 const PREFIX_VAR_NAME_RE = /(?:api|base|gateway|proxy|service|prefix|backend|server|host)/i;
 const ENDPOINT_VAR_NOISE_RE = /(?:list|get|query|detail|create|add|update|edit|delete|del|remove|save|submit|login|logout|search|upload|export|import|info|page)/i;
@@ -364,11 +433,17 @@ function joinPrefixAndPath(prefix, rawPath) {
   return `${cleanPrefix}${cleanPath}`;
 }
 
+const UNSAFE_OBJ_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
 function mergeFieldMaps(base = {}, incoming = {}) {
-  const out = { ...base };
+  const out = {};
+  for (const [k, v] of Object.entries(base || {})) {
+    if (!k || k.length > 64 || UNSAFE_OBJ_KEYS.has(k)) continue;
+    out[k] = { ...v };
+  }
   for (const [k, v] of Object.entries(incoming || {})) {
-    if (!k || k.length > 64) continue;
-    const prev = out[k] || {};
+    if (!k || k.length > 64 || UNSAFE_OBJ_KEYS.has(k)) continue;
+    const prev = Object.hasOwn(out, k) ? out[k] : {};
     out[k] = {
       type: v.type && v.type !== 'unknown' ? v.type : prev.type || 'string',
       required: Boolean(prev.required || v.required),
@@ -398,11 +473,7 @@ export function extractChunkImportsFromProgram(program) {
       }
     } else if (node.type === 'ArrayExpression') {
       for (const el of node.elements || []) {
-        if (
-          el?.type === 'Literal' &&
-          typeof el.value === 'string' &&
-          /^(?:\.?\/)?(?:assets|js|jse|chunks|static\/js)\/[^"']+\.(js|mjs)$/i.test(el.value)
-        ) {
+        if (el?.type === 'Literal' && typeof el.value === 'string' && PRELOAD_CHUNK_ARRAY_RE.test(el.value)) {
           imports.add(el.value);
         }
       }
@@ -483,7 +554,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   const fnParamNamesCache = new WeakMap(); // fnNode -> Set<string>
   const baseUrls = new Set();
   const prefixHints = [];
-  const clientBaseUrls = new Map(); // varName -> { prefix, dynamic }
+  const scopeClientBaseUrls = new Map(); // scopeKey -> Map<varName, { prefix, dynamic }>
+  const recordScopedClientBaseUrl = (scopeKey, varName, info) => {
+    const key = scopeKey || 'program';
+    if (!scopeClientBaseUrls.has(key)) scopeClientBaseUrls.set(key, new Map());
+    scopeClientBaseUrls.get(key).set(varName, info);
+  };
   const wrapperPrefixes = new Map(); // fnName -> { prefix, dynamic, paramKey, defaultMethod, wrapperNode }
   const wrapperFnNodes = new WeakSet();
   const chunkImports = new Set();
@@ -514,7 +590,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     }
     if (extBindings.clientBaseUrls) {
       for (const [k, v] of extBindings.clientBaseUrls.entries()) {
-        clientBaseUrls.set(k, { ...v });
+        recordScopedClientBaseUrl('program', k, { ...v });
       }
     }
     if (extBindings.tsResolvedFields) {
@@ -528,8 +604,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     }
   }
+  const externalCallSiteArgs = extBindings?.callSiteArgs || null; // Map<FunctionASTNode, Array<{ fields, nested }>>
   const usedObjectConstKeys = new Set();
-  const fnCallSiteArgFields = new Map(); // fnName -> Array<fieldMap>
+  const fnCallSiteArgFields = new Map(); // memberMethodName -> Array<fieldMap>
 
   const capabilities = [];
   const unresolved = [];
@@ -549,26 +626,30 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     }
   }
 
+  function collectParamNames(pat, out) {
+    if (!pat || typeof pat !== 'object') return;
+    if (pat.type === 'Identifier' && pat.name) {
+      out.add(pat.name);
+    } else if (pat.type === 'AssignmentPattern') {
+      collectParamNames(pat.left, out);
+    } else if (pat.type === 'RestElement') {
+      collectParamNames(pat.argument, out);
+    } else if (pat.type === 'ArrayPattern') {
+      for (const el of pat.elements || []) collectParamNames(el, out);
+    } else if (pat.type === 'ObjectPattern') {
+      for (const prop of pat.properties || []) {
+        if (prop.type === 'RestElement') collectParamNames(prop.argument, out);
+        else if (prop.type === 'Property') collectParamNames(prop.value, out);
+      }
+    }
+  }
+
   function getFnParamNames(fnNode) {
     if (!fnNode) return new Set();
     if (fnParamNamesCache.has(fnNode)) return fnParamNamesCache.get(fnNode);
     const names = new Set();
     for (const p of fnNode.params || []) {
-      const target = p.type === 'AssignmentPattern' ? p.left : p;
-      if (target?.type === 'Identifier') {
-        names.add(target.name);
-      } else if (target?.type === 'ObjectPattern') {
-        for (const prop of target.properties || []) {
-          if (prop.type === 'Property') {
-            const val = prop.value?.type === 'AssignmentPattern' ? prop.value.left : prop.value;
-            if (val?.type === 'Identifier') names.add(val.name);
-          } else if (prop.type === 'RestElement' && prop.argument?.type === 'Identifier') {
-            names.add(prop.argument.name);
-          }
-        }
-      } else if (target?.type === 'RestElement' && target.argument?.type === 'Identifier') {
-        names.add(target.argument.name);
-      }
+      collectParamNames(p, names);
     }
     fnParamNamesCache.set(fnNode, names);
     return names;
@@ -813,11 +894,31 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     if (node.type === 'TemplateLiteral') {
       let acc = '';
       let leadingDynamic = false;
+      let inlineQueryParams = null;
       const q0 = node.quasis[0]?.value?.cooked ?? node.quasis[0]?.value?.raw ?? '';
       for (let i = 0; i < node.quasis.length; i++) {
         acc += node.quasis[i].value?.cooked ?? node.quasis[i].value?.raw ?? '';
         if (i < node.expressions.length) {
           const expr = unwrapExpr(node.expressions[i]);
+          // Recognize trailing query-string serializer in template literals:
+          // e.g. `/activities${a(o({ albumId: e, assetId: t }))}` or `/users${qs({ page })}`
+          const isTrailingExpr =
+            i === node.expressions.length - 1 &&
+            (node.quasis[i + 1]?.value?.cooked ?? node.quasis[i + 1]?.value?.raw ?? '') === '';
+          if (
+            isTrailingExpr &&
+            !acc.endsWith('/') &&
+            (/^\/[a-zA-Z0-9_-]/.test(acc) || /^https?:\/\/[^/]+\/[a-zA-Z0-9_-]/.test(acc))
+          ) {
+            const qsObj = extractTrailingQueryObject(expr);
+            if (qsObj) {
+              const extractedQs = extractObjectFields(qsObj);
+              if (Object.keys(extractedQs).length > 0) {
+                inlineQueryParams = extractedQs;
+                continue;
+              }
+            }
+          }
           const evaled = evalStringExprDetailed(expr, depth + 1, paramCounter, fnParams, trackUsage, fnStack);
           if (evaled) {
             if (i === 0 && (q0 === '' || q0 === '/') && evaled.leadingDynamic) {
@@ -830,7 +931,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           }
         }
       }
-      return { value: acc, leadingDynamic };
+      return inlineQueryParams ? { value: acc, leadingDynamic, inlineQueryParams } : { value: acc, leadingDynamic };
     }
     return null;
   }
@@ -877,25 +978,26 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   }
 
   function extractObjectFields(objNode, localObjects = null, fnSchemas = null, depth = 0) {
-    const fields = {};
+    let fields = {};
     if (!objNode || objNode.type !== 'ObjectExpression' || depth > 3) return fields;
     for (const prop of objNode.properties || []) {
       if (prop.type === 'SpreadElement') {
         const arg = unwrapExpr(prop.argument);
         if (arg?.type === 'Identifier') {
           if (localObjects?.has(arg.name)) {
-            Object.assign(fields, mergeFieldMaps(fields, localObjects.get(arg.name)));
+            fields = mergeFieldMaps(fields, localObjects.get(arg.name));
           } else if (fnSchemas?.[arg.name]?.kind === 'object') {
-            Object.assign(fields, mergeFieldMaps(fields, fnSchemas[arg.name].fields));
+            fields = mergeFieldMaps(fields, fnSchemas[arg.name].fields);
           }
         } else if (arg?.type === 'ObjectExpression') {
-          Object.assign(fields, mergeFieldMaps(fields, extractObjectFields(arg, localObjects, fnSchemas, depth + 1)));
+          fields = mergeFieldMaps(fields, extractObjectFields(arg, localObjects, fnSchemas, depth + 1));
         }
         continue;
       }
       if (prop.type !== 'Property') continue;
+      if (prop.computed && prop.key?.type !== 'Literal') continue;
       const key = getPropertyKeyName(prop.key);
-      if (!key) continue;
+      if (!key || key.length > 64 || UNSAFE_OBJ_KEYS.has(key)) continue;
       const valNode = unwrapExpr(prop.value);
       let type = 'string';
       let required = false;
@@ -934,7 +1036,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
   // Pass 1 walk: constants, enums, TS interfaces/type aliases, lazy chunks, baseURLs, static auth hints
   walkAst(program, (node, ctx) => {
     const scopeKey = ctx.fnStack?.[ctx.fnStack.length - 1] || 'program';
-    if (node.type === 'VariableDeclarator' && node.id) {
+    if (node.type === 'FunctionDeclaration' && node.id?.name) {
+      const defScopeKey = ctx.fnStack?.[ctx.fnStack.length - 2] || 'program';
+      recordDeclaredVar(defScopeKey, node.id.name);
+    } else if (node.type === 'FunctionExpression' && node.id?.name) {
+      recordDeclaredVar(node, node.id.name);
+    } else if (node.type === 'VariableDeclarator' && node.id) {
       recordDeclaredPattern(scopeKey, node.id);
     }
     if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.init) {
@@ -972,7 +1079,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       } else if (init?.type === 'TemplateLiteral' && init.expressions.length > 0) {
         composedVarNodes.push({ name, init, scopeKey, fnStack: ctx.fnStack ? [...ctx.fnStack] : [] });
       } else if (init?.type === 'CallExpression' || init?.type === 'NewExpression') {
-        clientCreateNodes.push({ name, init });
+        clientCreateNodes.push({ name, init, scopeKey });
       } else if (init?.type === 'ObjectExpression') {
         const map = new Map();
         const nodeMap = new Map();
@@ -1125,14 +1232,10 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     }
 
-    // Vite __vite__mapDeps / preload arrays
+    // Vite __vite__mapDeps / SvelteKit / Next.js preload arrays
     if (node.type === 'ArrayExpression') {
       for (const el of node.elements || []) {
-        if (
-          el?.type === 'Literal' &&
-          typeof el.value === 'string' &&
-          /^(?:\.?\/)?(?:assets|js|jse|chunks|static\/js)\/[^"']+\.(js|mjs)$/i.test(el.value)
-        ) {
+        if (el?.type === 'Literal' && typeof el.value === 'string' && PRELOAD_CHUNK_ARRAY_RE.test(el.value)) {
           chunkImports.add(el.value);
         }
       }
@@ -1220,29 +1323,65 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     }
   }
 
-  // Pass 1c: Track HTTP client instances created with baseURL (e.g. const api = axios.create({ baseURL: '/api/v1' }))
-  for (const { name, init } of clientCreateNodes) {
+  // Pass 1c: Track HTTP client instances created with baseURL/baseUrl
+  // Supports both `axios.create({ baseURL: '/api/v1' })` and top-level minified `oazapfts` (`var m = { headers: {}, baseUrl: '/api' }, h = u(m)`)
+  for (const { name, init, scopeKey } of clientCreateNodes) {
     const callee = unwrapCallee(init.callee);
     const calleeName = getCalleeName(callee);
-    if (!/^(create|createRequest|createHttp|createClient|HttpClient|Axios)$/i.test(calleeName)) continue;
-    const cfgObj = unwrapExpr(init.arguments?.[0]);
-    if (cfgObj?.type !== 'ObjectExpression') continue;
-    for (const prop of cfgObj.properties || []) {
-      if (prop.type !== 'Property') continue;
-      const k = getPropertyKeyName(prop.key);
-      if (!k || !BASE_URL_PROP_KEYS.has(k)) continue;
-      const evaled = evalStringExprDetailed(prop.value, 0, { n: 0 }, new Set(), false);
-      if (!evaled || !evaled.value) continue;
-      const isDyn = evaled.leadingDynamic || evaled.value.includes(':');
-      if (!isDyn && isValidBasePrefix(evaled.value)) {
-        clientBaseUrls.set(name, { prefix: evaled.value, dynamic: false });
-        baseUrls.add(evaled.value);
-        addPrefixHint({ prefix: evaled.value, dynamic: false, wrapperName: name, source: `client:${name}` });
-      } else if (isDyn && (looksLikeDynamicApiUrl(evaled.value) || /^\/?:[a-zA-Z_][a-zA-Z0-9_]*\/[a-zA-Z0-9_/-]+$/.test(evaled.value))) {
-        clientBaseUrls.set(name, { prefix: evaled.value, dynamic: true });
-        addPrefixHint({ prefix: evaled.value, dynamic: true, wrapperName: name, source: `client:${name}` });
+    const isNamedFactory = /^(create|createRequest|createHttp|createClient|HttpClient|Axios|defaults)$/i.test(calleeName);
+    const isMinifiedSingleArgFactory =
+      scopeKey === 'program' && Boolean(calleeName && calleeName.length <= 2) && (init.arguments?.length || 0) === 1;
+    if (!isNamedFactory && !isMinifiedSingleArgFactory) continue;
+
+    const cfgArg = unwrapExpr(init.arguments?.[0]);
+    if (cfgArg?.type === 'ObjectExpression') {
+      for (const prop of cfgArg.properties || []) {
+        if (prop.type !== 'Property') continue;
+        const k = getPropertyKeyName(prop.key);
+        if (!k || !BASE_URL_PROP_KEYS.has(k)) continue;
+        if (isMinifiedSingleArgFactory && k !== 'baseUrl' && k !== 'baseURL') continue;
+        const evaled = evalStringExprDetailed(prop.value, 0, { n: 0 }, new Set(), false);
+        if (!evaled || !evaled.value) continue;
+        const isDyn = evaled.leadingDynamic || evaled.value.includes(':');
+        if (!isDyn && isValidBasePrefix(evaled.value)) {
+          recordScopedClientBaseUrl(scopeKey, name, { prefix: evaled.value, dynamic: false });
+          baseUrls.add(evaled.value);
+          addPrefixHint({ prefix: evaled.value, dynamic: false, wrapperName: name, source: `client:${name}` });
+        } else if (
+          !isMinifiedSingleArgFactory &&
+          isDyn &&
+          (looksLikeDynamicApiUrl(evaled.value) || /^\/?:[a-zA-Z_][a-zA-Z0-9_]*\/[a-zA-Z0-9_/-]+$/.test(evaled.value))
+        ) {
+          recordScopedClientBaseUrl(scopeKey, name, { prefix: evaled.value, dynamic: true });
+          addPrefixHint({ prefix: evaled.value, dynamic: true, wrapperName: name, source: `client:${name}` });
+        }
+      }
+    } else if (cfgArg?.type === 'Identifier') {
+      const cfgMap = isMinifiedSingleArgFactory
+        ? scopeObjectConsts.get('program')?.get(cfgArg.name)
+        : scopeObjectConsts.get(scopeKey)?.get(cfgArg.name) || scopeObjectConsts.get('program')?.get(cfgArg.name);
+      if (cfgMap) {
+        const rawBase = cfgMap.get('baseUrl') || cfgMap.get('baseURL') || (isNamedFactory ? cfgMap.get('apiPrefix') : '');
+        if (rawBase && isValidBasePrefix(rawBase)) {
+          recordScopedClientBaseUrl(scopeKey, name, { prefix: rawBase, dynamic: false });
+          baseUrls.add(rawBase);
+          addPrefixHint({ prefix: rawBase, dynamic: false, wrapperName: name, source: `client:${name}` });
+        }
       }
     }
+  }
+
+  function lookupClientBaseUrl(clientName, fnStack = []) {
+    if (!clientName) return null;
+    for (let i = fnStack.length - 1; i >= 0; i--) {
+      const fn = fnStack[i];
+      const hit = scopeClientBaseUrls.get(fn)?.get(clientName);
+      if (hit) return hit;
+      if (getFnParamNames(fn).has(clientName) || scopeDeclaredVars.get(fn)?.has(clientName)) {
+        return null;
+      }
+    }
+    return scopeClientBaseUrls.get('program')?.get(clientName) || null;
   }
 
   // Pass 1d: Detect request wrapper functions that prepend a static or dynamic prefix to param / param.path / param.url
@@ -1338,7 +1477,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     return null;
   }
 
-  function inspectWrapperFunction(fnName, fnNode) {
+  function inspectWrapperFunction(fnName, fnNode, fnBodyStack = [fnNode]) {
     if (!fnName || !fnNode || !Array.isArray(fnNode.params) || fnNode.params.length === 0) return;
     const paramNames = new Set();
     for (const p of fnNode.params) {
@@ -1357,22 +1496,33 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
     const localVarExprs = new Map();
     const httpCalls = [];
-    walkAst(fnNode.body, (inner) => {
-      if (inner.type === 'VariableDeclarator' && inner.id?.type === 'Identifier' && inner.init) {
-        localVarExprs.set(inner.id.name, inner.init);
-      } else if (inner.type === 'CallExpression' && (inner.arguments?.length || 0) > 0) {
-        const c = unwrapCallee(inner.callee);
-        const isHttpLikeCall =
-          (c?.type === 'Identifier' && (c.name === 'fetch' || c.name === 'axios' || clientBaseUrls.has(c.name) || KNOWN_HTTP_CALLEE_RE.test(c.name))) ||
-          (c?.type === 'MemberExpression' && !c.computed && HTTP_METHOD_PROPS.has((getPropertyKeyName(c.property) || '').toLowerCase()));
-        if (isHttpLikeCall) httpCalls.push({ inner, c });
-      }
-    });
+    walkAst(
+      fnNode.body,
+      (inner, innerCtx) => {
+        if (inner.type === 'VariableDeclarator' && inner.id?.type === 'Identifier' && inner.init) {
+          localVarExprs.set(inner.id.name, inner.init);
+        } else if (inner.type === 'CallExpression' && (inner.arguments?.length || 0) > 0) {
+          const c = unwrapCallee(inner.callee);
+          const isHttpLikeCall =
+            (c?.type === 'Identifier' &&
+              (c.name === 'fetch' ||
+                c.name === 'axios' ||
+                Boolean(lookupClientBaseUrl(c.name, innerCtx.fnStack)) ||
+                KNOWN_HTTP_CALLEE_RE.test(c.name))) ||
+            (c?.type === 'MemberExpression' &&
+              !c.computed &&
+              (HTTP_METHOD_PROPS.has((getPropertyKeyName(c.property) || '').toLowerCase()) ||
+                FETCH_METHOD_PROPS.has((getPropertyKeyName(c.property) || '').toLowerCase())));
+          if (isHttpLikeCall) httpCalls.push({ inner, c, callStack: [...innerCtx.fnStack] });
+        }
+      },
+      { fnStack: fnBodyStack }
+    );
     if (httpCalls.length === 0) return;
 
     /** @type {any} */
     let detected = null;
-    for (const { inner, c } of httpCalls) {
+    for (const { inner, c, callStack } of httpCalls) {
       if (detected) break;
       const args = inner.arguments || [];
 
@@ -1384,8 +1534,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         const pm = (getPropertyKeyName(c.property) || '').toLowerCase();
         if (pm !== 'request' && HTTP_METHOD_PROPS.has(pm)) defaultMethod = pm.toUpperCase();
         const objName = getCalleeObjectName(c);
-        if (objName && clientBaseUrls.has(objName)) {
-          candidatePrefix = { ...clientBaseUrls.get(objName), paramKey: null };
+        const clientHit = objName ? lookupClientBaseUrl(objName, callStack) : null;
+        if (clientHit) {
+          candidatePrefix = { ...clientHit, paramKey: null };
         }
       }
 
@@ -1460,7 +1611,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
   // Fused Pass 1d + 1e: Collect parameterized functions + HTTP-containing function set + intra-file
   // call-site arg shape tracing in ONE single pass (eliminates O(functions) redundant sub-tree walks!)
-  /** @type {Map<any, string>} */
+  /** @type {Map<any, { name: string, fnStack: any[] }>} */
   const candidateWrapperFns = new Map();
   /** @type {Set<any>} */
   const fnsContainingHttpCall = new Set();
@@ -1469,7 +1620,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     const t = node.type;
     if (t === 'FunctionDeclaration' && node.id?.name) {
       if (Array.isArray(node.params) && node.params.length > 0) {
-        candidateWrapperFns.set(node, node.id.name);
+        candidateWrapperFns.set(node, { name: node.id.name, fnStack: [...(ctx.fnStack || [node])] });
       }
     } else if (
       t === 'VariableDeclarator' &&
@@ -1477,12 +1628,12 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       (node.init?.type === 'ArrowFunctionExpression' || node.init?.type === 'FunctionExpression')
     ) {
       if (Array.isArray(node.init.params) && node.init.params.length > 0) {
-        candidateWrapperFns.set(node.init, node.id.name);
+        candidateWrapperFns.set(node.init, { name: node.id.name, fnStack: [...(ctx.fnStack || []), node.init] });
       }
     } else if (t === 'MethodDefinition' && node.key && node.value) {
       const k = getPropertyKeyName(node.key);
       if (k && Array.isArray(node.value.params) && node.value.params.length > 0) {
-        candidateWrapperFns.set(node.value, k);
+        candidateWrapperFns.set(node.value, { name: k, fnStack: [...(ctx.fnStack || []), node.value] });
       }
     } else if (t === 'CallExpression') {
       const callee = unwrapCallee(node.callee);
@@ -1492,35 +1643,62 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           (callee?.type === 'Identifier' &&
             (callee.name === 'fetch' ||
               callee.name === 'axios' ||
-              clientBaseUrls.has(callee.name) ||
+              Boolean(lookupClientBaseUrl(callee.name, ctx.fnStack)) ||
               KNOWN_HTTP_CALLEE_RE.test(callee.name))) ||
           (callee?.type === 'MemberExpression' &&
             !callee.computed &&
-            HTTP_METHOD_PROPS.has((getPropertyKeyName(callee.property) || '').toLowerCase()));
+            (HTTP_METHOD_PROPS.has((getPropertyKeyName(callee.property) || '').toLowerCase()) ||
+              FETCH_METHOD_PROPS.has((getPropertyKeyName(callee.property) || '').toLowerCase())));
         if (isHttpLike) {
           for (let s = 0; s < ctx.fnStack.length; s++) fnsContainingHttpCall.add(ctx.fnStack[s]);
         }
       }
-      const name = getCalleeName(callee);
-      if (!name || name.length < 2 || NON_API_UI_RUNTIME_CALLEES.has(name)) return;
-      for (let i = 0; i < Math.min(args.length, 3); i++) {
-        const arg = unwrapExpr(args[i]);
-        if (arg?.type === 'ObjectExpression') {
-          const fields = extractObjectFields(arg);
-          if (Object.keys(fields).length > 0) {
-            if (!fnCallSiteArgFields.has(name)) fnCallSiteArgFields.set(name, []);
-            const arr = fnCallSiteArgFields.get(name);
-            arr[i] = mergeFieldMaps(arr[i] || {}, fields);
+      // Member-method call sites (e.g. `orderApi.createOrder({ ... })`); direct & Webpack calls are handled lexically by Pass 1f
+      if (callee?.type === 'MemberExpression' && !callee.computed) {
+        const name = getCalleeName(callee);
+        if (!name || name.length < 3 || NON_API_UI_RUNTIME_CALLEES.has(name)) return;
+        for (let i = 0; i < Math.min(args.length, 3); i++) {
+          const arg = unwrapExpr(args[i]);
+          if (arg?.type === 'ObjectExpression') {
+            const fields = extractObjectFields(arg);
+            if (Object.keys(fields).length > 0) {
+              if (!fnCallSiteArgFields.has(name)) fnCallSiteArgFields.set(name, []);
+              const arr = fnCallSiteArgFields.get(name);
+              arr[i] = mergeFieldMaps(arr[i] || {}, fields);
+            }
           }
         }
       }
     }
   });
 
-  for (const [fnNode, fnName] of candidateWrapperFns.entries()) {
+  for (const [fnNode, meta] of candidateWrapperFns.entries()) {
     if (fnsContainingHttpCall.has(fnNode)) {
-      inspectWrapperFunction(fnName, fnNode);
+      inspectWrapperFunction(meta.name, fnNode, meta.fnStack);
     }
+  }
+
+  // Pass 1f: Lexically & Webpack-module scoped call-site & Vue/React form/rules schema extraction
+  const fnNodeCallSites = options.precomputedFnNodeCallSites || collectProgramCallSiteSchemas(program).fnNodeCallSites;
+
+  function lookupCallSiteArgShape(fnNode, fnName, argIdx) {
+    let shape = null;
+    if (fnNode && fnNodeCallSites.has(fnNode)) {
+      const s = fnNodeCallSites.get(fnNode)?.[argIdx];
+      if (s) shape = mergeCallArgShape(shape, s);
+    }
+    // Cross-chunk ESM call sites are keyed by exact exported FunctionASTNode (zero method/scope collision)
+    if (externalCallSiteArgs && fnNode && externalCallSiteArgs.has(fnNode)) {
+      const ext = externalCallSiteArgs.get(fnNode)?.[argIdx];
+      if (ext) shape = mergeCallArgShape(shape, ext);
+    }
+    if (fnName && fnName.length >= 3 && fnCallSiteArgFields.has(fnName)) {
+      const legacy = fnCallSiteArgFields.get(fnName)?.[argIdx];
+      if (legacy && Object.keys(legacy).length > 0) {
+        shape = mergeCallArgShape(shape, { fields: legacy, nested: {} });
+      }
+    }
+    return shape;
   }
 
   function resolveTsNamedFields(typeName, visited = new Set()) {
@@ -1643,18 +1821,25 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     const localContentTypes = new Map();
     const paramFields = new Map();
     const paramIndexByName = new Map();
+    const paramPropAlias = new Map(); // localVar -> { paramIdx, propKey } (e.g. `function _({ activityCreateDto: e })`)
 
     (fnNode.params || []).forEach((p, idx) => {
-      if (p.type === 'Identifier') {
-        paramIndexByName.set(p.name, idx);
-      } else if (p.type === 'AssignmentPattern' && p.left?.type === 'Identifier') {
-        paramIndexByName.set(p.left.name, idx);
-      } else if (p.type === 'ObjectPattern') {
+      const target = p.type === 'AssignmentPattern' ? p.left : p;
+      if (target?.type === 'Identifier') {
+        paramIndexByName.set(target.name, idx);
+      } else if (target?.type === 'ObjectPattern') {
         const fields = {};
-        for (const prop of p.properties || []) {
+        for (const prop of target.properties || []) {
           if (prop.type === 'Property') {
+            if (prop.computed && prop.key?.type !== 'Literal') continue;
             const k = getPropertyKeyName(prop.key);
-            if (k) fields[k] = { type: 'string', required: false };
+            if (k && !UNSAFE_OBJ_KEYS.has(k)) {
+              fields[k] = { type: 'string', required: false };
+              const valTarget = prop.value?.type === 'AssignmentPattern' ? prop.value.left : prop.value;
+              if (valTarget?.type === 'Identifier') {
+                paramPropAlias.set(valTarget.name, { paramIdx: idx, propKey: k });
+              }
+            }
           }
         }
         paramFields.set(`__arg${idx}`, fields);
@@ -1765,7 +1950,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     });
 
-    const result = { localObjects, localContentTypes, paramFields, paramIndexByName };
+    const result = { localObjects, localContentTypes, paramFields, paramIndexByName, paramPropAlias };
     fnBindingsCache.set(fnNode, result);
     return result;
   }
@@ -1784,7 +1969,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     return '';
   }
 
-  function extractFromPayloadNode(rawPayloadNode, fnSchemas, bindings, fnName = '') {
+  function extractFromPayloadNode(rawPayloadNode, fnSchemas, bindings, fnName = '', fnNode = null) {
     const payloadNode = unwrapExpr(rawPayloadNode);
     if (!payloadNode) return { fields: {}, graphql: null, schemaSources: [], contentType: '' };
 
@@ -1796,7 +1981,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       payloadNode.callee.property?.name === 'stringify' &&
       payloadNode.arguments?.[0]
     ) {
-      const sub = extractFromPayloadNode(payloadNode.arguments[0], fnSchemas, bindings, fnName);
+      const sub = extractFromPayloadNode(payloadNode.arguments[0], fnSchemas, bindings, fnName, fnNode);
       return { ...sub, contentType: sub.contentType || 'application/json' };
     }
 
@@ -1808,7 +1993,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       getPropertyKeyName(payloadNode.callee.property) === 'stringify' &&
       payloadNode.arguments?.[0]
     ) {
-      const sub = extractFromPayloadNode(payloadNode.arguments[0], fnSchemas, bindings, fnName);
+      const sub = extractFromPayloadNode(payloadNode.arguments[0], fnSchemas, bindings, fnName, fnNode);
       return { ...sub, contentType: 'application/x-www-form-urlencoded' };
     }
 
@@ -1822,7 +2007,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       let merged = {};
       const sources = new Set();
       for (const a of payloadNode.arguments || []) {
-        const sub = extractFromPayloadNode(a, fnSchemas, bindings, fnName);
+        const sub = extractFromPayloadNode(a, fnSchemas, bindings, fnName, fnNode);
         merged = mergeFieldMaps(merged, sub.fields);
         for (const s of sub.schemaSources) sources.add(s);
       }
@@ -1831,7 +2016,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
 
     // new URLSearchParams({ ... })
     if (payloadNode.type === 'NewExpression' && payloadNode.callee?.type === 'Identifier' && payloadNode.callee.name === 'URLSearchParams') {
-      const sub = extractFromPayloadNode(payloadNode.arguments?.[0], fnSchemas, bindings, fnName);
+      const sub = extractFromPayloadNode(payloadNode.arguments?.[0], fnSchemas, bindings, fnName, fnNode);
       return { ...sub, contentType: 'application/x-www-form-urlencoded' };
     }
 
@@ -1863,11 +2048,23 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           sources.add('bundle-callsite');
         }
       }
-      if (fnName && bindings?.paramIndexByName?.has(idName)) {
+      if (bindings?.paramIndexByName?.has(idName)) {
         const pIdx = bindings.paramIndexByName.get(idName);
-        const callSiteFields = fnCallSiteArgFields.get(fnName)?.[pIdx];
-        if (callSiteFields && Object.keys(callSiteFields).length > 0) {
-          fields = mergeFieldMaps(fields, callSiteFields);
+        const callSiteShape = lookupCallSiteArgShape(fnNode, fnName, pIdx);
+        if (callSiteShape?.fields && Object.keys(callSiteShape.fields).length > 0) {
+          fields = mergeFieldMaps(fields, callSiteShape.fields);
+          sources.add('bundle-callsite');
+        }
+      }
+      if (bindings?.paramPropAlias?.has(idName)) {
+        const { paramIdx, propKey } = bindings.paramPropAlias.get(idName);
+        const callSiteShape = lookupCallSiteArgShape(fnNode, fnName, paramIdx);
+        const dtoFields =
+          callSiteShape?.nested && Object.hasOwn(callSiteShape.nested, propKey)
+            ? callSiteShape.nested[propKey]
+            : null;
+        if (dtoFields && Object.keys(dtoFields).length > 0) {
+          fields = mergeFieldMaps(fields, dtoFields);
           sources.add('bundle-callsite');
         }
       }
@@ -1970,7 +2167,15 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     isRawFetch = false
   }) {
     if (!urlEval || !urlEval.value) return false;
-    const rawUrl = urlEval.value.trim();
+    const rawUrl = normalizeOpenApiBraces(urlEval.value.trim());
+    const mergedQueryParams =
+      urlEval.inlineQueryParams && Object.keys(urlEval.inlineQueryParams).length > 0
+        ? mergeFieldMaps(urlEval.inlineQueryParams, queryParams)
+        : queryParams;
+    const mergedSchemaSources =
+      urlEval.inlineQueryParams && Object.keys(urlEval.inlineQueryParams).length > 0
+        ? [...new Set([...schemaSources, 'bundle-callsite'])]
+        : schemaSources;
     const span = spanFromNode(exprNode, lineOffsets);
     const expr = snippetFromNode(code, exprNode);
 
@@ -1992,13 +2197,13 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         reason: `Dynamic prefix "${explicitBase.prefix}" from request wrapper could not be statically resolved`,
         symbolName,
         description,
-        queryParams,
+        queryParams: mergedQueryParams,
         bodyParams,
         headers,
         evidence: [evidenceTag],
         extractionKind,
         urlKey,
-        schemaSources,
+        schemaSources: mergedSchemaSources,
         sourceFile: filename
       });
       return true;
@@ -2024,13 +2229,13 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         reason: `Dynamic leading prefix "${prefixSeg || rawUrl}" could not be statically resolved`,
         symbolName,
         description,
-        queryParams,
+        queryParams: mergedQueryParams,
         bodyParams,
         headers,
         evidence: [evidenceTag],
         extractionKind,
         urlKey,
-        schemaSources,
+        schemaSources: mergedSchemaSources,
         sourceFile: filename
       });
       return true;
@@ -2067,14 +2272,14 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       operationName,
       graphqlType,
       graphqlQuery,
-      queryParams,
+      queryParams: mergedQueryParams,
       bodyParams,
       headers,
       contentType: contentType || undefined,
       evidence: [evidenceTag],
       extractionKind,
       urlKey,
-      schemaSources,
+      schemaSources: mergedSchemaSources,
       sourceFile: filename,
       span
     });
@@ -2104,10 +2309,11 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     const callee = unwrapCallee(node.callee);
     const calleeName = getCalleeName(callee);
     const calleeObjName = getCalleeObjectName(callee);
+    const fnStack = ctx.fnStack || [];
     const calleeWrapperPrefix =
       (calleeName && wrapperPrefixes.get(calleeName)) ||
-      (calleeObjName && clientBaseUrls.get(calleeObjName)) ||
-      (callee?.type === 'Identifier' && clientBaseUrls.get(callee.name)) ||
+      (calleeObjName && lookupClientBaseUrl(calleeObjName, fnStack)) ||
+      (callee?.type === 'Identifier' && lookupClientBaseUrl(callee.name, fnStack)) ||
       null;
 
     // Fast-skip unmistakable UI/DOM/stdlib calls (e.g. 10,000x React.createElement) before touching schemas or JSDoc
@@ -2116,7 +2322,6 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     const fnSchemas = inferRepoFnParamSchemas(ctx.fnNode);
     const bindings = collectFnBindings(ctx.fnNode, fnSchemas);
     const fnParams = getFnParamNames(ctx.fnNode);
-    const fnStack = ctx.fnStack || [];
     let jsDocResolved = false;
     let jsDocVal = '';
     const getJsDoc = () => {
@@ -2144,8 +2349,16 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       let baseUrlNode = null;
       let hasRouterKey = false;
       let hasRequestSignal = Boolean(forcedMethod || calleeWrapperPrefix || KNOWN_HTTP_CALLEE_RE.test(calleeName));
+      const spreadParamNames = [];
 
       for (const prop of obj.properties || []) {
+        if (prop.type === 'SpreadElement') {
+          const arg = unwrapExpr(prop.argument);
+          if (arg?.type === 'Identifier' && bindings?.paramIndexByName?.has(arg.name)) {
+            spreadParamNames.push(arg.name);
+          }
+          continue;
+        }
         if (prop.type !== 'Property') continue;
         const k = getPropertyKeyName(prop.key);
         if (!k) continue;
@@ -2197,10 +2410,33 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         }
       }
 
-      const queryInfo = extractFromPayloadNode(paramsNode, fnSchemas, bindings, ctx.fnName);
-      const bodyInfo = extractFromPayloadNode(dataNode, fnSchemas, bindings, ctx.fnName);
+      const queryInfo = extractFromPayloadNode(paramsNode, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
+      const bodyInfo = extractFromPayloadNode(dataNode, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
+      let finalQueryFields = queryInfo.fields;
+      let finalBodyFields = bodyInfo.fields;
+      const schemaSources = new Set([...queryInfo.schemaSources, ...bodyInfo.schemaSources]);
+
+      // Spread-config wrappers (`@hey-api/openapi-ts`, `openapi-fetch`): `j4 = e => client.post({ url: '/login', ...e })`
+      // Recover `{ body: {...}, query: {...} }` fields from verified call sites of `j4`!
+      if (spreadParamNames.length > 0) {
+        for (const spName of spreadParamNames) {
+          const pIdx = bindings.paramIndexByName.get(spName);
+          const shape = lookupCallSiteArgShape(ctx.fnNode, ctx.fnName, pIdx);
+          if (!shape?.nested) continue;
+          const nestedBody = shape.nested.body || shape.nested.data || shape.nested.payload;
+          if (nestedBody && Object.keys(nestedBody).length > 0) {
+            finalBodyFields = mergeFieldMaps(finalBodyFields, nestedBody);
+            schemaSources.add('bundle-callsite');
+          }
+          const nestedQuery = shape.nested.query || shape.nested.params;
+          if (nestedQuery && Object.keys(nestedQuery).length > 0) {
+            finalQueryFields = mergeFieldMaps(finalQueryFields, nestedQuery);
+            schemaSources.add('bundle-callsite');
+          }
+        }
+      }
+
       const headerContentType = extractContentTypeFromHeadersNode(headersNode);
-      const schemaSources = [...new Set([...queryInfo.schemaSources, ...bodyInfo.schemaSources])];
 
       const emitted = emitEndpointCandidate({
         method: methodStr,
@@ -2215,10 +2451,10 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         operationName: bodyInfo.graphql?.operationName || '',
         graphqlType: bodyInfo.graphql?.graphqlType || '',
         graphqlQuery: bodyInfo.graphql?.graphqlQuery || '',
-        queryParams: queryInfo.fields,
-        bodyParams: bodyInfo.fields,
+        queryParams: finalQueryFields,
+        bodyParams: finalBodyFields,
         contentType: headerContentType || bodyInfo.contentType || '',
-        schemaSources
+        schemaSources: [...schemaSources]
       });
       if (emitted) visitedConfigObjects.add(obj);
       return emitted;
@@ -2237,9 +2473,10 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         let methodExplicit = false;
         let bodyNode = null;
         let fetchHeadersNode = null;
-        if (args[1]?.type === 'ObjectExpression') {
-          visitedConfigObjects.add(args[1]);
-          for (const prop of args[1].properties || []) {
+        const { obj: fetchInitObj, contentType: fetchHelperCt } = unwrapOazapftsOptions(args[1]);
+        if (fetchInitObj) {
+          visitedConfigObjects.add(fetchInitObj);
+          for (const prop of fetchInitObj.properties || []) {
             if (prop.type !== 'Property') continue;
             const k = getPropertyKeyName(prop.key);
             if (k === 'method') {
@@ -2253,8 +2490,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           }
         }
         if (!methodExplicit && !bodyNode) methodExplicit = true; // fetch(url) is definitively GET
-        const bodyInfo = extractFromPayloadNode(bodyNode, fnSchemas, bindings, ctx.fnName);
-        const fetchCt = extractContentTypeFromHeadersNode(fetchHeadersNode) || bodyInfo.contentType || '';
+        const bodyInfo = extractFromPayloadNode(bodyNode, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
+        const fetchCt = extractContentTypeFromHeadersNode(fetchHeadersNode) || fetchHelperCt || bodyInfo.contentType || '';
         if (
           emitEndpointCandidate({
             method: methodStr,
@@ -2297,8 +2534,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         let explicitBase = calleeWrapperPrefix || null;
         const schemaSources = new Set();
 
-        const optsObj = unwrapExpr(args[1]);
-        if (optsObj?.type === 'ObjectExpression') {
+        const { obj: optsObj, contentType: helperCt } = unwrapOazapftsOptions(args[1]);
+        if (optsObj) {
           visitedConfigObjects.add(optsObj);
           for (const prop of optsObj.properties || []) {
             if (prop.type !== 'Property') continue;
@@ -2310,11 +2547,11 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
                 methodExplicit = true;
               }
             } else if (k === 'params' || k === 'query') {
-              const qi = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
+              const qi = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
               queryFields = qi.fields;
               for (const s of qi.schemaSources) schemaSources.add(s);
             } else if (k === 'data' || k === 'body' || k === 'payload') {
-              bodyInfo = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
+              bodyInfo = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
               for (const s of bodyInfo.schemaSources) schemaSources.add(s);
               if (!methodExplicit) methodStr = 'POST';
             } else if (k === 'headers') {
@@ -2343,9 +2580,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             graphqlQuery: bodyInfo.graphql?.graphqlQuery || '',
             queryParams: queryFields,
             bodyParams: bodyInfo.fields,
-            contentType: bareHeaderCt || bodyInfo.contentType || '',
+            contentType: bareHeaderCt || helperCt || bodyInfo.contentType || '',
             schemaSources: [...schemaSources],
-            isRawFetch: !explicitBase && /^(?:\$fetch|ofetch|ky|fetchJson|apiFetch)$/i.test(callee.name)
+            isRawFetch: !explicitBase && /^(?:\$fetch|ofetch|ky|fetchJson|fetchText|fetchBlob|apiFetch)$/i.test(callee.name)
           })
         ) {
           return;
@@ -2369,7 +2606,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
             dlUrlEval = { ...dlUrlEval, value: `/${rawVal}` };
           }
           const bodyInfo = args[1]
-            ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName)
+            ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName, ctx.fnNode)
             : { fields: {}, graphql: null, schemaSources: [], contentType: '' };
           if (
             emitEndpointCandidate({
@@ -2385,6 +2622,62 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
               bodyParams: bodyInfo.fields,
               contentType: bodyInfo.contentType || '',
               schemaSources: bodyInfo.schemaSources
+            })
+          ) {
+            return;
+          }
+        }
+      }
+      if (propName && FETCH_METHOD_PROPS.has(propName) && args.length >= 1) {
+        // oazapfts / OpenAPI fetch helpers: `h.fetchJson(url, h.json({ method: 'POST', body: dto }))`, `h.fetchText(url, opts)`, `h.fetchBlob(url, opts)`
+        const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams, true, fnStack);
+        if (urlEval) {
+          let methodStr = 'GET';
+          let methodExplicit = false;
+          let bodyNode = null;
+          let paramsNode = null;
+          let headersNode = null;
+          const { obj: initObj, contentType: helperCt } = unwrapOazapftsOptions(args[1]);
+          if (initObj) {
+            visitedConfigObjects.add(initObj);
+            for (const prop of initObj.properties || []) {
+              if (prop.type !== 'Property') continue;
+              const k = getPropertyKeyName(prop.key);
+              if (k === 'method') {
+                const normM = normalizeMethod(evalStringExpr(prop.value, 0, { n: 0 }, fnParams, fnStack));
+                if (normM) {
+                  methodStr = normM;
+                  methodExplicit = true;
+                }
+              } else if (k === 'body' || k === 'data' || k === 'payload') bodyNode = prop.value;
+              else if (k === 'params' || k === 'query') paramsNode = prop.value;
+              else if (k === 'headers') headersNode = prop.value;
+            }
+          }
+          if (!methodExplicit && !bodyNode) methodExplicit = true;
+          else if (!methodExplicit && bodyNode) methodStr = 'POST';
+          const queryInfo = extractFromPayloadNode(paramsNode, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
+          const bodyInfo = extractFromPayloadNode(bodyNode, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
+          const ct = extractContentTypeFromHeadersNode(headersNode) || helperCt || bodyInfo.contentType || '';
+          const schemaSources = [...new Set([...queryInfo.schemaSources, ...bodyInfo.schemaSources])];
+          if (
+            emitEndpointCandidate({
+              method: methodStr,
+              methodExplicit,
+              urlEval,
+              exprNode: args[0],
+              explicitBase: calleeWrapperPrefix,
+              extractionKind: 'direct-call',
+              symbolName: ctx.fnName || '',
+              description: getJsDoc(),
+              operationName: bodyInfo.graphql?.operationName || '',
+              graphqlType: bodyInfo.graphql?.graphqlType || '',
+              graphqlQuery: bodyInfo.graphql?.graphqlQuery || '',
+              queryParams: queryInfo.fields,
+              bodyParams: bodyInfo.fields,
+              contentType: ct,
+              schemaSources,
+              isRawFetch: !calleeWrapperPrefix
             })
           ) {
             return;
@@ -2419,11 +2712,11 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
                   methodExplicit = true;
                 }
               } else if (k === 'params' || k === 'query') {
-                const qi = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
+                const qi = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
                 queryFields = qi.fields;
                 for (const s of qi.schemaSources) schemaSources.add(s);
               } else if (k === 'data' || k === 'body' || k === 'payload') {
-                bodyInfo = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
+                bodyInfo = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
                 for (const s of bodyInfo.schemaSources) schemaSources.add(s);
                 if (!methodExplicit) methodStr = 'POST';
               } else if (k === 'headers') {
@@ -2433,7 +2726,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
           } else {
             const isBodyMethod = methodStr === 'POST' || methodStr === 'PUT' || methodStr === 'PATCH';
             bodyInfo = isBodyMethod
-              ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName)
+              ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName, ctx.fnNode)
               : { fields: {}, graphql: null, schemaSources: [], contentType: '' };
             for (const s of bodyInfo.schemaSources) schemaSources.add(s);
             const cfgNode = isBodyMethod ? args[2] : args[1];
@@ -2442,7 +2735,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
               for (const prop of cfgNode.properties || []) {
                 const pk = prop.type === 'Property' ? getPropertyKeyName(prop.key) : '';
                 if (pk === 'params' || pk === 'query') {
-                  const qi = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName);
+                  const qi = extractFromPayloadNode(prop.value, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
                   queryFields = qi.fields;
                   for (const s of qi.schemaSources) schemaSources.add(s);
                 } else if (pk === 'headers') {
@@ -2491,7 +2784,7 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
         if (cur?.type === 'Identifier' && /^(trpc|api|rpc)$/i.test(cur.name) && chain.length >= 2) {
           const procPath = chain.join('.');
           const isMutation = terminal === 'useMutation' || terminal === 'mutate';
-          const inputInfo = extractFromPayloadNode(args[0], fnSchemas, bindings, ctx.fnName);
+          const inputInfo = extractFromPayloadNode(args[0], fnSchemas, bindings, ctx.fnName, ctx.fnNode);
           capabilities.push({
             method: isMutation ? 'POST' : 'GET',
             methodExplicit: true,
@@ -2514,7 +2807,9 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
     if (calleeWrapperPrefix && args[0]?.type !== 'ObjectExpression') {
       const urlEval = evalStringExprDetailed(args[0], 0, { n: 0 }, fnParams, true, fnStack);
       if (urlEval) {
-        const bodyInfo = args[1] ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName) : { fields: {}, graphql: null, schemaSources: [] };
+        const bodyInfo = args[1]
+          ? extractFromPayloadNode(args[1], fnSchemas, bindings, ctx.fnName, ctx.fnNode)
+          : { fields: {}, graphql: null, schemaSources: [] };
         const methodStr = calleeWrapperPrefix.defaultMethod || (args[1] ? 'POST' : 'GET');
         if (
           emitEndpointCandidate({
@@ -2626,8 +2921,8 @@ export function extractFromCode(code, filename = 'bundle.js', options = {}) {
       }
     }
 
-    const queryInfo = extractFromPayloadNode(paramsNode, fnSchemas, bindings, ctx.fnName);
-    const bodyInfo = extractFromPayloadNode(dataNode, fnSchemas, bindings, ctx.fnName);
+    const queryInfo = extractFromPayloadNode(paramsNode, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
+    const bodyInfo = extractFromPayloadNode(dataNode, fnSchemas, bindings, ctx.fnName, ctx.fnNode);
     const schemaSources = [...new Set([...queryInfo.schemaSources, ...bodyInfo.schemaSources])];
 
     emitEndpointCandidate({
