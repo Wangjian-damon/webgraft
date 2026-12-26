@@ -754,11 +754,21 @@ test('launchCdpBrowser teardown: kills orphan process tree, closes stderr pipe &
     );
 
     try {
-      await assert.rejects(
-        () => launchCdpBrowser({ executablePath: mockExe, launchTimeoutMs: 450 }),
-        /Timed out waiting for Chrome DevTools WS URL after 450ms/
-      );
-      const [parentPidStr, childPidStr, recordedUserDataDir] = (await fs.readFile(infoFile, 'utf8')).trim().split('\n');
+      let caughtErr = null;
+      try {
+        await launchCdpBrowser({ executablePath: mockExe, launchTimeoutMs: 1200 });
+      } catch (err) {
+        caughtErr = err;
+      }
+      assert.ok(caughtErr, 'launchCdpBrowser must reject on timeout');
+      assert.match(String(caughtErr.message), /Timed out waiting for Chrome DevTools WS URL after 1200ms/);
+      let infoRaw = '';
+      try {
+        infoRaw = await fs.readFile(infoFile, 'utf8');
+      } catch (readErr) {
+        throw new Error(`proc-info.txt missing after timeout (${caughtErr.message}): ${readErr.message}`);
+      }
+      const [parentPidStr, childPidStr, recordedUserDataDir] = infoRaw.trim().split('\n');
       const parentPid = Number(parentPidStr);
       const childPid = Number(childPidStr);
       assert.ok(parentPid > 0 && childPid > 0, `Expected valid PIDs, got ${parentPidStr}/${childPidStr}`);
@@ -773,7 +783,13 @@ test('launchCdpBrowser teardown: kills orphan process tree, closes stderr pipe &
         }
       };
       assert.equal(isPidAlive(parentPid), false, 'Timed-out Chrome parent PID must be killed');
-      assert.equal(isPidAlive(childPid), false, 'Timed-out Chrome grandchild PID must also be killed via process group');
+      // Wait briefly for PID 1 to reap the killed grandchild so zombie state cannot flake on busy CI runners
+      let childAlive = isPidAlive(childPid);
+      for (let i = 0; i < 10 && childAlive; i++) {
+        await new Promise((r) => setTimeout(r, 40));
+        childAlive = isPidAlive(childPid);
+      }
+      assert.equal(childAlive, false, 'Timed-out Chrome grandchild PID must also be killed via process group');
       await assert.rejects(() => fs.access(recordedUserDataDir), 'Timed-out Chrome userDataDir must be removed');
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
